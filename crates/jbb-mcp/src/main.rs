@@ -21,6 +21,7 @@ struct Ctx {
     cfg: Option<Config>,
     client: Option<Client>,
     store: Option<Store>,
+    fields: Option<FieldIds>,
     /// Why `store` is missing; it's opened again on the next call.
     store_error: Option<String>,
     /// Why `client` is missing although credentials exist (a site that isn't Jira Cloud, …).
@@ -210,6 +211,7 @@ impl Ctx {
                     self.problem = Some("As credenciais salvas agora pertencem a outra conta do Jira. Entre de novo pelo app.".into());
                     self.client = None;
                     self.store = None;
+                    self.fields = None;
                     self.cfg = None;
                 }
                 Ok(me) => {
@@ -254,14 +256,19 @@ impl Ctx {
     /// The site's custom field ids: from the cache, else Jira. A pause Jira asked for fails it
     /// (nothing else may go out); any other failure reads as none.
     fn field_ids(&mut self) -> Result<FieldIds, String> {
-        if let Some(ids) = self.store.as_ref().and_then(|s| s.get::<FieldIds>("fields")) {
+        if let Some(ids) = &self.fields {
+            return Ok(ids.clone());
+        }
+        if let Some(ids) = self.store.as_ref().and_then(|s| s.get::<FieldIds>("fields.v2")) {
+            self.fields = Some(ids.clone());
             return Ok(ids);
         }
         match self.client()?.field_ids() {
             Ok(ids) => {
                 if let Some(s) = &self.store {
-                    let _ = s.set("fields", &ids);
+                    let _ = s.set("fields.v2", &ids);
                 }
+                self.fields = Some(ids.clone());
                 Ok(ids)
             }
             Err(e @ jira::Error::RateLimited { .. }) => Err(e.to_string()),
@@ -297,8 +304,11 @@ fn call(cx: &mut Ctx, name: &str, args: &Value) -> ToolResult {
         }
         "jira_list" => {
             let view = views::find(arg(args, "view")?).ok_or("Lista desconhecida.")?;
-            let projects = project_keys(cx)?;
-            let jql = views::jql_for(view, &projects);
+            let jql = if view.jql.contains("{projects}") {
+                views::jql_for(view, &project_keys(cx)?)
+            } else {
+                view.jql.to_owned()
+            };
             let cards = cx.client()?.search(&jql, limit(args)).map_err(|e| e.to_string())?;
             cx.remember(&cards); // the app's lists stay the app's: only the cards are shared
             Ok(list_text(&format!("{} — {}", view.title, view.hint), &cards))

@@ -12,9 +12,9 @@
 
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params};
 
-use crate::model::{Card, Detail};
+use crate::model::{Card, Comment, Detail};
 use crate::{Config, config, time};
 
 pub struct Store {
@@ -111,7 +111,8 @@ impl Store {
         // Read before a newer version drops the stored detail. Only this issue's: a key that
         // passed on to another lends nothing.
         let stored: Option<(i64, Option<String>)> = tx
-            .query_row("SELECT rid, detail FROM issue WHERE key = ?1 AND (?2 = '' OR issue_id IS NULL OR issue_id = ?2)", params![d.card.key, d.card.id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .prepare_cached("SELECT rid, detail FROM issue WHERE key = ?1 AND (?2 = '' OR issue_id IS NULL OR issue_id = ?2)")?
+            .query_row(params![d.card.key, d.card.id], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
         let stored = stored.and_then(|(rid, j)| Some((rid, serde_json::from_str::<Detail>(&j?).ok()?)));
         let joined = stored.map(|(rid, mut old)| {
@@ -137,18 +138,17 @@ impl Store {
             Write::Same(rid) => {
                 // The detail's card, with any id it lacks taken from the stored copy.
                 let mut card = d.card.clone();
-                let stored: String = tx.query_row("SELECT card FROM issue WHERE rid = ?1", [rid], |r| r.get(0))?;
+                let stored: String = tx.prepare_cached(CARD_AT)?.query_row([rid], |r| r.get(0))?;
                 if let Ok(old) = serde_json::from_str::<Card>(&stored) {
                     card.fill_ids(&old);
                 }
-                tx.execute("UPDATE issue SET card = ?1 WHERE rid = ?2", params![serde_json::to_string(&card).unwrap_or_default(), rid])?;
-                let stored: Option<String> = tx.query_row("SELECT detail FROM issue WHERE rid = ?1", [rid], |r| r.get(0))?;
-                if let Some(old) = stored.and_then(|j| serde_json::from_str::<Detail>(&j).ok())
+                tx.prepare_cached("UPDATE issue SET card = ?1 WHERE rid = ?2")?.execute(params![serde_json::to_string(&card).unwrap_or_default(), rid])?;
+                if let Some((_, old)) = &joined
                     && d.missing_comments()
                     && old.comments.len() > d.comments.len()
                 {
                     kept = Some(Detail {
-                        comments: old.comments,
+                        comments: old.comments.clone(),
                         comments_total: old.comments_total.max(d.comments_total),
                         // A failed attempt still says so; a deliberate skip changes nothing.
                         comments_partial: old.comments_partial || d.comments_partial,
@@ -161,7 +161,7 @@ impl Store {
             // the stored body keeps the joined ones.
             Write::Older => {
                 if let Some((rid, j)) = &joined {
-                    tx.execute("UPDATE issue SET detail = ?1 WHERE rid = ?2", params![serde_json::to_string(j).unwrap_or_default(), rid])?;
+                    tx.prepare_cached("UPDATE issue SET detail = ?1 WHERE rid = ?2")?.execute(params![serde_json::to_string(j).unwrap_or_default(), rid])?;
                 }
                 None
             }
@@ -169,7 +169,7 @@ impl Store {
         if let Some(rid) = rid {
             let d = kept.as_ref().unwrap_or(d);
             let json = serde_json::to_string(d).unwrap_or_default();
-            tx.execute("UPDATE issue SET detail = ?1 WHERE rid = ?2", params![json, rid])?;
+            tx.prepare_cached("UPDATE issue SET detail = ?1 WHERE rid = ?2")?.execute(params![json, rid])?;
             let mut body = d.description.clone();
             for c in &d.comments {
                 body.push('\n');
@@ -181,17 +181,15 @@ impl Store {
             upsert(&tx, c, if i < full { Reading::Full } else { Reading::Partial })?;
         }
         let mut out = joined.map_or_else(|| d.clone(), |(_, j)| j);
-        current(&tx, &mut out.children);
         let mut brought = received.clone();
-        current(&tx, &mut brought);
-        let mut card = vec![d.card.clone()];
-        current(&tx, &mut card);
+        let mut card = d.card.clone();
+        current(&tx, out.children.iter_mut().chain(&mut brought).chain(std::iter::once(&mut card)));
         tx.commit()?;
-        Ok(Stored { children: out, brought, card: card.remove(0) })
+        Ok(Stored { children: out, brought, card })
     }
 
     pub fn card(&self, key: &str) -> Option<Card> {
-        let json: String = self.conn.query_row("SELECT card FROM issue WHERE key = ?1", [key], |r| r.get(0)).ok()?;
+        let json: String = self.conn.prepare_cached("SELECT card FROM issue WHERE key = ?1").ok()?.query_row([key], |r| r.get(0)).ok()?;
         serde_json::from_str(&json).ok()
     }
 
@@ -200,15 +198,15 @@ impl Store {
         if id.is_empty() {
             return None;
         }
-        let json: String = self.conn.query_row("SELECT card FROM issue WHERE issue_id = ?1 ORDER BY updated DESC, rid DESC LIMIT 1", [id], |r| r.get(0)).ok()?;
+        let json: String = self.conn.prepare_cached("SELECT card FROM issue WHERE issue_id = ?1 ORDER BY updated DESC, rid DESC LIMIT 1").ok()?.query_row([id], |r| r.get(0)).ok()?;
         serde_json::from_str(&json).ok()
     }
 
     /// The cached detail, its card given any id the card row has and it lacks (a detail cached
     /// before ids were kept).
     pub fn detail(&self, key: &str) -> Option<Detail> {
-        let (json, card): (Option<String>, String) = self.conn.query_row("SELECT detail, card FROM issue WHERE key = ?1", [key], |r| Ok((r.get(0)?, r.get(1)?))).ok()?;
-        let mut d: Detail = serde_json::from_str(&json?).ok()?;
+        let (json, card): (String, String) = self.conn.prepare_cached(DETAIL_AT_KEY).ok()?.query_row([key], |r| Ok((r.get(0)?, r.get(1)?))).ok()?;
+        let mut d: Detail = serde_json::from_str(&json).ok()?;
         if let Ok(c) = serde_json::from_str::<Card>(&card) {
             d.card.fill_ids(&c);
         }
@@ -217,10 +215,30 @@ impl Store {
         Some(d)
     }
 
-    /// The cards of a stored answer: each issue's newest copy, by its id (under whatever key it
-    /// has now, never another issue that took its key since); by key when the id is unknown.
-    fn cards_for(&self, entries: &[(String, String)]) -> Vec<Card> {
-        entries.iter().filter_map(|(key, id)| if id.is_empty() { self.card(key) } else { self.card_by_id(id) }).collect()
+    /// The complete cached comments for this issue at this version or newer.
+    pub fn complete_comments(&self, card: &Card) -> Option<Vec<Comment>> {
+        #[derive(serde::Deserialize)]
+        struct CachedComments {
+            card: Card,
+            comments: Vec<Comment>,
+            #[serde(default)]
+            comments_total: usize,
+            #[serde(default)]
+            comments_partial: bool,
+        }
+        let (json, raw): (String, String) = self.conn.prepare_cached(DETAIL_AT_KEY).ok()?.query_row([&card.key], |r| Ok((r.get(0)?, r.get(1)?))).ok()?;
+        let mut d: CachedComments = serde_json::from_str(&json).ok()?;
+        if d.card.id.is_empty() && let Ok(c) = serde_json::from_str::<Card>(&raw) {
+            d.card.fill_ids(&c);
+        }
+        (d.card.same_issue(card) && d.card.updated_ms >= card.updated_ms && !d.comments_partial && d.comments.len() >= d.comments_total).then_some(d.comments)
+    }
+
+    /// The cards for ordered (key, id) pairs, skipping misses. A known id follows the issue under
+    /// whatever key it has now. Only a missing id falls back to looking up the key.
+    pub fn cards_for<'a>(&self, entries: impl IntoIterator<Item = (&'a str, Option<&'a str>)>) -> Vec<Card> {
+        let entries: Vec<_> = entries.into_iter().collect();
+        resolve_cards(&self.conn, &entries, false).into_iter().flatten().collect()
     }
 
     /// Stores a list's answer to `jql` together with its cards, in one transaction, unless a
@@ -241,10 +259,11 @@ impl Store {
             upsert(&tx, c, Reading::Full)?;
         }
         let keys: Vec<(&str, &str)> = cards.iter().map(|c| (c.key.as_str(), c.id.as_str())).collect();
-        let stored = tx.execute(
+        let stored = tx.prepare_cached(
             "INSERT INTO list (name, jql, keys, fetched_ms, started) VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(name, jql) DO UPDATE SET keys = excluded.keys, fetched_ms = excluded.fetched_ms, started = excluded.started
              WHERE excluded.started > list.started",
+        )?.execute(
             params![name, jql, serde_json::to_string(&keys).unwrap_or_default(), time::now_ms(), started],
         )? > 0;
         let mut projects = None;
@@ -270,9 +289,9 @@ impl Store {
     /// A list's last answer, when it was fetched (ms), if it answered the same `jql`.
     pub fn list(&self, name: &str, jql: &str) -> Option<(Vec<Card>, i64)> {
         let (keys, at): (String, i64) =
-            self.conn.query_row("SELECT keys, fetched_ms FROM list WHERE name = ?1 AND jql = ?2", [name, jql], |r| Ok((r.get(0)?, r.get(1)?))).ok()?;
+            self.conn.prepare_cached("SELECT keys, fetched_ms FROM list WHERE name = ?1 AND jql = ?2").ok()?.query_row([name, jql], |r| Ok((r.get(0)?, r.get(1)?))).ok()?;
         let entries: Vec<(String, String)> = serde_json::from_str(&keys).ok()?;
-        Some((self.cards_for(&entries), at))
+        Some((self.cards_for(entries.iter().map(|(key, id)| (key.as_str(), Some(id.as_str()).filter(|id| !id.is_empty())))), at))
     }
 
     /// Full-text search: every word must match (as a prefix), key and summary weigh most, and
@@ -296,16 +315,28 @@ impl Store {
     }
 
     pub fn get<T: serde::de::DeserializeOwned>(&self, k: &str) -> Option<T> {
-        let v: String = self.conn.query_row("SELECT v FROM kv WHERE k = ?1", [k], |r| r.get(0)).ok()?;
+        let v: String = self.conn.prepare_cached("SELECT v FROM kv WHERE k = ?1").ok()?.query_row([k], |r| r.get(0)).ok()?;
         serde_json::from_str(&v).ok()
     }
 
     pub fn set<T: serde::Serialize>(&self, k: &str, v: &T) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO kv (k, v) VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
-            params![k, serde_json::to_string(v).unwrap_or_default()],
-        )?;
+        self.conn.prepare_cached(SET)?.execute(params![k, serde_json::to_string(v).unwrap_or_default()])?;
         Ok(())
+    }
+
+    /// Stores related cache entries atomically.
+    pub fn set_many<T: serde::Serialize>(&self, entries: &[(String, T)]) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        {
+            let mut stmt = tx.prepare_cached(SET)?;
+            for (k, v) in entries {
+                stmt.execute(params![k, serde_json::to_string(v).unwrap_or_default()])?;
+            }
+        }
+        tx.commit()
     }
 
     pub fn count(&self) -> usize {
@@ -313,8 +344,13 @@ impl Store {
     }
 }
 
+const SET: &str = "INSERT INTO kv (k, v) VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v = excluded.v";
+const CARD_AT: &str = "SELECT card FROM issue WHERE rid = ?1";
+const DETAIL_AT_KEY: &str = "SELECT detail, card FROM issue WHERE key = ?1 AND detail IS NOT NULL";
+
 fn read_projects(conn: &Connection) -> Scope {
-    let Ok(v) = conn.query_row("SELECT v FROM kv WHERE k = 'projects'", [], |r| r.get::<_, String>(0)) else { return Scope::default() };
+    let Ok(v) = conn.prepare_cached("SELECT v FROM kv WHERE k = 'projects'")
+        .and_then(|mut stmt| stmt.query_row([], |r| r.get::<_, String>(0))) else { return Scope::default() };
     // Caches from before the revision kept the bare list.
     serde_json::from_str(&v).or_else(|_| serde_json::from_str(&v).map(|keys| (0, keys))).unwrap_or_default()
 }
@@ -408,20 +444,35 @@ fn migrate(conn: &Connection) -> std::result::Result<(), String> {
 /// Each of `cards` as the cache has it now, if not older (a list may have read it since): the
 /// issue's newest copy, by its id (under whatever key it has now), or by key when the id is
 /// unknown (never another issue's).
-fn current(conn: &Connection, cards: &mut [Card]) {
-    for c in cards {
-        let json: Option<String> = if c.id.is_empty() {
-            conn.query_row("SELECT card FROM issue WHERE key = ?1", [&c.key], |r| r.get(0)).ok()
-        } else {
-            conn.query_row("SELECT card FROM issue WHERE issue_id = ?1 ORDER BY updated DESC, rid DESC LIMIT 1", [&c.id], |r| r.get(0))
-                .ok()
-                .or_else(|| conn.query_row("SELECT card FROM issue WHERE key = ?1 AND issue_id IS NULL", [&c.key], |r| r.get(0)).ok())
-        };
-        let now: Option<Card> = json.and_then(|j| serde_json::from_str(&j).ok());
+fn current<'a>(conn: &Connection, cards: impl IntoIterator<Item = &'a mut Card>) {
+    let mut cards: Vec<_> = cards.into_iter().collect();
+    let entries: Vec<_> = cards.iter().map(|c| (c.key.as_str(), Some(c.id.as_str()).filter(|id| !id.is_empty()))).collect();
+    let resolved = resolve_cards(conn, &entries, true);
+    for (c, now) in cards.iter_mut().zip(resolved) {
         if let Some(now) = now.filter(|n| n.updated_ms >= c.updated_ms && n.same_issue(c)) {
-            *c = now;
+            **c = now;
         }
     }
+}
+
+fn resolve_cards(conn: &Connection, entries: &[(&str, Option<&str>)], legacy: bool) -> Vec<Option<Card>> {
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    let sql = "WITH wanted AS (SELECT key AS pos, value ->> 0 AS name, value ->> 1 AS id FROM json_each(?1))
+               SELECT i.card FROM wanted w LEFT JOIN issue i ON i.rid = CASE
+                 WHEN w.id IS NULL THEN (SELECT rid FROM issue WHERE key = w.name)
+                 WHEN w.id = '' THEN NULL
+                 ELSE COALESCE(
+                   (SELECT rid FROM issue WHERE issue_id = w.id ORDER BY updated DESC, rid DESC LIMIT 1),
+                   (SELECT rid FROM issue WHERE ?2 AND key = w.name AND issue_id IS NULL)
+                 ) END
+               ORDER BY w.pos";
+    let Ok(mut stmt) = conn.prepare_cached(sql) else { return Vec::new() };
+    let json = serde_json::to_string(entries).unwrap_or_default();
+    stmt.query_map(params![json, legacy], |r| r.get::<_, Option<String>>(0))
+        .map(|rows| rows.map(|r| r.ok().flatten().and_then(|j| serde_json::from_str(&j).ok())).collect())
+        .unwrap_or_default()
 }
 
 /// What [`upsert`] did with a card.
@@ -437,17 +488,17 @@ enum Write {
 /// Gives the stored copy the ids it was cached without: the issue's own from any version; of the
 /// same version, type, status, priority and project, where the names agree. Nothing else changes.
 fn fill_ids(conn: &Connection, rid: i64, card: &Card) -> Result<()> {
-    let raw: String = conn.query_row("SELECT card FROM issue WHERE rid = ?1", [rid], |r| r.get(0))?;
+    let raw: String = conn.prepare_cached(CARD_AT)?.query_row([rid], |r| r.get(0))?;
     let Ok(mut old) = serde_json::from_str::<Card>(&raw) else { return Ok(()) };
     let changed = old.fill_ids(card);
     if changed {
-        conn.execute("UPDATE issue SET card = ?1 WHERE rid = ?2", params![serde_json::to_string(&old).unwrap_or(raw), rid])?;
+        conn.prepare_cached("UPDATE issue SET card = ?1 WHERE rid = ?2")?.execute(params![serde_json::to_string(&old).unwrap_or(raw), rid])?;
     }
     Ok(())
 }
 
 /// What a reading of a card holds.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy)]
 enum Reading {
     /// Every field (a list's, a search's): of the same version, the last to arrive wins (a status
     /// renamed in Jira doesn't change `updated`).
@@ -460,17 +511,23 @@ enum Reading {
 /// Puts a full reading of the stored version in place of the stored card (keeping any id it
 /// lacks), in the cached detail too, and reindexes it.
 fn replace_same(conn: &Connection, rid: i64, card: &Card) -> Result<()> {
-    let (raw, detail): (String, Option<String>) = conn.query_row("SELECT card, detail FROM issue WHERE rid = ?1", [rid], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let raw: String = conn.prepare_cached(CARD_AT)?.query_row([rid], |r| r.get(0))?;
+    let old = serde_json::from_str::<Card>(&raw).ok();
+    if old.as_ref() == Some(card) {
+        return Ok(());
+    }
     let mut card = card.clone();
-    if let Ok(old) = serde_json::from_str::<Card>(&raw) {
+    if let Some(old) = old {
         card.fill_ids(&old);
         if old == card {
             return Ok(());
         }
     }
+    let detail: Option<String> = conn.prepare_cached("SELECT detail FROM issue WHERE rid = ?1")?.query_row([rid], |r| r.get(0))?;
+    let body = detail.is_none().then_some("");
     let detail = detail.and_then(|j| serde_json::from_str::<Detail>(&j).ok()).map(|d| serde_json::to_string(&Detail { card: card.clone(), ..d }).unwrap_or_default());
-    conn.execute("UPDATE issue SET card = ?1, detail = COALESCE(?2, detail) WHERE rid = ?3", params![serde_json::to_string(&card).unwrap_or_default(), detail, rid])?;
-    index(conn, rid, &card, None)
+    conn.prepare_cached("UPDATE issue SET card = ?1, detail = COALESCE(?2, detail) WHERE rid = ?3")?.execute(params![serde_json::to_string(&card).unwrap_or_default(), detail, rid])?;
+    index(conn, rid, &card, body)
 }
 
 /// Writes `card` if it's newer than the stored version, and reindexes it. A tie: see [`Reading`].
@@ -483,8 +540,10 @@ fn replace_same(conn: &Connection, rid: i64, card: &Card) -> Result<()> {
 /// issue is stored under its key, the copies under its earlier keys that aren't newer go.
 fn upsert(conn: &Connection, card: &Card, reading: Reading) -> Result<Write> {
     if !card.id.is_empty() {
-        let moved: bool = conn.query_row("SELECT count(*) FROM issue WHERE issue_id = ?1 AND key != ?2 AND updated > ?3", params![card.id, card.key, card.updated_ms], |r| r.get::<_, i64>(0))? > 0;
-        let other: Option<(i64, i64)> = conn.query_row("SELECT rid, updated FROM issue WHERE key = ?1 AND issue_id IS NOT NULL AND issue_id != ?2", params![card.key, card.id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        let moved: bool = conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM issue WHERE issue_id = ?1 AND key != ?2 AND updated > ?3)")?
+            .query_row(params![card.id, card.key, card.updated_ms], |r| r.get(0))?;
+        let other: Option<(i64, i64)> = conn.prepare_cached("SELECT rid, updated FROM issue WHERE key = ?1 AND issue_id IS NOT NULL AND issue_id != ?2")?
+            .query_row(params![card.key, card.id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
         if moved || other.is_some_and(|(_, updated)| updated > card.updated_ms) {
             return Ok(Write::Older);
         }
@@ -495,7 +554,7 @@ fn upsert(conn: &Connection, card: &Card, reading: Reading) -> Result<Write> {
     let written = upsert_card(conn, card, reading)?;
     // The issue's id never changes: whatever this reading's version, the row is findable by it.
     if !card.id.is_empty() {
-        conn.execute("UPDATE issue SET issue_id = ?1 WHERE key = ?2 AND issue_id IS NULL", params![card.id, card.key])?;
+        conn.prepare_cached("UPDATE issue SET issue_id = ?1 WHERE key = ?2 AND issue_id IS NULL")?.execute(params![card.id, card.key])?;
         if !matches!(written, Write::Older) {
             let stale: Vec<i64> = {
                 let mut st = conn.prepare_cached("SELECT rid FROM issue WHERE issue_id = ?1 AND key != ?2 AND updated <= ?3")?;
@@ -510,15 +569,13 @@ fn upsert(conn: &Connection, card: &Card, reading: Reading) -> Result<Write> {
 }
 
 fn drop_row(conn: &Connection, rid: i64) -> Result<()> {
-    conn.execute("DELETE FROM issue_fts WHERE rowid = ?1", [rid])?;
-    conn.execute("DELETE FROM issue WHERE rid = ?1", [rid])?;
+    conn.prepare_cached("DELETE FROM issue_fts WHERE rowid = ?1")?.execute([rid])?;
+    conn.prepare_cached("DELETE FROM issue WHERE rid = ?1")?.execute([rid])?;
     Ok(())
 }
 
 fn upsert_card(conn: &Connection, card: &Card, reading: Reading) -> Result<Write> {
-    let mut card = card.clone();
-    let card = &mut card;
-    let stored: Option<(i64, i64)> = conn.query_row("SELECT rid, updated FROM issue WHERE key = ?1", [&card.key], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    let stored: Option<(i64, i64)> = conn.prepare_cached("SELECT rid, updated FROM issue WHERE key = ?1")?.query_row([&card.key], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
     let rid = match stored {
         Some((rid, updated)) if card.updated_ms == updated => {
             match reading {
@@ -532,37 +589,43 @@ fn upsert_card(conn: &Connection, card: &Card, reading: Reading) -> Result<Write
             return Ok(Write::Older);
         }
         Some((rid, _)) => {
-            if card.id.is_empty() {
-                let raw: String = conn.query_row("SELECT card FROM issue WHERE rid = ?1", [rid], |r| r.get(0))?;
-                if let Ok(old) = serde_json::from_str::<Card>(&raw) {
+            let filled = if card.id.is_empty() {
+                let raw: String = conn.prepare_cached(CARD_AT)?.query_row([rid], |r| r.get(0))?;
+                serde_json::from_str::<Card>(&raw).ok().map(|old| {
+                    let mut card = card.clone();
                     card.fill_ids(&old);
-                }
-            }
+                    card
+                })
+            } else {
+                None
+            };
             // A newer version makes the cached detail stale: drop it so nobody reads old comments.
-            let json = serde_json::to_string(&*card).unwrap_or_default();
-            conn.execute("UPDATE issue SET updated = ?1, card = ?2, detail = NULL WHERE rid = ?3", params![card.updated_ms, json, rid])?;
+            let json = serde_json::to_string(filled.as_ref().unwrap_or(card)).unwrap_or_default();
+            conn.prepare_cached("UPDATE issue SET updated = ?1, card = ?2, detail = NULL WHERE rid = ?3")?.execute(params![card.updated_ms, json, rid])?;
             rid
         }
-        None => conn.query_row("INSERT INTO issue (key, updated, card) VALUES (?1, ?2, ?3) RETURNING rid", params![card.key, card.updated_ms, serde_json::to_string(&*card).unwrap_or_default()], |r| r.get(0))?,
+        None => conn.prepare_cached("INSERT INTO issue (key, updated, card) VALUES (?1, ?2, ?3) RETURNING rid")?
+            .query_row(params![card.key, card.updated_ms, serde_json::to_string(card).unwrap_or_default()], |r| r.get(0))?,
     };
-    index(conn, rid, card, None)?;
+    index(conn, rid, card, Some(""))?;
     Ok(Write::Newer(rid))
 }
 
+/// Rewrites changed index entries. Pass `None` to keep the body of a retained detail.
 fn index(conn: &Connection, rid: i64, card: &Card, body: Option<&str>) -> Result<()> {
-    // Keep the indexed body while the detail it came from is still stored; drop it with it.
-    let body: String = match body {
-        Some(b) => b.to_owned(),
-        None => conn
-            .query_row("SELECT f.body FROM issue_fts f JOIN issue i ON i.rid = f.rowid WHERE f.rowid = ?1 AND i.detail IS NOT NULL", [rid], |r| r.get(0))
-            .optional()?
-            .unwrap_or_default(),
-    };
-    conn.execute("DELETE FROM issue_fts WHERE rowid = ?1", [rid])?;
-    conn.execute(
-        "INSERT INTO issue_fts (rowid, key, summary, body) VALUES (?1, ?2, ?3, ?4)",
-        params![rid, format!("{} {}", card.key, card.key.replace('-', " ")), card.summary, body],
-    )?;
+    let key = format!("{} {}", card.key, card.key.replace('-', " "));
+    let unchanged: bool = conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM issue_fts WHERE rowid = ?1 AND key = ?2 AND summary = ?3 AND (?4 IS NULL OR body = ?4))")?
+        .query_row(params![rid, key, card.summary, body], |r| r.get(0))?;
+    if !unchanged {
+        let stored: Option<String> = if body.is_none() {
+            conn.prepare_cached("SELECT body FROM issue_fts WHERE rowid = ?1")?.query_row([rid], |r| r.get(0)).optional()?
+        } else {
+            None
+        };
+        let body = body.or(stored.as_deref()).unwrap_or_default();
+        conn.prepare_cached("DELETE FROM issue_fts WHERE rowid = ?1")?.execute([rid])?;
+        conn.prepare_cached("INSERT INTO issue_fts (rowid, key, summary, body) VALUES (?1, ?2, ?3, ?4)")?.execute(params![rid, key, card.summary, body])?;
+    }
     Ok(())
 }
 
@@ -587,6 +650,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
     use crate::model::{Category, IssueType, Status};
+
+    #[test]
+    fn batches_keep_order_and_follow_ids_without_borrowing_a_reused_key() {
+        let mut s = Store::memory().unwrap();
+        let mut moved = card("NEW-1", "newest", 20);
+        moved.id = "123".into();
+        let mut replacement = card("OLD-1", "replacement", 30);
+        replacement.id = "456".into();
+        let legacy = card("LEG-1", "legacy", 10);
+        s.put_cards(&[moved.clone(), replacement.clone(), legacy.clone()]).unwrap();
+        // Leftover versions of an id can exist in an old cache.
+        let stale = Card { key: "ALT-1".into(), updated_ms: 19, ..moved.clone() };
+        s.conn.execute("INSERT INTO issue (key, issue_id, updated, card) VALUES (?1, ?2, ?3, ?4)",
+            params![stale.key, stale.id, stale.updated_ms, serde_json::to_string(&stale).unwrap()]).unwrap();
+
+        assert_eq!(
+            s.cards_for([("OLD-1", None), ("OLD-1", Some("123")), ("LEG-1", Some("999")), ("LEG-1", None), ("OLD-1", Some(""))]),
+            [replacement, moved.clone(), legacy.clone()],
+        );
+        let mut cards = [
+            Card { id: "789".into(), updated_ms: 5, ..legacy.clone() },
+            Card { key: "OLD-1".into(), updated_ms: 15, ..moved.clone() },
+            Card { id: "999".into(), ..card("OLD-1", "different", 1) },
+            Card { updated_ms: 25, ..stale },
+        ];
+        let before = cards.clone();
+        current(&s.conn, &mut cards);
+        assert_eq!(cards, [legacy, moved, before[2].clone(), before[3].clone()]);
+    }
 
     fn card(key: &str, summary: &str, updated: i64) -> Card {
         Card {
@@ -863,6 +955,7 @@ mod tests {
         partial.comments_total = 1; // the comment exists, this reading didn't bring it
         s.put_detail(&partial).unwrap();
         assert_eq!(s.detail("PROD-5").unwrap().comments.len(), 1);
+        assert_eq!(s.complete_comments(&full.card).unwrap()[0].id, "1");
         assert_eq!(s.search("antigo", 10).len(), 1, "still indexed");
         // A complete reading with fewer comments: one was deleted, so it goes.
         s.put_detail(&detail(card("PROD-5", "Pix", 10), "descrição")).unwrap();
@@ -881,6 +974,7 @@ mod tests {
         let kept = s.detail("PROD-6").unwrap();
         assert_eq!(kept.comments.len(), 2);
         assert!(kept.missing_comments(), "the failed refresh is still flagged");
+        assert!(s.complete_comments(&kept.card).is_none());
         // A reading that skipped the comments on purpose (the MCP's `comments: false`).
         let mut whole = detail(card("PROD-7", "Cartão", 10), "");
         whole.comments = two.comments.clone();

@@ -104,7 +104,13 @@ fn filter_menu(s: &App, l: &Look, layer: &mut Vec<El>) -> El {
         .key("filter-button");
     // The dot that says filters are on: inside the button (the menu's trigger keeps its role).
     let trigger = if active { trigger.child(el().absolute(18.0, 3.0).w(6.0).h(6.0).radius(3.0).fill(l.accent).a11y_hidden()) } else { trigger };
-    let mut menu = Menu::new("filter-menu").trigger(trigger).open(s.menu == Some(Open::Filter)).on_close(|s: &mut App| s.menu = None).label("Filtrar lista").min_width(240.0);
+    let open = s.menu == Some(Open::Filter);
+    let mut menu = Menu::new("filter-menu").trigger(trigger).open(open).on_close(|s: &mut App| s.menu = None).label("Filtrar lista").min_width(240.0);
+    // Closed, the menu shows only its trigger: its choices (every card counted, by dimension)
+    // aren't worth building.
+    if !open {
+        return menu.build(k, layer);
+    }
     let cards = s.cards();
     let at = s.filter_at();
     let mut any = false;

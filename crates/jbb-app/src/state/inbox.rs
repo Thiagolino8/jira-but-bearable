@@ -311,13 +311,14 @@ impl App {
         let me = self.me.as_ref().map(|u| u.account_id.clone()).unwrap_or_default();
         let keep = if self.in_inbox() && keep_selected { self.selected.as_ref().and_then(|k| self.inbox_id(k)).and_then(|id| Some((id.clone(), self.inbox.bands.band_of(&id)?))) } else { None };
         // The window's copy of each card, where it has another.
+        let newest = self.newest_by_issue();
         let shown: HashMap<String, Card> = self
             .inbox
             .rows
             .iter()
             .filter_map(|r| {
                 // By issue: a card hidden by its triage may have moved to another key meanwhile.
-                let c = self.card_of_issue(&r.card.id).filter(|c| **c != r.card)?;
+                let c = self.card_of_issue(&newest, &r.card.id).filter(|c| **c != r.card)?;
                 Some((r.card.id.clone(), c.clone()))
             })
             .collect();
@@ -326,6 +327,7 @@ impl App {
             self.engine.send(Cmd::Narrow { id, seen, had });
         }
         let b = &self.inbox.bands;
+        let newest = self.newest_by_issue();
         // Shown as the window has it now (a change of ours, a newer reading, a new key).
         let cards: Vec<Card> = b
             .now
@@ -335,7 +337,7 @@ impl App {
             .chain(&b.later)
             .filter_map(|id| {
                 let r = &self.inbox.row(id)?.card;
-                Some(self.card_of_issue(id).unwrap_or(r).clone())
+                Some(self.card_of_issue(&newest, id).unwrap_or(r).clone())
             })
             .collect();
         self.lists.entry(VIEW.into()).or_default().cards = cards;

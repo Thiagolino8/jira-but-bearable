@@ -62,12 +62,8 @@ enum Found {
 /// that issue's newest copy; one known only by its key, the card under that key.
 fn shown_visits(cache: &Store, visits: &[jbb_core::state_db::Visit]) -> Vec<Card> {
     let mut cards: Vec<Card> = Vec::new();
-    for visit in visits {
-        let card = match &visit.issue_id {
-            Some(id) => cache.card_by_id(id),
-            None => cache.card(&visit.key),
-        };
-        if let Some(c) = card.filter(|c| !cards.iter().any(|x| x.same_issue(c) || x.key == c.key)) {
+    for c in cache.cards_for(visits.iter().map(|v| (v.key.as_str(), v.issue_id.as_deref()))) {
+        if !cards.iter().any(|x| x.same_issue(&c) || x.key == c.key) {
             cards.push(c);
         }
         if cards.len() >= SEEN_SHOWN {
@@ -512,6 +508,13 @@ impl Engine {
             Cmd::Local { .. } => {
                 q.local.clear();
                 q.local.push_back(job);
+            }
+            // The window takes only the answer to a list's latest request: an older one still
+            // waiting would only spend a worker and the budget.
+            Cmd::List { ref id, .. } => {
+                let list = id.clone();
+                q.now.retain(|j| !matches!(&j.cmd, Cmd::List { id, .. } if *id == list));
+                q.now.push_back(job);
             }
             Cmd::Remote { .. } | Cmd::Jql { .. } => {
                 let same = std::mem::discriminant(&job.cmd);
@@ -1424,16 +1427,21 @@ impl Engine {
                 }
                 let s = store.as_ref();
                 let projects = s.map(Store::projects).unwrap_or_default();
+                let filters: Vec<Filter> = s.and_then(|s| s.get("filters")).unwrap_or_default();
+                // The favourite filters' lists too: opening one shows its last answer at once, as
+                // the built-in ones.
                 let lists = views::VIEWS
                     .iter()
-                    .filter_map(|v| s?.list(v.id, &views::jql_for(v, &projects.1)).map(|(c, at)| (v.id.to_owned(), c, at)))
+                    .map(|v| (v.id.to_owned(), views::jql_for(v, &projects.1)))
+                    .chain(filters.iter().map(|f| (crate::state::filter_view(f), f.jql.clone())))
+                    .filter_map(|(view, jql)| s?.list(&view, &jql).map(|(c, at)| (view, c, at)))
                     .collect();
                 self.emit_in(
                     id,
                     Ev::Booted {
                         me: s.and_then(|s| s.get("me")),
                         lists,
-                        filters: s.and_then(|s| s.get("filters")).unwrap_or_default(),
+                        filters,
                         projects,
                         capture_project: s.and_then(|s| s.get(CAPTURE_PROJECT)),
                     },
@@ -1704,6 +1712,17 @@ mod tests {
         e.emit(Ev::SignedOut(Ok(())));
         let evs = e.drain();
         assert_eq!(evs.len(), 1, "only the session-less event survives: {evs:?}");
+    }
+
+    #[test]
+    fn a_newer_request_of_a_list_replaces_one_still_waiting() {
+        let e = Engine::idle();
+        let list = |id: &str, req| Cmd::List { id: id.into(), jql: "x".into(), req, reconcile: Vec::new() };
+        e.send(list("mine", 1));
+        e.send(list("sprint", 2));
+        e.send(list("mine", 3));
+        let reqs: Vec<(String, u64)> = lock(&e.queues).now.iter().filter_map(|j| if let Cmd::List { id, req, .. } = &j.cmd { Some((id.clone(), *req)) } else { None }).collect();
+        assert_eq!(reqs, [("sprint".to_owned(), 2), ("mine".to_owned(), 3)]);
     }
 
     #[test]

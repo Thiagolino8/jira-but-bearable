@@ -1,6 +1,7 @@
 //! A blocking Jira Cloud REST client (API v3). Every call runs off the UI thread: the app's
 //! workers and the MCP server own one each. `Client` is cheap to clone and shares connections.
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::time::Duration;
 
@@ -121,6 +122,16 @@ pub struct ChangelogPage {
     pub total: Option<usize>,
 }
 
+/// See [`Client::bulk_changelog_page`].
+#[derive(Debug)]
+pub struct BulkChangelogPage {
+    /// Status changes by issue id, including entries for issues returned with no changes.
+    pub changes: HashMap<String, Vec<StatusChange>>,
+    /// Number of unfiltered history entries per issue on this page.
+    pub entries: HashMap<String, usize>,
+    pub next: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct Client {
     agent: ureq::Agent,
@@ -197,6 +208,28 @@ fn comment(c: &Value) -> Comment {
     }
 }
 
+fn comment_id(c: &Value) -> &str {
+    c["id"].as_str().unwrap_or_default()
+}
+
+/// The first raw entry repeats the previous page's last one, even if it was a duplicate.
+fn append_comments(page: &[Value], last: &mut Option<String>, seen: &mut HashSet<String>, out: &mut Vec<Comment>) -> Option<usize> {
+    let page = if let Some(last) = last {
+        let (overlap, rest) = page.split_first()?;
+        if comment_id(overlap) != last {
+            return None;
+        }
+        rest
+    } else {
+        page
+    };
+    if let Some(c) = page.last() {
+        *last = Some(comment_id(c).to_owned());
+    }
+    out.extend(page.iter().filter(|c| seen.insert(comment_id(c).to_owned())).map(comment));
+    Some(page.len())
+}
+
 /// An issue link as an issue's `issuelinks` holds it, seen from that issue.
 fn link(l: &Value) -> Option<Link> {
     let (other, side, relation) = if l["outwardIssue"].is_object() {
@@ -221,7 +254,11 @@ fn link(l: &Value) -> Option<Link> {
 
 /// The status changes in a changelog history (`created`, `items`).
 fn status_items(h: &Value) -> Vec<StatusChange> {
-    let at_ms = h["created"].as_str().and_then(time::parse_ms).unwrap_or(0);
+    let created = &h["created"];
+    let at_ms = created.as_str().and_then(time::parse_ms).or_else(|| {
+        // The bulk endpoint also returns Unix timestamps as numbers.
+        created.as_i64().map(|t| if t.unsigned_abs() < 100_000_000_000 { t * 1000 } else { t })
+    }).unwrap_or(0);
     h["items"]
         .as_array()
         .into_iter()
@@ -604,9 +641,12 @@ impl Client {
         // otherwise the comments come from their own endpoint, from the first, oldest first.
         let embedded = &f["comment"];
         let mut total = embedded["total"].as_u64().map_or(0, |t| t as usize);
-        let mut comments: Vec<Comment> = embedded["comments"].as_array().into_iter().flatten().map(comment).collect();
+        let raw = embedded["comments"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let mut comments = None;
         let mut partial = false;
-        if all_comments && (embedded["startAt"].as_u64().unwrap_or(0) != 0 || comments.len() != total) {
+        if all_comments && (embedded["startAt"].as_u64().unwrap_or(0) != 0 || raw.len() != total
+            || raw.iter().map(comment_id).collect::<HashSet<_>>().len() != total)
+        {
             // A failed page keeps what the issue carried; `comments_total` tells what's missing.
             // By the id read above: the key could pass on to another issue between requests.
             let by = if crate::model::is_issue_id(&card.id) { card.id.as_str() } else { key };
@@ -616,12 +656,16 @@ impl Client {
                         total = all.len(); // the endpoint's own count wins over the issue's
                     }
                     partial = !complete;
-                    comments = all;
+                    comments = Some(all);
                 }
                 Err(e @ (Error::Ended | Error::RateLimited { .. })) => return Err(e),
                 Err(_) => partial = true,
             }
         }
+        let comments = comments.unwrap_or_else(|| {
+            let mut seen = HashSet::new();
+            raw.iter().filter(|c| seen.insert(comment_id(c))).map(comment).collect()
+        });
         let links = f["issuelinks"].as_array().into_iter().flatten().filter_map(link).collect();
         let attachments = f["attachment"]
             .as_array()
@@ -663,26 +707,19 @@ impl Client {
         let mut last = Vec::new();
         for _ in 0..3 {
             let mut out: Vec<Comment> = Vec::new();
+            let mut seen = HashSet::new();
+            let mut last_id = None;
             let mut start = 0usize;
             let mut total = None;
             let complete = loop {
                 let from = start.saturating_sub(1);
                 let page = self.get(&format!("/rest/api/3/issue/{key}/comment"), &[("startAt", &from.to_string()), ("maxResults", "100"), ("orderBy", "created")])?;
-                let mut got: Vec<Comment> = page["comments"].as_array().into_iter().flatten().map(comment).collect();
+                let got = page["comments"].as_array().map(Vec::as_slice).unwrap_or_default();
                 let end = page["total"].as_u64().map_or(0, |t| t as usize);
-                let overlap = start > 0 && got.first().map(|c| &c.id) != out.last().map(|c| &c.id);
-                if *total.get_or_insert(end) != end || page["startAt"].as_u64().is_some_and(|at| at as usize != from) || overlap {
+                if *total.get_or_insert(end) != end || page["startAt"].as_u64().is_some_and(|at| at as usize != from) {
                     break false; // the set moved under the offsets
                 }
-                if start > 0 {
-                    got.remove(0);
-                }
-                let n = got.len();
-                for c in got {
-                    if !out.iter().any(|x| x.id == c.id) {
-                        out.push(c);
-                    }
-                }
+                let Some(n) = append_comments(got, &mut last_id, &mut seen, &mut out) else { break false };
                 start += n;
                 if n == 0 || start >= end {
                     break start == end && out.len() == end;
@@ -757,6 +794,35 @@ impl Client {
         // An empty page that isn't the last: the caller tries again later from the same place.
         let last = v["isLast"].as_bool().unwrap_or_else(|| total.is_none_or(|t| end >= t));
         Ok(ChangelogPage { changes: page.iter().flat_map(status_items).collect(), entries: page.len(), last, total })
+    }
+
+    /// One page of history for up to 1,000 issue ids. Only status changes are kept, but all
+    /// entries count towards the offset of [`Self::changelog_page`]. The token resumes the batch.
+    pub fn bulk_changelog_page(&self, ids: &[String], next: Option<&str>) -> Result<BulkChangelogPage> {
+        if ids.is_empty() || ids.len() > 1000 || ids.iter().any(|id| !crate::model::is_issue_id(id)) {
+            return Err(Error::Invalid("O histórico em lote exige de 1 a 1.000 ids de cards.".into()));
+        }
+        let mut body = json!({ "issueIdsOrKeys": ids, "maxResults": 100 });
+        if let Some(next) = next {
+            body["nextPageToken"] = json!(next);
+        }
+        let v = self.send("POST", "/rest/api/3/changelog/bulkfetch", &body)?;
+        let groups = v["issueChangeLogs"].as_array().ok_or_else(|| Error::Parse("histórico em lote sem issueChangeLogs".into()))?;
+        let mut changes = HashMap::<_, Vec<_>>::new();
+        let mut entries = HashMap::new();
+        for group in groups {
+            let id = group["issueId"].as_str().filter(|id| crate::model::is_issue_id(id)).ok_or_else(|| Error::Parse("histórico em lote sem issueId válido".into()))?;
+            let histories = group["changeHistories"].as_array().ok_or_else(|| Error::Parse("histórico em lote sem changeHistories".into()))?;
+            changes.entry(id.to_owned()).or_default().extend(histories.iter().flat_map(status_items));
+            *entries.entry(id.to_owned()).or_default() += histories.len();
+        }
+        let next = match &v["nextPageToken"] {
+            Value::Null => None,
+            Value::String(token) if token.is_empty() => None,
+            Value::String(token) => Some(token.clone()),
+            _ => return Err(Error::Parse("histórico em lote com nextPageToken inválido".into())),
+        };
+        Ok(BulkChangelogPage { changes, entries, next })
     }
 
     /// A page of issue `id`'s comments, newest first, from `start_at`, and the total Jira tells.
@@ -994,6 +1060,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn comment_pages_overlap_by_the_last_raw_id_and_keep_the_first_copy() {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let mut last = None;
+        let a = json!({"id": "1"});
+        let b = json!({"id": "2", "author": {"accountId": "first"}});
+        let duplicate = json!({"id": "2", "author": {"accountId": "duplicate"}});
+        let c = json!({"id": "3"});
+        assert_eq!(append_comments(&[a, b, c, duplicate.clone()], &mut last, &mut seen, &mut out), Some(4));
+        assert_eq!(append_comments(&[json!({"id": "3"})], &mut last, &mut seen, &mut out), None);
+        assert_eq!(append_comments(&[duplicate, json!({"id": "4"})], &mut last, &mut seen, &mut out), Some(1));
+        assert_eq!(out.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["1", "2", "3", "4"]);
+        assert_eq!(out[1].author.as_ref().unwrap().account_id, "first");
+    }
+
+    #[test]
+    fn a_bulk_page_merges_repeated_issue_groups_and_keeps_only_status_changes() {
+        let body = json!({
+            "issueChangeLogs": [
+                {"issueId": "1", "changeHistories": [{"created": 1492070429, "items": [
+                    {"fieldId": "summary", "from": "old", "to": "new"},
+                    {"fieldId": "status", "from": "10", "to": "20"}
+                ]}]},
+                {"issueId": "2", "changeHistories": []},
+                {"issueId": "1", "changeHistories": [
+                    {"created": 1492071000000i64, "items": [{"fieldId": "summary", "from": "old", "to": "new"}]},
+                    {"created": 1492071429000i64, "items": [{"fieldId": "status", "from": "20", "to": "30"}]}
+                ]}
+            ],
+            "nextPageToken": "next"
+        }).to_string();
+        let answer = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        let (base, answered) = server(answer, 1, Some(json!({ "issueIdsOrKeys": ["1", "2"], "maxResults": 100 })));
+        let page = client_of(base).bulk_changelog_page(&["1".into(), "2".into()], None).unwrap();
+        let changes = &page.changes["1"];
+        assert_eq!(changes, &[
+            StatusChange { at_ms: 1492070429000, from: "10".into(), to: "20".into() },
+            StatusChange { at_ms: 1492071429000, from: "20".into(), to: "30".into() },
+        ]);
+        assert!(page.changes["2"].is_empty());
+        assert_eq!(page.entries, HashMap::from([("1".into(), 3), ("2".into(), 0)]));
+        assert_eq!(page.next.as_deref(), Some("next"));
+        answered.join().unwrap();
+    }
+
+    #[test]
     fn only_the_impediment_option_flags_a_card() {
         let issue = |options: Value| {
             json!({ "id": "1", "key": "A-1", "fields": {
@@ -1011,7 +1123,7 @@ mod tests {
 
     /// A server answering `answer` (a whole HTTP response) to each of `requests` requests; its
     /// base URL.
-    fn server(answer: String, requests: usize) -> (String, std::thread::JoinHandle<()>) {
+    fn server(answer: String, requests: usize, expected_body: Option<Value>) -> (String, std::thread::JoinHandle<()>) {
         use std::io::{Read, Write};
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = server.local_addr().unwrap().port();
@@ -1028,6 +1140,10 @@ mod tests {
                     if let Some(end) = text.find("\r\n\r\n") {
                         let len = text[..end].lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap())).unwrap_or(0);
                         if got.len() >= end + 4 + len {
+                            if let Some(expected) = &expected_body {
+                                let body: Value = serde_json::from_slice(&got[end + 4..end + 4 + len]).unwrap();
+                                assert_eq!(&body, expected);
+                            }
                             break;
                         }
                     }
@@ -1049,7 +1165,7 @@ mod tests {
     fn one_request_a_minute(body: String, requests: usize) -> (Client, std::thread::JoinHandle<()>) {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let answer = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-        let (base, answered) = server(answer, requests);
+        let (base, answered) = server(answer, requests, None);
         let count = AtomicUsize::new(0);
         (client_of(base).metered(move || if count.fetch_add(1, Ordering::SeqCst).is_multiple_of(2) { Ok(()) } else { Err(Error::Budget { retry_after: 30 }) }), answered)
     }
@@ -1057,7 +1173,7 @@ mod tests {
     #[test]
     fn a_creation_jira_failed_on_is_unsure_and_one_held_here_is_not() {
         let answer = "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 30\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned();
-        let (base, answered) = server(answer, 1);
+        let (base, answered) = server(answer, 1, None);
         let client = client_of(base);
         let sent = client.create_from(&json!({ "fields": {} })).unwrap_err();
         assert!(matches!(sent, Error::Http(503, _)) && capture::unsure(&sent), "{sent:?}");
@@ -1071,7 +1187,7 @@ mod tests {
     fn a_refusal_whose_body_breaks_off_stays_a_refusal() {
         // Says 200 bytes, sends 10 and closes.
         let answer = "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: 200\r\nConnection: close\r\n\r\n{\"errors\":".to_owned();
-        let (base, answered) = server(answer, 1);
+        let (base, answered) = server(answer, 1, None);
         let sent = client_of(base).create_from(&json!({ "fields": {} })).unwrap_err();
         assert!(matches!(sent, Error::Http(400, _)) && !capture::unsure(&sent), "{sent:?}");
         answered.join().unwrap();

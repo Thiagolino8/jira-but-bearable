@@ -275,6 +275,11 @@ fn unconfirmed_text(key: &str) -> String {
     format!("Não deu para confirmar no Jira onde {key} está. Feche o menu e tecle R para tentar de novo.")
 }
 
+/// The id of favourite filter `f`'s view, under which its list is also cached.
+pub fn filter_view(f: &Filter) -> String {
+    format!("filter-{}", f.id)
+}
+
 /// A card's pull requests: when they were last asked for, and the last answer.
 #[derive(Clone, Debug, Default)]
 pub struct Prs {
@@ -524,7 +529,7 @@ impl App {
             .iter()
             .map(|d| ViewDef { id: d.id.into(), title: d.title.into(), hint: d.hint.into(), jql: views::jql_for(d, &self.projects), kind: ViewKind::Builtin }));
         v.push(ViewDef { id: "seen".into(), title: "Abertos aqui".into(), hint: "Os últimos cards que você abriu neste app".into(), jql: String::new(), kind: ViewKind::Seen });
-        v.extend(self.filters.iter().map(|f| ViewDef { id: format!("filter-{}", f.id), title: f.name.clone(), hint: f.jql.clone(), jql: f.jql.clone(), kind: ViewKind::Filter }));
+        v.extend(self.filters.iter().map(|f| ViewDef { id: filter_view(f), title: f.name.clone(), hint: f.jql.clone(), jql: f.jql.clone(), kind: ViewKind::Filter }));
         if !self.search_title.is_empty() {
             v.push(ViewDef { id: "search".into(), title: self.search_title.clone(), hint: String::new(), jql: String::new(), kind: ViewKind::Search });
         }
@@ -561,14 +566,22 @@ impl App {
             .or_else(|| self.seen.iter().find(|c| c.key == key))
     }
 
-    /// Issue `id`'s card as shown, under whatever key the window last saw it: the newest copy
-    /// found, then as [`App::card`] shows its key (our pending change over it).
-    pub(super) fn card_of_issue(&self, id: &str) -> Option<&Card> {
-        if id.is_empty() {
-            return None;
-        }
+    /// The newest copy of each issue the window has, by id, read once for many lookups (see
+    /// [`App::card_of_issue`]). Of copies of the same version, the last seen.
+    pub(super) fn newest_by_issue(&self) -> HashMap<&str, &Card> {
         let copies = self.known.values().chain(self.details.values().map(|d| &d.card)).chain(self.lists.values().flat_map(|l| l.cards.iter())).chain(self.seen.iter());
-        let newest = copies.filter(|c| c.id == id).max_by_key(|c| c.updated_ms)?;
+        let mut out: HashMap<&str, &Card> = HashMap::new();
+        for c in copies.filter(|c| !c.id.is_empty()) {
+            out.entry(c.id.as_str()).and_modify(|n| if c.updated_ms >= n.updated_ms { *n = c }).or_insert(c);
+        }
+        out
+    }
+
+    /// Issue `id`'s card as shown, under whatever key the window last saw it: the newest copy
+    /// (from `newest`, see [`App::newest_by_issue`]), then as [`App::card`] shows its key (our
+    /// pending change over it).
+    pub(super) fn card_of_issue<'a>(&'a self, newest: &HashMap<&str, &'a Card>, id: &str) -> Option<&'a Card> {
+        let newest = *newest.get(id)?;
         self.card(&newest.key).filter(|c| c.id == id).or(Some(newest))
     }
 
@@ -2074,10 +2087,12 @@ impl App {
                         self.select(&k, false, tx);
                     }
                 }
-                // Fetch the top of the list ahead of clicks: opening a card should never wait.
-                let keys: Vec<String> = self.lists.get(&id).map(|l| l.cards.iter().take(PREFETCH).map(|c| c.key.clone()).collect()).unwrap_or_default();
-                for k in keys {
-                    if !self.details.contains_key(&k) {
+                // Fetch the top of the open list ahead of clicks: opening a card should never wait.
+                // A list in the background waits until it's opened (each detail is a few requests
+                // of the account's budget, and switching lists drops them unstarted anyway).
+                if id == self.current {
+                    let keys: Vec<String> = self.lists.get(&id).map(|l| l.cards.iter().take(PREFETCH).filter(|c| !self.details.contains_key(&c.key)).map(|c| c.key.clone()).collect()).unwrap_or_default();
+                    for k in keys {
                         self.ask_detail(k, Need::Prefetch);
                     }
                 }
