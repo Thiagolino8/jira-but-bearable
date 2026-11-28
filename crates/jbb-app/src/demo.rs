@@ -214,7 +214,9 @@ fn inbox(mine: &[Card], grabs: &[Card], rafa: &User) -> InboxData {
         mentions: vec!["u-me".into()],
         mention_names: vec!["Caio Moreira".into()],
     }];
-    let today = now.div_euclid(DAY);
+    // The team's zone (UTC-3): "tomorrow" is the zone's, whatever the hour in UTC.
+    let zone = jbb_core::inbox::Zone::fixed(-10_800);
+    let today = zone.day(now);
     let rows = vec![
         row("PAG-1214", Facts { corrects: vec!["PAG-1180".into()], ..Facts::default() }),
         review,
@@ -226,7 +228,7 @@ fn inbox(mine: &[Card], grabs: &[Card], rafa: &User) -> InboxData {
         row("PAG-1198", Facts { asked: Some(Asked { at_ms: now - 3 * DAY, to: Some("Ana Ribeiro".into()) }), ..Facts::default() }),
     ];
     let read = Read { version_ms: now - 30 * DAY, frontier: Frontier { ms: now - 30 * DAY, id: "1".into() } };
-    InboxData { rows, reads: HashMap::from([("1209".to_owned(), read)]), weights: Weights::default(), zone: jbb_core::inbox::Zone::fixed(-10_800), ..InboxData::default() }
+    InboxData { rows, reads: HashMap::from([("1209".to_owned(), read)]), weights: Weights::default(), zone, ..InboxData::default() }
 }
 
 /// The capture form of a task with every kind of field, filled in part.
