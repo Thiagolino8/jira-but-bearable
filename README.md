@@ -43,6 +43,8 @@ O repositório tem três crates:
 - A busca local do `Ctrl K` tem um worker só dela, que nunca espera rede. Um detalhe já sendo baixado não é pedido de novo.
 - O primeiro frame da cena de demonstração leva cerca de 7 ms de CPU num build de debug.
 
+As [medições de memória em release no Linux](docs/memoria-release-linux.md) cobrem login, demo e carga sintética.
+
 ## Baixar
 
 A página de [Releases](https://github.com/Thiagolino8/jira-but-bearable/releases) tem os pacotes de cada versão, gerados pelo CI:
