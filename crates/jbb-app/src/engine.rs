@@ -1688,7 +1688,50 @@ fn verified(cfg: Config) -> Result<Config, String> {
 
 #[cfg(test)]
 mod tests {
+    use jbb_core::state_db::Visit;
+
     use super::*;
+
+    /// The cache with `cards`, each issue `id` under `key` at version `ms`.
+    fn cache(cards: &[(&str, &str, i64)]) -> Store {
+        let mut s = Store::memory().expect("a store in memory");
+        let cards: Vec<Card> = cards.iter().map(|&(key, id, ms)| Card { id: id.into(), updated_ms: ms, ..crate::testing::card(key) }).collect();
+        s.put_cards(&cards).expect("stored");
+        s
+    }
+
+    fn visit(id: Option<&str>, key: &str) -> Visit {
+        Visit { issue_id: id.map(Into::into), key: key.into(), at_ms: 0, rev: 0 }
+    }
+
+    fn keys(cards: Vec<Card>) -> Vec<String> {
+        cards.into_iter().map(|c| c.key).collect()
+    }
+
+    #[test]
+    fn openings_show_each_issue_once_as_the_cache_has_it_newest() {
+        // Issue 1 moved from PAG-1 to OPS-1; PAG-3 opened before its id was known.
+        let cache = cache(&[("PAG-1", "1", 10), ("OPS-1", "1", 20), ("PAG-2", "2", 10), ("PAG-3", "3", 10)]);
+        let visits = [
+            visit(Some("1"), "PAG-1"), // its newest copy, under the new key
+            visit(None, "PAG-3"),      // by key
+            visit(Some("1"), "OPS-1"), // the same issue again
+            visit(None, "OPS-1"),      // and by its key
+            visit(Some("9"), "PAG-9"), // not in the cache
+            visit(Some("2"), "PAG-2"),
+        ];
+        assert_eq!(keys(shown_visits(&cache, &visits)), ["OPS-1", "PAG-3", "PAG-2"]);
+    }
+
+    #[test]
+    fn openings_shown_stop_at_the_ones_kept() {
+        let cards: Vec<(String, String)> = (1..=SEEN_SHOWN + 5).map(|i| (format!("PAG-{i}"), i.to_string())).collect();
+        let cache = cache(&cards.iter().map(|(k, id)| (k.as_str(), id.as_str(), 1)).collect::<Vec<_>>());
+        let visits: Vec<Visit> = cards.iter().map(|(k, id)| visit(Some(id), k)).collect();
+        let shown = keys(shown_visits(&cache, &visits));
+        assert_eq!(shown.len(), SEEN_SHOWN);
+        assert_eq!(shown.first().map(String::as_str), Some("PAG-1"));
+    }
 
     #[test]
     fn an_ended_session_takes_its_work_and_its_answers_with_it() {

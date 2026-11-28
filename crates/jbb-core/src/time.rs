@@ -72,6 +72,11 @@ pub fn parse_ms(s: &str) -> Option<i64> {
 
 /// An HTTP date (`Sun, 06 Nov 1994 08:49:37 GMT`, RFC 9110's IMF-fixdate) to Unix seconds.
 pub fn parse_http_date(s: &str) -> Option<i64> {
+    parse_http_date_at(s, now)
+}
+
+/// [`parse_http_date`] with `now` for the wall clock: read only for a two-digit year.
+fn parse_http_date_at(s: &str, now: impl FnOnce() -> i64) -> Option<i64> {
     const EN: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     let digits = |x: &str, n: usize| (x.len() == n && x.bytes().all(|b| b.is_ascii_digit())).then(|| x.parse::<i64>().ok()).flatten();
     let day = |x: &str| digits(x, 2).or_else(|| digits(x, 1));
@@ -103,7 +108,7 @@ pub fn parse_http_date(s: &str) -> Option<i64> {
         None => {
             // A two-digit year that would put the date more than 50 years ahead is of the
             // century before.
-            let now = now_ms().div_euclid(1000);
+            let now = now();
             let (y, m, dd) = civil_from_days(now.div_euclid(86_400));
             let limit = days_from_civil(y + 50, m, dd) * 86_400 + now.rem_euclid(86_400);
             let this = at(y / 100 * 100 + yy);
@@ -154,29 +159,97 @@ mod tests {
 
     #[test]
     fn parses_jira_timestamps() {
-        assert_eq!(parse("1970-01-01T00:00:00.000+0000"), Some(0));
-        assert_eq!(parse("2024-01-15T10:30:00.000-0300"), Some(1_705_325_400));
-        assert_eq!(parse("2024-01-15T13:30:00Z"), Some(1_705_325_400));
-        assert_eq!(parse("2024-01-15"), Some(1_705_276_800));
-        assert_eq!(parse_ms("2024-01-15T13:30:00.25Z"), Some(1_705_325_400_250));
-        assert_eq!(parse_ms("2024-01-15T13:30:00.123456+0000"), Some(1_705_325_400_123));
-        assert_eq!(parse_http_date("Mon, 15 Jan 2024 13:30:00 GMT"), Some(1_705_325_400));
-        assert_eq!(parse_http_date("Monday, 15-Jan-24 13:30:00 GMT"), Some(1_705_325_400));
-        assert_eq!(parse_http_date("Mon Jan 15 13:30:00 2024"), Some(1_705_325_400));
-        assert_eq!(parse_http_date("Sunday, 06-Nov-94 08:49:37 GMT"), Some(784_111_777));
-        assert_eq!(parse_http_date("Mon, 15 Jan 2024 13:30 GMT"), None);
-        assert_eq!(parse_http_date("Mon, 15 Jan 99999999999999 13:30:00 GMT"), None);
-        assert_eq!(parse_http_date("Mon, 15 Jan +024 13:30:00 GMT"), None);
-        assert_eq!(parse_http_date("120"), None);
+        for (name, input, expected) in [
+            ("epoch", "1970-01-01T00:00:00.000+0000", Some(0)),
+            ("negative compact offset", "2024-01-15T10:30:00.000-0300", Some(1_705_325_400)),
+            ("UTC", "2024-01-15T13:30:00Z", Some(1_705_325_400)),
+            ("date only", "2024-01-15", Some(1_705_276_800)),
+            ("positive offset crosses UTC midnight", "1970-01-01T00:29:59+00:30", Some(-1)),
+            ("fraction before epoch rounds down", "1969-12-31T23:59:59.999Z", Some(-1)),
+            ("leap day", "2024-02-29", Some(1_709_164_800)),
+            ("unknown zone suffix", "2024-01-15T13:30:00UTC", None),
+        ] {
+            assert_eq!(parse(input), expected, "{name}");
+        }
     }
 
     #[test]
-    fn relative_labels() {
+    fn parses_jira_timestamps_to_milliseconds() {
+        for (name, input, expected) in [
+            ("pads a short fraction", "2024-01-15T13:30:00.25Z", Some(1_705_325_400_250)),
+            ("truncates a long fraction", "2024-01-15T13:30:00.123956+0000", Some(1_705_325_400_123)),
+            ("combines fraction and offset", "1970-01-01T00:30:00.004+00:30", Some(4)),
+            ("no fraction", "1970-01-01T00:00:01Z", Some(1000)),
+            ("truncated time", "2024-01-15T13:30", None),
+        ] {
+            assert_eq!(parse_ms(input), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn parses_http_date_formats_and_rejects_malformed_headers() {
         let now = 1_705_325_400;
-        assert_eq!(relative(now - 10, now), "agora");
-        assert_eq!(relative(now - 300, now), "5 min");
-        assert_eq!(relative(now - 86_400 - 10, now), "ontem");
-        assert_eq!(relative(now - 86_400 * 30, now), "16 dez 2023");
-        assert_eq!(absolute(1_705_325_400, -10_800), "15 jan 2024, 10:30");
+        // Through the public parser: none of these reads the clock.
+        for (name, input, expected) in [
+            ("IMF-fixdate", "Mon, 15 Jan 2024 13:30:00 GMT", Some(now)),
+            ("asctime", "Mon Jan 15 13:30:00 2024", Some(now)),
+            ("missing seconds", "Mon, 15 Jan 2024 13:30 GMT", None),
+            ("extra time component", "Mon, 15 Jan 2024 13:30:00:00 GMT", None),
+            ("oversized year", "Mon, 15 Jan 99999999999999 13:30:00 GMT", None),
+            ("signed year", "Mon, 15 Jan +024 13:30:00 GMT", None),
+            ("delta seconds", "120", None),
+        ] {
+            assert_eq!(parse_http_date(input), expected, "{name}");
+            assert_eq!(parse_http_date_at(input, || panic!("{name}: the clock read for a four-digit year or a malformed date")), expected, "{name}");
+        }
+        for (name, input, expected) in [
+            ("RFC 850", "Monday, 15-Jan-24 13:30:00 GMT", now),
+            ("RFC 850 previous century", "Sunday, 06-Nov-94 08:49:37 GMT", 784_111_777),
+        ] {
+            assert_eq!(parse_http_date_at(input, || now), Some(expected), "{name}");
+        }
+    }
+
+    #[test]
+    fn rfc_850_uses_the_previous_century_only_past_fifty_years() {
+        let now = 1_705_325_400; // 2024-01-15 13:30:00 UTC
+        for (name, input, expected) in [
+            ("one second before", "Monday, 15-Jan-74 13:29:59 GMT", 3_283_248_599),
+            ("exactly fifty years", "Monday, 15-Jan-74 13:30:00 GMT", 3_283_248_600),
+            ("one second after", "Tuesday, 15-Jan-74 13:30:01 GMT", 127_488_601),
+        ] {
+            assert_eq!(parse_http_date_at(input, || now), Some(expected), "{name}");
+        }
+    }
+
+    #[test]
+    fn relative_labels_change_at_the_display_boundaries() {
+        let now = 1_705_325_400;
+        for (name, age, expected) in [
+            ("last second of now", 44, "agora"),
+            ("first minute label", 45, "1 min"),
+            ("whole minutes", 3599, "59 min"),
+            ("first hour", 3600, "1 h"),
+            ("last second before yesterday", 86_399, "23 h"),
+            ("first second of yesterday", 86_400, "ontem"),
+            ("last second of yesterday", 2 * 86_400 - 1, "ontem"),
+            ("first second of two days ago", 2 * 86_400, "2 d"),
+            ("last second before a week", 7 * 86_400 - 1, "6 d"),
+            ("first dated label", 7 * 86_400, "8 jan"),
+            ("date in the previous year", 30 * 86_400, "16 dez 2023"),
+        ] {
+            assert_eq!(relative(now - age, now), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn absolute_formats_the_local_date_and_time() {
+        for (name, timestamp, offset, expected) in [
+            ("same date", 1_705_325_400, -10_800, "15 jan 2024, 10:30"),
+            ("previous date", 0, -1800, "31 dez 1969, 23:30"),
+            ("next date", 86_100, 600, "2 jan 1970, 00:05"),
+        ] {
+            assert_eq!(absolute(timestamp, offset), expected, "{name}");
+        }
     }
 }

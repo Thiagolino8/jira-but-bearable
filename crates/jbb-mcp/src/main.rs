@@ -5,7 +5,7 @@
 
 use std::io::{BufRead, Write};
 
-use jbb_core::model::{Card, Detail, looks_like_key};
+use jbb_core::model::{Card, Detail, Transition, looks_like_key};
 use jbb_core::{Client, Config, FieldIds, Store, User, ipc, jira, time, views};
 use serde_json::{Value, json};
 
@@ -159,6 +159,30 @@ fn limit(args: &Value) -> usize {
 /// Jira account ids: 24 hex digits for older accounts, `<number>:<uuid>` for newer ones.
 fn looks_like_account_id(s: &str) -> bool {
     (s.len() == 24 && s.chars().all(|c| c.is_ascii_hexdigit())) || s.split_once(':').is_some_and(|(a, b)| !a.is_empty() && !b.is_empty() && !s.contains(char::is_whitespace))
+}
+
+fn pick<'a>(transitions: &'a [Transition], to: &str) -> Option<&'a Transition> {
+    let to = to.to_lowercase();
+    transitions.iter().find(|t| t.id == to)
+        .or_else(|| transitions.iter().find(|t| t.name.to_lowercase() == to))
+        .or_else(|| transitions.iter().find(|t| t.to.name.to_lowercase() == to))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Who<'a> {
+    Me,
+    Nobody,
+    Account(&'a str),
+    Name(&'a str),
+}
+
+fn assignee(who: &str) -> Who<'_> {
+    match who.to_lowercase().as_str() {
+        "me" | "eu" => Who::Me,
+        "none" | "ninguém" | "ninguem" => Who::Nobody,
+        _ if looks_like_account_id(who) => Who::Account(who),
+        _ => Who::Name(who),
+    }
 }
 
 const NO_CONFIG: &str = "Sem credenciais do Jira. Entre pelo app (jbb) uma vez, ou defina JIRA_SITE, JIRA_EMAIL e JIRA_API_TOKEN \
@@ -344,18 +368,13 @@ fn call(cx: &mut Ctx, name: &str, args: &Value) -> ToolResult {
         }
         "jira_transition" => {
             let key = key_arg(args, "key")?;
-            let to = arg(args, "to")?.to_lowercase();
+            let to = arg(args, "to")?;
             let client = cx.client()?.clone();
             let ts = client.transitions(&key).map_err(|e| e.to_string())?;
-            let t = ts
-                .iter()
-                .find(|t| t.id == to)
-                .or_else(|| ts.iter().find(|t| t.name.to_lowercase() == to))
-                .or_else(|| ts.iter().find(|t| t.to.name.to_lowercase() == to))
-                .ok_or_else(|| {
-                    let names: Vec<String> = ts.iter().map(|t| format!("{} → {}", t.name, t.to.name)).collect();
-                    format!("Nenhuma transição \"{to}\" em {key}. Disponíveis: {}", names.join("; "))
-                })?;
+            let t = pick(&ts, to).ok_or_else(|| {
+                let names: Vec<String> = ts.iter().map(|t| format!("{} → {}", t.name, t.to.name)).collect();
+                format!("Nenhuma transição \"{}\" em {key}. Disponíveis: {}", to.to_lowercase(), names.join("; "))
+            })?;
             client.transition(&key, &t.id).map_err(|e| e.to_string())?;
             let _ = cx.detail(&key, true);
             Ok(format!("{key} movido para {}.", t.to.name))
@@ -374,15 +393,15 @@ fn call(cx: &mut Ctx, name: &str, args: &Value) -> ToolResult {
                 return Ok(format!("{key} atribuído a accountId {account}."));
             }
             let who = arg(args, "assignee").map_err(|_| "Informe `assignee` ou `account_id`.".to_owned())?;
-            let (account, label) = match who.to_lowercase().as_str() {
-                "me" | "eu" => {
+            let (account, label) = match assignee(who) {
+                Who::Me => {
                     let me = cx.me()?;
                     (Some(me.account_id), me.name)
                 }
-                "none" | "ninguém" | "ninguem" => (None, "ninguém".to_owned()),
+                Who::Nobody => (None, "ninguém".to_owned()),
                 // An account id goes straight to Jira: the people search matches names, not ids.
-                _ if looks_like_account_id(who) => (Some(who.to_owned()), format!("accountId {who}")),
-                _ => {
+                Who::Account(who) => (Some(who.to_owned()), format!("accountId {who}")),
+                Who::Name(who) => {
                     let people = cx.client()?.assignable(&key, who).map_err(|e| e.to_string())?;
                     match people.as_slice() {
                         [u] => (Some(u.account_id.clone()), u.name.clone()),
@@ -493,9 +512,13 @@ fn list_text(title: &str, cards: &[Card]) -> String {
 
 fn issue_text(cx: &mut Ctx, key: &str, comments: bool) -> ToolResult {
     let d = cx.detail(key, comments)?;
-    let c = &d.card;
     let now = time::now();
     let url = cx.cfg.as_ref().map(|x| x.browse_url(key)).unwrap_or_default();
+    Ok(render(&d, url, comments, now))
+}
+
+fn render(d: &Detail, url: String, comments: bool, now: i64) -> String {
+    let c = &d.card;
     let mut s = format!("# {} {}\n\n", c.key, c.summary);
     let mut field = |k: &str, v: String| s.push_str(&format!("- **{k}:** {v}\n"));
     field("Status", format!("{} ({})", c.status.name, c.status.category.label()));
@@ -566,5 +589,8 @@ fn issue_text(cx: &mut Ctx, key: &str, comments: bool) -> ToolResult {
             s.push_str(&format!("\n### {who} · {}\n\n{}\n", time::relative(cm.created(), now), cm.body));
         }
     }
-    Ok(s)
+    s
 }
+
+#[cfg(test)]
+mod tests;

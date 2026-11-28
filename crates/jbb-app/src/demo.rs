@@ -2,7 +2,6 @@
 //! design can be checked without a Jira account.
 
 use jbb_core::model::{Card, Category, Comment, Detail, IssueType, Link, ParentRef, Side, Status, User};
-use jbb_core::time;
 
 use std::collections::HashMap;
 
@@ -24,9 +23,9 @@ fn kind(name: &str) -> IssueType {
     IssueType { id: format!("t-{name}"), name: name.into(), subtask: name == "Subtarefa", level: if name == "Epic" { 1 } else { 0 } }
 }
 
+/// A card of the demo updated `hours_ago` before `now` (Unix seconds).
 #[allow(clippy::too_many_arguments)]
-fn card(key: &str, summary: &str, st: Status, k: &str, prio: &str, who: Option<User>, parent: Option<(&str, &str)>, hours_ago: i64) -> Card {
-    let now = time::now();
+fn card(now: i64, key: &str, summary: &str, st: Status, k: &str, prio: &str, who: Option<User>, parent: Option<(&str, &str)>, hours_ago: i64) -> Card {
     Card {
         key: key.into(),
         id: String::new(),
@@ -49,7 +48,12 @@ fn card(key: &str, summary: &str, st: Status, k: &str, prio: &str, who: Option<U
 
 const EPIC: (&str, &str) = ("PAG-1180", "Checkout em uma página");
 
+/// The demo's open card, first of "mine", with the detail, pull requests and comments shown.
+pub const TOP: &str = "PAG-1214";
+
+/// The demo, dated by the window's clock (see `App::clock`).
 pub fn load(s: &mut App) {
+    let now = (s.clock)() / 1000;
     let me = user("u-me", "Caio Moreira");
     let bia = user("u-bia", "Bia Santos");
     let rafa = user("u-rafa", "Rafael Okada");
@@ -59,31 +63,30 @@ pub fn load(s: &mut App) {
     let done = || status("Concluído", Category::Done);
 
     let mine = vec![
-        card("PAG-1214", "Pix: QR code expira antes do tempo mostrado na tela", doing(), "Bug", "Highest", Some(me.clone()), Some(EPIC), 0),
-        card("PAG-1209", "Guardar o último método de pagamento usado por cliente", review(), "Story", "High", Some(me.clone()), Some(EPIC), 3),
-        card("PAG-1201", "Trocar polling do status do Pix por webhook", doing(), "Task", "Medium", Some(me.clone()), None, 20),
-        card("PAG-1226", "Mensagem de erro do cartão recusado sem motivo legível", todo(), "Bug", "High", Some(me.clone()), Some(EPIC), 5),
-        card("PAG-1230", "Teste de carga do endpoint de captura", todo(), "Task", "Medium", Some(me.clone()), None, 30),
-        card("PAG-1198", "Remover flag antiga do checkout v1", todo(), "Task", "Low", Some(me.clone()), None, 80),
-        card("PAG-1187", "Boleto: linha digitável copiada com espaços", done(), "Bug", "Medium", Some(me.clone()), Some(EPIC), 50),
-        card("PAG-1175", "Documentar contrato do evento payment.captured", done(), "Task", "Low", Some(me.clone()), None, 120),
+        card(now, TOP, "Pix: QR code expira antes do tempo mostrado na tela", doing(), "Bug", "Highest", Some(me.clone()), Some(EPIC), 0),
+        card(now, "PAG-1209", "Guardar o último método de pagamento usado por cliente", review(), "Story", "High", Some(me.clone()), Some(EPIC), 3),
+        card(now, "PAG-1201", "Trocar polling do status do Pix por webhook", doing(), "Task", "Medium", Some(me.clone()), None, 20),
+        card(now, "PAG-1226", "Mensagem de erro do cartão recusado sem motivo legível", todo(), "Bug", "High", Some(me.clone()), Some(EPIC), 5),
+        card(now, "PAG-1230", "Teste de carga do endpoint de captura", todo(), "Task", "Medium", Some(me.clone()), None, 30),
+        card(now, "PAG-1198", "Remover flag antiga do checkout v1", todo(), "Task", "Low", Some(me.clone()), None, 80),
+        card(now, "PAG-1187", "Boleto: linha digitável copiada com espaços", done(), "Bug", "Medium", Some(me.clone()), Some(EPIC), 50),
+        card(now, "PAG-1175", "Documentar contrato do evento payment.captured", done(), "Task", "Low", Some(me.clone()), None, 120),
     ];
     let grabs = vec![
-        card("PAG-1232", "Parcelamento: total exibido difere do cobrado em 1 centavo", todo(), "Bug", "High", None, Some(EPIC), 2),
-        card("PAG-1229", "Cupom não aplica quando o carrinho tem item de assinatura", todo(), "Bug", "Medium", None, None, 9),
-        card("PAG-1224", "Spike: tokenização de cartão com o novo provedor", todo(), "Story", "Medium", None, None, 26),
+        card(now, "PAG-1232", "Parcelamento: total exibido difere do cobrado em 1 centavo", todo(), "Bug", "High", None, Some(EPIC), 2),
+        card(now, "PAG-1229", "Cupom não aplica quando o carrinho tem item de assinatura", todo(), "Bug", "Medium", None, None, 9),
+        card(now, "PAG-1224", "Spike: tokenização de cartão com o novo provedor", todo(), "Story", "Medium", None, None, 26),
     ];
     let sprint: Vec<Card> = mine
         .iter()
         .cloned()
         .chain(grabs.iter().cloned())
         .chain([
-            card("PAG-1219", "Retry com backoff na notificação de estorno", doing(), "Task", "Medium", Some(bia.clone()), None, 4),
-            card("PAG-1216", "Página de recibo com link de segunda via", review(), "Story", "Medium", Some(rafa.clone()), Some(EPIC), 7),
+            card(now, "PAG-1219", "Retry com backoff na notificação de estorno", doing(), "Task", "Medium", Some(bia.clone()), None, 4),
+            card(now, "PAG-1216", "Página de recibo com link de segunda via", review(), "Story", "Medium", Some(rafa.clone()), Some(EPIC), 7),
         ])
         .collect();
 
-    let now = time::now();
     let mut top = mine[0].clone();
     top.labels = vec!["pix".into(), "cliente-reclamou".into()];
     let detail = Detail {
@@ -118,9 +121,9 @@ Quem paga entre o minuto 15 e o 30 recebe erro e o pedido fica pendente.\n\n\
             },
         ],
         children: vec![
-            card("PAG-1215", "Ler validade da configuração da loja", done(), "Subtarefa", "Medium", Some(me.clone()), None, 1),
-            card("PAG-1217", "Contagem regressiva usa o horário do servidor", doing(), "Subtarefa", "Medium", Some(me.clone()), None, 1),
-            card("PAG-1218", "Teste de ponta a ponta com 16 minutos", todo(), "Subtarefa", "Medium", None, None, 1),
+            card(now, "PAG-1215", "Ler validade da configuração da loja", done(), "Subtarefa", "Medium", Some(me.clone()), None, 1),
+            card(now, "PAG-1217", "Contagem regressiva usa o horário do servidor", doing(), "Subtarefa", "Medium", Some(me.clone()), None, 1),
+            card(now, "PAG-1218", "Teste de ponta a ponta com 16 minutos", todo(), "Subtarefa", "Medium", None, None, 1),
         ],
         full_children: 3,
         children_partial: false,
@@ -189,14 +192,13 @@ fn prs() -> jbb_core::github::Found {
 pub fn load_inbox(s: &mut App) {
     let list = |id: &str| s.lists.get(id).map(|l| l.cards.clone()).unwrap_or_default();
     let (mine, grabs) = (list("mine"), list("up-for-grabs"));
-    let attention = inbox(&mine, &grabs, &user("u-rafa", "Rafael Okada"));
+    let attention = inbox((s.clock)(), &mine, &grabs, &user("u-rafa", "Rafael Okada"));
     s.inbox_arrived(s.inbox.req(), Ok(Box::new(attention)), false);
 }
 
 /// The inbox of the made-up team, as the engine would read it: a correction, a comment that
 /// mentions me, a review standing still, a due date, an impediment and the rest.
-fn inbox(mine: &[Card], grabs: &[Card], rafa: &User) -> InboxData {
-    let now = time::now() * 1000;
+fn inbox(now: i64, mine: &[Card], grabs: &[Card], rafa: &User) -> InboxData {
     const DAY: i64 = 86_400_000;
     let with_id = |c: &Card| Card { id: c.key.trim_start_matches("PAG-").into(), ..c.clone() };
     let find = |key: &str| mine.iter().chain(grabs).find(|c| c.key == key).map(with_id).expect("a card of the demo");
@@ -218,7 +220,7 @@ fn inbox(mine: &[Card], grabs: &[Card], rafa: &User) -> InboxData {
     let zone = jbb_core::inbox::Zone::fixed(-10_800);
     let today = zone.day(now);
     let rows = vec![
-        row("PAG-1214", Facts { corrects: vec!["PAG-1180".into()], ..Facts::default() }),
+        row(TOP, Facts { corrects: vec!["PAG-1180".into()], ..Facts::default() }),
         review,
         row("PAG-1226", Facts { due_day: Some(today + 1), ..Facts::default() }),
         row("PAG-1201", Facts { flagged: true, ..Facts::default() }),

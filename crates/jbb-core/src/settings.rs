@@ -128,9 +128,7 @@ impl Settings {
 mod tests {
     use super::*;
 
-    fn kind(id: &str, name: &str) -> IssueType {
-        IssueType { id: id.into(), name: name.into(), subtask: false, level: 0 }
-    }
+    use crate::test_support::issue_type as kind;
 
     #[test]
     fn parses_corrections_and_main_boards() {
@@ -142,6 +140,9 @@ mod tests {
 
             [boards]
             PAG = 42
+
+            [repos.PAG]
+            github = "org/pagamentos"
             "#,
         )
         .unwrap();
@@ -150,8 +151,7 @@ mod tests {
         assert!(s.corrections.is_type(&kind("1", "defeito")));
         assert!(s.corrections.is_type(&kind("10004", "Outro nome")));
         assert!(!s.corrections.is_type(&kind("1", "Bug")), "a list set is the whole list");
-        let r = Settings::parse("[repos.PAG]\ngithub = \"org/pagamentos\"").unwrap();
-        assert_eq!(r.repos["PAG"].github.as_deref(), Some("org/pagamentos"));
+        assert_eq!(s.repos["PAG"].github.as_deref(), Some("org/pagamentos"));
     }
 
     #[test]
@@ -169,15 +169,19 @@ mod tests {
         assert_eq!(s.inbox.work_hours, WorkHours { start_min: 510, end_min: 1020 });
         assert_eq!(s.inbox.work_days.0, [true, false, true, false, true, true, true]);
         assert_eq!(Settings::default().inbox.work_days.0, [true, true, true, true, true, false, false]);
-        let e = Settings::parse("[inbox]\nwork_hours = \"18:00-09:00\"").unwrap_err();
-        assert!(e.contains("line 2") && e.contains("18:00-09:00"), "{e}");
-        assert!(Settings::parse("[inbox]\nwork_days = \"seg-xyz\"").is_err());
     }
 
     #[test]
-    fn a_typo_is_an_error_with_its_place() {
-        let e = Settings::parse("[corrections]\nlinks = [{ type_id = \"1\", parent_side = \"up\" }]").unwrap_err();
-        assert!(e.contains("line 2"), "{e}");
-        assert!(Settings::parse("[correction]\n").is_err(), "an unknown section isn't ignored");
+    fn invalid_settings_report_the_location_and_bad_input() {
+        for (name, input, line, value) in [
+            ("reversed work hours", "[inbox]\nwork_hours = \"18:00-09:00\"", "line 2", "18:00-09:00"),
+            ("unknown weekday", "[inbox]\nwork_days = \"seg-xyz\"", "line 2", "seg-xyz"),
+            ("unknown link side", "[corrections]\nlinks = [{ type_id = \"1\", parent_side = \"up\" }]", "line 2", "\"up\""),
+            ("unknown section", "[correction]\n", "line 1", "[correction]"),
+        ] {
+            let error = Settings::parse(input).expect_err(name);
+            assert!(error.contains(line), "{name}: {error}");
+            assert!(error.contains(value), "{name}: {error}");
+        }
     }
 }

@@ -11,18 +11,35 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Nobody debugs a CI build: without debug info the crates build and link faster and the
+  # cache is smaller.
+  CARGO_PROFILE_DEV_DEBUG: 0
 
 jobs:
-  check:
-    name: Testes e Clippy
+  # Tests and Clippy share no artifacts (a build against a check), so they run side by side.
+  test:
+    name: Testes
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
       - name: Dependências de sistema
         run: sudo apt-get update && sudo apt-get install -y pkg-config libwayland-dev libxkbcommon-dev
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Testes
         run: cargo test --workspace --locked
+
+  clippy:
+    name: Clippy
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependências de sistema
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libwayland-dev libxkbcommon-dev
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
@@ -40,5 +57,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build
         run: cargo build --workspace --release --locked

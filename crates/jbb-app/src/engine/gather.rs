@@ -86,26 +86,34 @@ struct Dated<T> {
     value: T,
 }
 
-fn fresh<T: serde::de::DeserializeOwned>(store: &Option<Store>, key: &str) -> Option<T> {
-    store.as_ref()?.get::<Dated<T>>(key).filter(|d| time::now_ms() - d.at_ms < HOUR_MS).map(|d| d.value)
+impl<T> Dated<T> {
+    /// Read less than an hour before `now_ms`.
+    fn holds_at(&self, now_ms: i64) -> bool {
+        now_ms - self.at_ms < HOUR_MS
+    }
 }
 
-fn keep<T: serde::Serialize>(store: &Option<Store>, key: &str, value: &T) {
+/// `now` is the wall clock (`time::now_ms`) in these: read once the cache has answered.
+fn fresh<T: serde::de::DeserializeOwned>(store: &Option<Store>, key: &str, now: impl FnOnce() -> i64) -> Option<T> {
+    store.as_ref()?.get::<Dated<T>>(key).filter(|d| d.holds_at(now())).map(|d| d.value)
+}
+
+fn keep<T: serde::Serialize>(store: &Option<Store>, key: &str, value: &T, now: impl FnOnce() -> i64) {
     if let Some(s) = store {
-        let _ = s.set(key, &Dated { at_ms: time::now_ms(), value });
+        let _ = s.set(key, &Dated { at_ms: now(), value });
     }
 }
 
 /// A value of the cache's read within the hour; else Jira's (`read`, kept); else the cache's
 /// however old. A stop (the budget out, a pause) marks the reading `stopped`: it goes on soon.
-fn kept_or<T: serde::Serialize + serde::de::DeserializeOwned>(store: &Option<Store>, key: &str, stopped: &mut bool, read: impl FnOnce() -> Result<T, Error>) -> Option<T> {
-    if let Some(v) = fresh(store, key) {
+fn kept_or<T: serde::Serialize + serde::de::DeserializeOwned>(store: &Option<Store>, key: &str, now: impl Fn() -> i64, stopped: &mut bool, read: impl FnOnce() -> Result<T, Error>) -> Option<T> {
+    if let Some(v) = fresh(store, key, &now) {
         return Some(v);
     }
     if !*stopped {
         match read() {
             Ok(v) => {
-                keep(store, key, &v);
+                keep(store, key, &v, now);
                 return Some(v);
             }
             Err(e) => *stopped |= stops(&e),
@@ -341,9 +349,9 @@ impl Engine {
         let mut searched = if resume && last.pending.is_empty() { last } else { search(&client, &ids, &settings, last, resume)? };
         let rows = std::mem::take(&mut searched.rows);
         let mut stopped = false;
-        let categories: HashMap<String, Category> = kept_or(store, "statuses", &mut stopped, || client.status_categories()).unwrap_or_default();
-        let blocks_type: Option<String> = kept_or(store, "blocks_type", &mut stopped, || client.blocks_type()).flatten();
-        let zone = kept_or::<Option<String>>(store, ZONE, &mut stopped, || client.time_zone()).flatten().and_then(|z| Zone::named(&z)).unwrap_or_else(Zone::system);
+        let categories: HashMap<String, Category> = kept_or(store, "statuses", time::now_ms, &mut stopped, || client.status_categories()).unwrap_or_default();
+        let blocks_type: Option<String> = kept_or(store, "blocks_type", time::now_ms, &mut stopped, || client.blocks_type()).flatten();
+        let zone = kept_or::<Option<String>>(store, ZONE, time::now_ms, &mut stopped, || client.time_zone()).flatten().and_then(|z| Zone::named(&z)).unwrap_or_else(Zone::system);
         let reads = lock(&state).reads().map_err(|e| e.to_string())?;
         let triages = lock(&state).triages().map_err(|e| e.to_string())?;
         let mut samples: Samples = store.as_ref().and_then(|s| s.get(SAMPLES)).unwrap_or_default();
@@ -561,10 +569,10 @@ impl Engine {
         let list = format!("board_ids:{project}");
         let kept_list: Option<Dated<Vec<u64>>> = store.as_ref().and_then(|s| s.get(&list));
         let ids: Vec<u64> = match kept_list {
-            Some(d) if now - d.at_ms < HOUR_MS => d.value,
+            Some(d) if d.holds_at(now) => d.value,
             kept => match self.board_ids(id, client, project, store, stopped) {
                 Some(ids) => {
-                    keep(store, &list, &ids);
+                    keep(store, &list, &ids, time::now_ms);
                     ids
                 }
                 None => kept?.value,
@@ -577,7 +585,7 @@ impl Engine {
             let kept = store.as_ref().and_then(|s| s.get::<Dated<(u64, Board)>>(&format!("board:{b}"))).filter(|d| !self.board_forgotten_since(b, d.value.0));
             match kept {
                 Some(d) => {
-                    if now - d.at_ms >= HOUR_MS {
+                    if !d.holds_at(now) {
                         due.push((Some(d.at_ms), b));
                     }
                     have.insert(b, d.value.1);
@@ -593,7 +601,7 @@ impl Engine {
             let epoch = self.boards_epoch();
             match client.board(b) {
                 Ok(board) => {
-                    keep(store, &format!("board:{b}"), &(epoch, &board));
+                    keep(store, &format!("board:{b}"), &(epoch, &board), time::now_ms);
                     have.insert(b, board);
                 }
                 Err(e) => *stopped |= stops(&e),
@@ -606,10 +614,10 @@ impl Engine {
     /// budget stopped the last reading (within the hour); none until they're all read.
     fn board_ids(&self, id: u64, client: &Client, project: &str, store: &Option<Store>, stopped: &mut bool) -> Option<Vec<u64>> {
         let partial = format!("board_ids_partial:{project}");
-        let (mut got, mut start): (Vec<u64>, u64) = fresh(store, &partial).unwrap_or_default();
+        let (mut got, mut start): (Vec<u64>, u64) = fresh(store, &partial, time::now_ms).unwrap_or_default();
         loop {
             if *stopped || self.generation() != id {
-                keep(store, &partial, &(&got, start));
+                keep(store, &partial, &(&got, start), time::now_ms);
                 return None;
             }
             match client.board_ids_page(project, start) {
@@ -618,14 +626,14 @@ impl Engine {
                     match p.next {
                         Some(next) => start = next,
                         None => {
-                            keep(store, &partial, &(Vec::<u64>::new(), 0u64));
+                            keep(store, &partial, &(Vec::<u64>::new(), 0u64), time::now_ms);
                             return p.trusted.then_some(got);
                         }
                     }
                 }
                 Err(e) => {
                     *stopped |= stops(&e);
-                    keep(store, &partial, &(&got, start));
+                    keep(store, &partial, &(&got, start), time::now_ms);
                     return None;
                 }
             }
@@ -712,5 +720,113 @@ impl Engine {
                 let _ = s.set(&key, &scan);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use jbb_core::model::{Comment, IssueType, Status};
+
+    use super::*;
+    use crate::testing::{NOW, card, detail_of};
+
+    fn store() -> Option<Store> {
+        Some(Store::memory().expect("a store in memory"))
+    }
+
+    /// `value` stored under `key` `age_ms` ago.
+    fn stored(store: &Option<Store>, key: &str, value: &str, age_ms: i64) {
+        let s = store.as_ref().expect("a store");
+        s.set(key, &Dated { at_ms: NOW - age_ms, value }).expect("stored");
+    }
+
+    fn gathered(card: Card) -> Gathered {
+        Gathered { card, links: Vec::new(), subtasks: Vec::new(), due_day: None, flagged: false, sprint_end_ms: None, changes: None }
+    }
+
+    /// A bug subtask (a correction, as the default settings read it) `key`, issue `id`, of
+    /// parent `parent` (its issue id).
+    fn fix(key: &str, id: &str, parent: &str) -> Card {
+        let kind = IssueType { id: "10003".into(), name: "Bug".into(), subtask: true, level: -1 };
+        Card { id: id.into(), kind, parent: Some(ParentRef { id: parent.into(), key: format!("PAG-{parent}"), summary: String::new() }), ..card(key) }
+    }
+
+    #[test]
+    fn merge_keeps_the_newest_copy_of_each_issue() {
+        let at = |key: &str, id: &str, ms: i64| gathered(Card { id: id.into(), updated_ms: ms, ..card(key) });
+        let mut rows = vec![at("PAG-1", "1", 10), at("PAG-2", "2", 10)];
+        // Issue 1 newer under a new key, issue 2 older, issue 3 new.
+        merge(&mut rows, vec![at("OPS-1", "1", 20), at("PAG-2", "2", 5), at("PAG-3", "3", 1)]);
+        let got: Vec<(&str, i64)> = rows.iter().map(|g| (g.card.key.as_str(), g.card.updated_ms)).collect();
+        assert_eq!(got, [("OPS-1", 20), ("PAG-2", 10), ("PAG-3", 1)]);
+    }
+
+    #[test]
+    fn related_asks_for_open_parents_and_corrections_not_read_yet() {
+        let done = Status { id: "3".into(), name: "Concluído".into(), category: Category::Done };
+        let mut story = gathered(Card { id: "4".into(), ..card("PAG-4") });
+        // Its embedded subtasks: an open correction, a done one, and one that isn't a correction.
+        story.subtasks = vec![fix("PAG-5", "600", ""), Card { status: done, ..fix("PAG-6", "601", "") }, Card { id: "602".into(), ..card("PAG-7") }];
+        let rows = [
+            gathered(fix("PAG-1", "1", "500")),
+            gathered(fix("PAG-2", "2", "500")), // the same parent: asked once
+            gathered(fix("PAG-3", "3", "2")),   // a parent read already
+            gathered(fix("PAG-8", "8", "PAG-9")), // no issue id to ask by
+            story,
+        ];
+        assert_eq!(related(&rows, &Settings::default()), ["500", "600"]);
+    }
+
+    #[test]
+    fn whole_needs_every_comment_of_a_version_at_least_that_new() {
+        let comment = Comment { id: "1".into(), author: None, created_ms: 0, edited: false, body: String::new(), mentions: Vec::new(), mention_names: Vec::new() };
+        let d = Detail { comments: vec![comment], comments_total: 1, ..detail_of(Card { updated_ms: 10, ..card("PAG-1") }) };
+        assert!(whole(&d, 10) && whole(&d, 9));
+        assert!(!whole(&d, 11), "an older version");
+        assert!(!whole(&Detail { comments_total: 2, ..d.clone() }, 10), "a comment missing");
+        assert!(!whole(&Detail { comments_partial: true, ..d }, 10), "cut short");
+    }
+
+    #[test]
+    fn a_cached_value_holds_for_just_under_an_hour() {
+        let at = |age_ms: i64| Dated { at_ms: NOW - age_ms, value: () }.holds_at(NOW);
+        assert!(at(0) && at(HOUR_MS - 1));
+        assert!(!at(HOUR_MS), "an hour old: read again");
+    }
+
+    #[test]
+    fn kept_or_reads_jira_only_when_the_cache_is_over_an_hour_old() {
+        let store = store();
+        let mut stopped = false;
+        stored(&store, "k", "kept", 0);
+        let unread = || -> Result<String, Error> { panic!("read within the hour") };
+        assert_eq!(kept_or(&store, "k", || NOW, &mut stopped, unread).as_deref(), Some("kept"));
+        stored(&store, "k", "kept", 2 * HOUR_MS);
+        assert_eq!(kept_or(&store, "k", || NOW, &mut stopped, || Ok("lido".to_owned())).as_deref(), Some("lido"));
+        assert_eq!(fresh::<String>(&store, "k", || NOW + HOUR_MS - 1).as_deref(), Some("lido"), "kept for the next hour");
+        assert!(!stopped);
+        assert_eq!(kept_or(&None, "k", || NOW, &mut stopped, || Ok("lido".to_owned())).as_deref(), Some("lido"), "no cache: Jira's");
+    }
+
+    #[test]
+    fn a_stop_marks_the_reading_and_keeps_the_old_value() {
+        let store = store();
+        stored(&store, "k", "velho", 2 * HOUR_MS);
+        for (e, stops) in [(Error::RateLimited { status: 429, retry_after: Some(5) }, true), (Error::Budget { retry_after: 30 }, true), (Error::Ended, true), (Error::Network("rede".into()), false)] {
+            let mut stopped = false;
+            let what = e.to_string();
+            assert_eq!(kept_or(&store, "k", || NOW, &mut stopped, || Err::<String, _>(e)).as_deref(), Some("velho"), "{what}");
+            assert_eq!(stopped, stops, "{what}");
+        }
+    }
+
+    #[test]
+    fn once_stopped_nothing_more_is_read() {
+        let store = store();
+        let mut stopped = true;
+        let unread = || -> Result<String, Error> { panic!("read after a stop") };
+        assert_eq!(kept_or(&store, "k", || NOW, &mut stopped, unread), None);
+        stored(&store, "k", "velho", 2 * HOUR_MS);
+        assert_eq!(kept_or(&store, "k", || NOW, &mut stopped, unread).as_deref(), Some("velho"));
     }
 }

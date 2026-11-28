@@ -402,12 +402,16 @@ impl Config {
     /// Whether the token may go to this site: an Atlassian Cloud domain, or the one host named in
     /// `JBB_CUSTOM_SITE`. Checked before any request carries the credentials.
     pub fn check_site(&self) -> Result<(), String> {
+        self.check_site_with_override(std::env::var(CUSTOM_SITE_ENV).ok().as_deref())
+    }
+
+    fn check_site_with_override(&self, custom_site: Option<&str>) -> Result<(), String> {
         let host = self.host();
         let label_ok = |l: &str| !l.is_empty() && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
         if host.contains('@') || !host.split('.').all(label_ok) {
             return Err(format!("“{}” não parece um endereço de site válido.", self.site.trim()));
         }
-        let custom = std::env::var(CUSTOM_SITE_ENV).is_ok_and(|v| v.trim().eq_ignore_ascii_case(&host));
+        let custom = custom_site.is_some_and(|v| v.trim().eq_ignore_ascii_case(&host));
         if custom || CLOUD_SUFFIXES.iter().any(|s| host.ends_with(s) && host.len() > s.len()) {
             Ok(())
         } else {
@@ -447,27 +451,28 @@ mod tests {
     #[test]
     fn a_file_below_is_read_only_through_real_folders_of_ours() {
         use std::os::unix::fs::PermissionsExt;
-        let base = std::env::temp_dir().join(format!("jbb-below-{}", std::process::id()));
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
         for acct in ["a", "b"] {
             private_dir(&base.join(acct)).unwrap();
             std::fs::write(base.join(acct).join("s.toml"), acct).unwrap();
         }
         std::fs::set_permissions(base.join("a").join("s.toml"), std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert_eq!(read_private_below(&base, &["a", "s.toml"]).unwrap(), "a");
+        assert_eq!(read_private_below(base, &["a", "s.toml"]).unwrap(), "a");
         assert_eq!(std::fs::metadata(base.join("a").join("s.toml")).unwrap().permissions().mode() & 0o777, 0o600);
         // An account folder that's a link to another's isn't followed.
         std::os::unix::fs::symlink(base.join("b"), base.join("c")).unwrap();
-        assert!(read_private_below(&base, &["c", "s.toml"]).is_err());
-        assert_eq!(read_private_below(&base, &["d", "s.toml"]).map_err(|e| e.kind()), Err(io::ErrorKind::NotFound));
-        let _ = std::fs::remove_dir_all(&base);
+        assert!(read_private_below(base, &["c", "s.toml"]).is_err());
+        assert_eq!(std::fs::read_to_string(base.join("b/s.toml")).unwrap(), "b");
+        assert_eq!(read_private_below(base, &["d", "s.toml"]).map_err(|e| e.kind()), Err(io::ErrorKind::NotFound));
     }
 
     #[cfg(unix)]
     #[test]
     fn private_files_are_owner_only_replaced_whole_and_lockable() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("jbb-private-{}", std::process::id()));
-        private_dir(&dir).expect("folder");
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
         let path = dir.join("x.json");
         write_private(&path, b"um").expect("first write");
         write_private(&path, b"dois").expect("second write");
@@ -475,28 +480,34 @@ mod tests {
         assert_eq!(std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777, 0o600);
         let lock = lock_private(&dir.join(".x.lock")).expect("locks");
         assert_eq!(lock.metadata().expect("meta").permissions().mode() & 0o777, 0o600);
-        // Only the file itself is left: no temporaries behind.
         drop(lock);
-        let names: Vec<String> = std::fs::read_dir(&dir).expect("lists").filter_map(|e| e.ok()?.file_name().into_string().ok()).collect();
-        assert_eq!(names.len(), 2, "{names:?}");
-        let _ = std::fs::remove_dir_all(&dir);
+        let mut names: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        names.sort();
+        assert_eq!(names, [".x.lock", "x.json"]);
     }
 
     #[test]
     fn normalises_sites() {
-        assert_eq!(site("acme").base_url(), "https://acme.atlassian.net");
-        assert_eq!(site("acme.atlassian.net").base_url(), "https://acme.atlassian.net");
-        assert_eq!(site("https://acme.atlassian.net/jira/software/projects").base_url(), "https://acme.atlassian.net");
+        for input in ["acme", "acme.atlassian.net", "https://ACME.atlassian.net/jira/software/projects"] {
+            assert_eq!(site(input).base_url(), "https://acme.atlassian.net", "{input}");
+        }
     }
 
     #[test]
     fn only_cloud_sites_get_the_token() {
-        assert!(site("acme").check_site().is_ok());
-        assert!(site("https://acme.atlassian.net/browse/X-1").check_site().is_ok());
-        assert!(site("acme.atlassian.net.evil.com").check_site().is_err());
-        assert!(site("evil.com").check_site().is_err());
-        assert!(site("user@evil.com").check_site().is_err());
-        assert!(site(".atlassian.net").check_site().is_err());
+        for input in ["acme", "https://acme.atlassian.net/browse/X-1", "acme.jira.com", "acme.jira-dev.com"] {
+            assert_eq!(site(input).check_site_with_override(None), Ok(()), "{input}");
+        }
+        for host in ["acme.atlassian.net.evil.com", "evil.com"] {
+            assert_eq!(
+                site(host).check_site_with_override(Some("other.example.com")),
+                Err(format!("{host} não é um site do Jira Cloud. Para usar mesmo assim, defina JBB_CUSTOM_SITE={host}."))
+            );
+        }
+        for host in ["user@evil.com", ".atlassian.net"] {
+            assert_eq!(site(host).check_site_with_override(Some(host)), Err(format!("“{host}” não parece um endereço de site válido.")));
+        }
+        assert_eq!(site("jira.example.com").check_site_with_override(Some(" JIRA.EXAMPLE.COM ")), Ok(()));
     }
 
     #[test]
@@ -511,8 +522,13 @@ mod tests {
     fn the_account_belongs_to_the_credentials_it_was_confirmed_for() {
         let cfg = Config::new("acme".into(), "a@x.com".into(), "t1".into()).with_account("id-1".into());
         assert_eq!(cfg.account_id(), Some("id-1"));
-        let edited = Config { token: "t2".into(), ..cfg.clone() };
-        assert_eq!(edited.account_id(), None, "a new token has to be confirmed again");
+        for edited in [
+            Config { token: "t2".into(), ..cfg.clone() },
+            Config { email: "b@x.com".into(), ..cfg.clone() },
+            Config { site: "other".into(), ..cfg.clone() },
+        ] {
+            assert_eq!(edited.account_id(), None, "edited credentials have to be confirmed again");
+        }
         let back: Config = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
         assert_eq!(back.account_id(), Some("id-1"));
     }

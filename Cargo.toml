@@ -30,5 +30,8 @@ lto = "thin"
 codegen-units = 4
 strip = true
 
+# Dependencies optimized so the app stays fluid in debug builds, but without debug info: it
+# weighed most of their build, link and disk, and their frames are rarely stepped through.
 [profile.dev.package."*"]
 opt-level = 2
+debug = false

@@ -1,0 +1,213 @@
+//! The window as it runs: the demo's made-up team (see `demo`) on a fixed wall clock, engine
+//! events handled by `poll` and keys by `on_key`, each in a frame of its own.
+
+mod capture;
+mod identity;
+mod inbox;
+mod nav;
+mod palette;
+mod pending;
+mod readings;
+mod search;
+mod status_menu;
+mod toasts;
+
+use jbb_core::board::Board;
+use jbb_core::model::{Card, Category, Detail, Status, Transition, User};
+use rune::{Env, Key, KeyEvent, Mods, Runtime, Tx};
+
+use super::App;
+use crate::engine::{Change, Engine, Ev, Need};
+use crate::shell::{on_key, poll, scene_demo, scene_inbox};
+use crate::{testing, ui};
+
+pub use crate::demo::TOP;
+
+/// One frame at 60 Hz: what handling an event or a key takes.
+pub const TICK: f64 = 1.0 / 60.0;
+
+/// The window built by `scene`, its first frame drawn, its wall clock at [`testing::NOW`].
+pub fn runtime(scene: fn(&mut App)) -> Runtime<App> {
+    testing::set_clock(testing::NOW);
+    let mut app = App::new(Engine::idle());
+    app.clock = testing::clock;
+    scene(&mut app);
+    let mut rt = Runtime::new(app, ui::view, (1320.0, 840.0), Env { system_dark: true, scale: 1.0 });
+    rt.poll = Some(poll);
+    rt.on_key = Some(on_key);
+    rt.frame(0.0);
+    rt
+}
+
+/// The demo on "Meus cards", [`TOP`] open.
+pub fn demo() -> Runtime<App> {
+    runtime(scene_demo)
+}
+
+/// The demo on its inbox, [`TOP`] open.
+pub fn inbox() -> Runtime<App> {
+    runtime(scene_inbox)
+}
+
+/// `ev` from the engine, handled in the next frame.
+pub fn deliver(rt: &mut Runtime<App>, ev: Ev) {
+    rt.state.engine.emit(ev);
+    rt.frame(TICK);
+}
+
+/// Lets `secs` go by on the window's clock, in one frame.
+pub fn advance(rt: &mut Runtime<App>, secs: f64) {
+    rt.frame(secs);
+}
+
+pub fn press(rt: &mut Runtime<App>, key: Key, mods: Mods) {
+    rt.key(KeyEvent { key, mods });
+    rt.frame(TICK);
+}
+
+pub fn typed(rt: &mut Runtime<App>, s: &str) {
+    for c in s.chars() {
+        press(rt, Key::Text(c.to_string()), Mods::default());
+    }
+}
+
+/// Ctrl (Cmd on macOS) held.
+pub fn ctrl() -> Mods {
+    Mods { cmd: true, ctrl: true, ..Mods::default() }
+}
+
+/// Ctrl K, then `text` typed into the palette.
+pub fn palette(rt: &mut Runtime<App>, text: &str) {
+    press(rt, Key::Command('k'), ctrl());
+    typed(rt, text);
+}
+
+/// Opens `key` as a person does: typed into the palette, Enter.
+pub fn open_by_palette(rt: &mut Runtime<App>, key: &str) {
+    palette(rt, key);
+    press(rt, Key::Enter, Mods::default());
+}
+
+/// Opens list `view` by its digit.
+pub fn go_to(rt: &mut Runtime<App>, view: &str) {
+    let n = rt.state.views.iter().position(|v| v.id == view).unwrap_or_else(|| panic!("no view {view}")) + 1;
+    typed(rt, &n.to_string());
+    assert_eq!(rt.state.current, view);
+}
+
+/// Selects `key` anew, as a click on it does, whatever was selected.
+pub fn reselect(rt: &mut Runtime<App>, key: &str) {
+    rt.state.selected = None;
+    rt.state.select(key, false, &mut Tx::default());
+}
+
+/// Jira's answer to a status or assignee change of `key` (`Err`: refused, with why).
+pub fn changed(key: &str, result: Result<(), &str>) -> Ev {
+    Ev::Changed { key: key.into(), change: Change::Card, what: String::new(), result: result.map_err(Into::into) }
+}
+
+/// A reading of `d` asked for under `key` (an old key, say).
+pub fn answer(key: &str, d: Detail, cached: bool, need: Need) -> Ev {
+    Ev::Detail { key: key.into(), detail: Ok(Box::new(d)), cached, need, read: None }
+}
+
+/// Jira's reading of `d`, asked for to show it.
+pub fn from_jira(d: Detail) -> Ev {
+    let key = d.card.key.clone();
+    answer(&key, d, false, Need::Show)
+}
+
+/// The cache's copy of `d`.
+pub fn from_cache(d: Detail) -> Ev {
+    let key = d.card.key.clone();
+    answer(&key, d, true, Need::Show)
+}
+
+/// Jira's reading of `d` after change `id` of ours (0: no change, a comment).
+pub fn refetch(d: Detail, id: u64) -> Ev {
+    let key = d.card.key.clone();
+    answer(&key, d, false, Need::Refetch(id))
+}
+
+/// The refetch of `key` after change `id` failed.
+pub fn refetch_failed(key: &str, id: u64) -> Ev {
+    Ev::Detail { key: key.into(), detail: Err("rede".into()), cached: false, need: Need::Refetch(id), read: None }
+}
+
+/// Jira's answer to request `req` of list `id`, for the query the list runs now, handled.
+pub fn list_answer(rt: &mut Runtime<App>, id: &str, req: u64, cards: Vec<Card>) {
+    let jql = rt.state.view(id).map(|v| v.jql.clone()).unwrap_or_default();
+    deliver(rt, Ev::List { id: id.into(), jql, req, cards: Ok(cards), projects: None });
+}
+
+/// "Meus cards" as last asked, with `key` as `f` shapes it.
+pub fn mine_with(rt: &Runtime<App>, key: &str, f: impl Fn(&mut Card)) -> Vec<Card> {
+    let mut cards = rt.state.lists["mine"].cards.clone();
+    cards.iter_mut().filter(|c| c.key == key).for_each(f);
+    cards
+}
+
+/// The detail the window has of `key`.
+pub fn detail(rt: &Runtime<App>, key: &str) -> Detail {
+    rt.state.details.get(key).cloned().unwrap_or_else(|| panic!("no detail of {key}"))
+}
+
+/// The card shown as `key`, as the window has it.
+pub fn shown(rt: &Runtime<App>, key: &str) -> Card {
+    rt.state.card(key).cloned().unwrap_or_else(|| panic!("no card {key}"))
+}
+
+pub fn assignee(rt: &Runtime<App>, key: &str) -> Option<User> {
+    rt.state.card(key).and_then(|c| c.assignee.clone())
+}
+
+pub fn status_name(rt: &Runtime<App>, key: &str) -> Option<String> {
+    rt.state.card(key).map(|c| c.status.name.clone())
+}
+
+/// Every copy of `key` in the lists.
+pub fn card_in_lists(rt: &Runtime<App>, key: &str) -> Vec<Card> {
+    rt.state.lists.values().flat_map(|l| l.cards.iter()).filter(|c| c.key == key).cloned().collect()
+}
+
+/// The keys of "Abertos aqui", latest opening first.
+pub fn seen_keys(rt: &Runtime<App>) -> Vec<String> {
+    rt.state.seen.iter().map(|c| c.key.clone()).collect()
+}
+
+/// [`TOP`] unassigned by the person and Jira's yes to it: the number of that change, pending
+/// until its refetch.
+pub fn unassigned_confirmed(rt: &mut Runtime<App>) -> u64 {
+    rt.state.assign(None);
+    deliver(rt, changed(TOP, Ok(())));
+    rt.state.pending_change(TOP).expect("pending")
+}
+
+/// The selected card moved to status `name` (id `t-<name>`) by the person, and Jira's yes to it.
+pub fn moved_confirmed(rt: &mut Runtime<App>, name: &str) -> u64 {
+    let to = Status { id: format!("t-{name}"), name: name.into(), category: Category::InProgress };
+    rt.state.transition(&Transition { id: "31".into(), name: format!("Para {name}"), to });
+    let key = rt.state.selected.clone().expect("a card selected");
+    deliver(rt, changed(&key, Ok(())));
+    rt.state.pending_change(&key).expect("pending")
+}
+
+/// A board of no columns, numbered `id`.
+pub fn board(id: u64) -> Board {
+    Board { id, name: "Pagamentos".into(), columns: Vec::new(), ..Default::default() }
+}
+
+/// What the toast on screen says, if any.
+pub fn toast(rt: &Runtime<App>) -> Option<String> {
+    rt.state.toast.as_ref().map(|t| t.text.clone())
+}
+
+/// The toast on screen, and whether it tells of a failure.
+pub fn notice(rt: &Runtime<App>) -> Option<(String, bool)> {
+    rt.state.toast.as_ref().map(|t| (t.text.clone(), t.error))
+}
+
+/// A toast of `text`, a failure if `error`, as [`notice`] reads it.
+pub fn said(text: &str, error: bool) -> Option<(String, bool)> {
+    Some((text.into(), error))
+}

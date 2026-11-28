@@ -573,7 +573,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_base_folder_that_is_a_link_still_opens_and_one_below_it_does_not() {
-        let root = std::env::temp_dir().join(format!("jbb-open-link-{}", std::process::id()));
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
         std::fs::create_dir_all(root.join("real")).unwrap();
         // The base (here the parent of the app's folder) is the user's: its link is followed.
         std::os::unix::fs::symlink(root.join("real"), root.join("base")).unwrap();
@@ -584,28 +585,18 @@ mod tests {
         std::os::unix::fs::symlink(root.join("elsewhere"), root.join("real").join("app").join("acct")).unwrap();
         assert!(open_private(&root.join("base").join("app").join("acct").join("y.sqlite3")).is_err());
         assert!(!root.join("elsewhere").join("y.sqlite3").exists());
-        let _ = std::fs::remove_dir_all(&root);
     }
-    use crate::model::{Category, IssueType, Status};
+    use crate::{model::Status, test_support};
 
     fn card(key: &str, summary: &str, updated: i64) -> Card {
         Card {
-            key: key.into(),
-        id: String::new(),
             summary: summary.into(),
-            status: Status { id: "1".into(), name: "To Do".into(), category: Category::ToDo },
-            kind: IssueType { id: "10001".into(), name: "Story".into(), subtask: false, level: 0 },
-            priority: None,
-            priority_id: String::new(),
-            assignee: None,
-            reporter: None,
+            kind: test_support::issue_type("10001", "Story"),
             project_key: "PROD".into(),
             project_id: "10000".into(),
             project_name: "Produto".into(),
-            parent: None,
-            labels: vec![],
-            created_ms: 0,
             updated_ms: updated,
+            ..test_support::card(key)
         }
     }
 
@@ -613,13 +604,16 @@ mod tests {
     fn searches_keys_summaries_and_accents() {
         let mut s = Store::memory().unwrap();
         s.put_cards(&[card("PROD-12", "Integração com pagamento", 1), card("PROD-123", "Tela de login", 2)]).unwrap();
-        assert_eq!(s.search("integracao", 10).len(), 1);
-        assert_eq!(s.search("prod-12", 10).len(), 2);
-        assert_eq!(s.search("123", 10)[0].key, "PROD-123");
-        assert_eq!(s.search("tela log", 10)[0].key, "PROD-123");
-        s.put_list("mine", "assignee = currentUser()", &[card("PROD-123", "Tela de login", 2)], 1, |_| None).unwrap();
-        assert_eq!(s.list("mine", "assignee = currentUser()").unwrap().0.len(), 1);
-        assert!(s.list("mine", "project = X").is_none(), "an answer to another query isn't this list");
+        for (query, expected) in [
+            ("integracao", &["PROD-12"][..]),
+            ("prod-12", &["PROD-12", "PROD-123"][..]),
+            ("123", &["PROD-123"][..]),
+            ("tela log", &["PROD-123"][..]),
+        ] {
+            let mut keys: Vec<_> = s.search(query, 10).into_iter().map(|c| c.key).collect();
+            keys.sort();
+            assert_eq!(keys, expected, "{query}");
+        }
     }
 
     #[test]
@@ -636,9 +630,13 @@ mod tests {
         let mut parent = detail(card("PROD-9", "Pai", 1), "");
         parent.children = vec![renamed];
         s.put_detail(&parent).unwrap();
-        let got = s.search("PROD-7", 1).remove(0);
+        let got = s.card("PROD-7").unwrap();
         assert_eq!((got.kind.id.as_str(), got.project_id.as_str(), got.summary.as_str()), ("10001", "10000", "Antigo"));
         assert!(got.status.id.is_empty(), "a status of another name isn't this one's id");
+        parent.children = vec![card("PROD-7", "Cópia com status correspondente", 5)];
+        s.put_detail(&parent).unwrap();
+        let got = s.card("PROD-7").unwrap();
+        assert_eq!((got.status.id.as_str(), got.status.name.as_str(), got.summary.as_str()), ("1", "To Do", "Antigo"));
     }
 
     #[test]
@@ -649,34 +647,15 @@ mod tests {
         bare.kind.id.clear();
         bare.status.id.clear();
         s.put_detail(&detail(bare, "corpo")).unwrap();
-        let got = s.search("PROD-8", 1).remove(0);
+        let got = s.card("PROD-8").unwrap();
         assert_eq!((got.kind.id.as_str(), got.status.id.as_str()), ("10001", "1"), "the stored card keeps its ids");
         let d = s.detail("PROD-8").unwrap();
-        assert_eq!((d.card.kind.id.as_str(), d.card.status.id.as_str()), ("10001", "1"));
+        assert_eq!(d.card, got);
+        assert_eq!((d.description.as_str(), d.card.updated_ms), ("corpo", 5));
     }
 
     fn detail(c: Card, body: &str) -> Detail {
-        Detail {
-            card: c,
-            description: body.into(),
-            comments: vec![],
-            comments_total: 0,
-            comments_partial: false,
-            children: vec![],
-            full_children: 0,
-            children_partial: false,
-            children_read_ms: 0,
-            embedded_ids: vec![],
-            links: vec![],
-            attachments: vec![],
-            components: vec![],
-            fix_versions: vec![],
-            sprint: None,
-            points: None,
-            due: None,
-            resolution: None,
-            fetched_ms: 0,
-        }
+        Detail { description: body.into(), ..test_support::detail(c) }
     }
 
     #[test]
@@ -691,14 +670,19 @@ mod tests {
         partial.children_partial = true;
         partial.children_read_ms = 5;
         s.put_detail(&partial).unwrap();
-        assert!(s.detail("PROD-5").is_some_and(|d| d.children_partial && d.children.len() == 2));
+        let kept = |s: &Store, read_ms| {
+            let d = s.detail("PROD-5").unwrap();
+            assert_eq!((d.description.as_str(), d.full_children, d.children_partial, d.children_read_ms), ("mais novo", 2, true, read_ms));
+            assert_eq!(d.children.iter().map(|c| c.key.as_str()).collect::<Vec<_>>(), ["PROD-50", "PROD-51"]);
+        };
+        kept(&s, 5);
         // An older body whose search started before the failed one: no order, nothing changes.
         let mut whole = detail(card("PROD-5", "Pai", 10), "velho");
         whole.children = vec![card("PROD-51", "Fica", 1)];
         whole.full_children = 1;
         whole.children_read_ms = 3;
         s.put_detail(&whole).unwrap();
-        assert!(s.detail("PROD-5").is_some_and(|d| d.children_partial));
+        kept(&s, 5);
         // A failed attempt with an older body still counts as the last search...
         let mut failed = detail(card("PROD-5", "Pai", 10), "velho");
         failed.children_partial = true;
@@ -707,18 +691,18 @@ mod tests {
         // ...so a search that worked but started before it changes nothing either.
         whole.children_read_ms = 7;
         s.put_detail(&whole).unwrap();
-        assert!(s.detail("PROD-5").is_some_and(|d| d.children_partial && d.children_read_ms == 9));
+        kept(&s, 9);
         // One whose search started after it and worked: what it found, under the newer body.
         whole.children_read_ms = 11;
         s.put_detail(&whole).unwrap();
         let got = s.detail("PROD-5").unwrap();
         assert_eq!(got.description, "mais novo");
-        assert!(!got.children_partial);
+        assert_eq!((got.full_children, got.children_partial, got.children_read_ms), (1, false, 11));
         assert_eq!(got.children.iter().map(|c| c.key.as_str()).collect::<Vec<_>>(), ["PROD-51"]);
     }
 
     #[test]
-    fn the_first_detail_of_a_parent_returns_its_children_as_the_cache_has_them() {
+    fn parent_detail_returns_the_latest_copies_even_of_children_no_longer_listed() {
         let mut s = Store::memory().unwrap();
         s.put_cards(&[card("PROD-61", "Concluído em outra janela", 20)]).unwrap();
         let mut pai = detail(card("PROD-6", "Pai", 1), "");
@@ -730,10 +714,10 @@ mod tests {
         let mut later = detail(card("PROD-6", "Pai", 1), "");
         later.children_read_ms = 50;
         s.put_detail(&later).unwrap();
-        assert_eq!(brought[0].summary, "Concluído em outra janela");
+        assert_eq!(brought.iter().map(|c| (c.key.as_str(), c.summary.as_str())).collect::<Vec<_>>(), [("PROD-61", "Concluído em outra janela")]);
         let Stored { children: got, brought, .. } = s.put_detail(&pai).unwrap();
         assert!(got.children.is_empty());
-        assert_eq!(brought.iter().map(|c| c.summary.as_str()).collect::<Vec<_>>(), ["Concluído em outra janela"]);
+        assert_eq!(brought.iter().map(|c| (c.key.as_str(), c.summary.as_str())).collect::<Vec<_>>(), [("PROD-61", "Concluído em outra janela")]);
     }
 
     #[test]
@@ -769,69 +753,148 @@ mod tests {
     fn a_newer_card_drops_the_stale_detail_and_its_indexed_text() {
         let mut s = Store::memory().unwrap();
         s.put_detail(&detail(card("PROD-2", "Pix", 10), "texto da descrição")).unwrap();
-        assert_eq!(s.search("descrição", 10).len(), 1);
+        assert_eq!(s.search("descrição", 10), [card("PROD-2", "Pix", 10)]);
         s.put_cards(&[card("PROD-2", "Pix", 11)]).unwrap();
         assert!(s.detail("PROD-2").is_none());
         assert!(s.search("descrição", 10).is_empty());
-        assert_eq!(s.search("pix", 10).len(), 1);
+        assert_eq!(s.search("pix", 10), [card("PROD-2", "Pix", 11)]);
     }
 
     #[test]
-    fn a_tie_takes_the_last_full_reading_but_never_a_subtask_copy() {
+    fn tied_full_readings_replace_the_card_but_keep_the_cached_body() {
         let mut s = Store::memory().unwrap();
-        s.put_cards(&[card("PROD-3", "Completo", 10)]).unwrap();
-        s.put_detail(&detail(card("PROD-3", "Do detalhe", 10), "corpo")).unwrap();
-        assert_eq!(s.card("PROD-3").unwrap().summary, "Do detalhe");
-        // A list read later (a status renamed doesn't bump `updated`): in the card and its detail.
-        s.put_cards(&[card("PROD-3", "Da lista", 10)]).unwrap();
-        assert_eq!(s.card("PROD-3").unwrap().summary, "Da lista");
-        assert_eq!(s.detail("PROD-3").map(|d| (d.card.summary, d.description)), Some(("Da lista".into(), "corpo".into())));
-        // Seen as a subtask of another card: a partial copy, the stored one stays; the parent's
-        // search for its children reads them whole, and wins.
+        s.put_cards(&[card("PROD-3", "Primeira lista", 10)]).unwrap();
+        let read = detail(card("PROD-3", "Do detalhe", 10), "corpo");
+        s.put_detail(&read).unwrap();
+        assert_eq!(s.card("PROD-3"), Some(read.card.clone()));
+
+        // A list can read a renamed status even when Jira didn't bump the issue's version.
+        let from_list = Card { status: Status { name: "Renomeado".into(), ..read.card.status.clone() }, ..read.card.clone() };
+        s.put_cards(std::slice::from_ref(&from_list)).unwrap();
+        assert_eq!(s.card("PROD-3"), Some(from_list.clone()));
+        assert_eq!(s.detail("PROD-3"), Some(Detail { card: from_list, ..read }));
+    }
+
+    #[test]
+    fn only_a_full_child_reading_replaces_a_tied_card() {
+        let mut s = Store::memory().unwrap();
+        let known = card("PROD-3", "Completo", 10);
+        s.put_cards(std::slice::from_ref(&known)).unwrap();
         let mut parent = detail(card("PROD-4", "Pai", 1), "");
-        parent.children = vec![card("PROD-3", "Parcial", 10)];
-        s.put_detail(&parent).unwrap();
-        assert_eq!(s.card("PROD-3").unwrap().summary, "Da lista");
-        parent.children = vec![card("PROD-3", "Da busca dos filhos", 10)];
+        for (name, full, child, expected) in [
+            ("embedded subtask", 0, card("PROD-3", "Parcial", 10), known),
+            ("child search", 1, card("PROD-3", "Da busca dos filhos", 10), card("PROD-3", "Da busca dos filhos", 10)),
+        ] {
+            parent.children = vec![child];
+            parent.full_children = full;
+            let stored = s.put_detail(&parent).unwrap();
+            assert_eq!(s.card("PROD-3").as_ref(), Some(&expected), "{name}");
+            assert_eq!(stored.brought, [expected], "{name}");
+        }
+    }
+
+    #[test]
+    fn a_detail_with_a_parent_only_a_list_read_newer_still_refreshes_its_children() {
+        let mut s = Store::memory().unwrap();
+        let newer = card("PROD-4", "Pai mais novo", 2);
+        // The child known already, at an older version: the reading must update it, not just add.
+        s.put_cards(&[newer.clone(), card("PROD-3", "Filho conhecido", 10)]).unwrap();
+        let mut incoming = detail(card("PROD-4", "Pai", 1), "corpo antigo");
+        let child = card("PROD-3", "Filho mais novo", 11);
+        incoming.children = vec![child.clone()];
+        incoming.full_children = 1;
+        let stored = s.put_detail(&incoming).unwrap();
+        assert_eq!(stored.card, newer, "the list's copy stands");
+        assert_eq!(stored.brought, std::slice::from_ref(&child));
+        assert_eq!(s.card("PROD-4"), Some(newer));
+        assert_eq!(s.card("PROD-3"), Some(child));
+        assert_eq!(s.detail("PROD-4"), None, "an older body isn't kept under a newer card");
+    }
+
+    #[test]
+    fn a_detail_with_an_older_parent_still_refreshes_its_children() {
+        let mut s = Store::memory().unwrap();
+        let mut current = detail(card("PROD-4", "Pai mais novo", 2), "corpo novo");
+        current.children = vec![card("PROD-3", "Filho original", 10)];
+        current.full_children = 1;
+        s.put_detail(&current).unwrap();
+
+        let mut incoming = detail(card("PROD-4", "Pai", 1), "corpo antigo");
+        let child = card("PROD-3", "Filho mais novo", 11);
+        incoming.children = vec![child.clone()];
+        incoming.full_children = 1;
+        incoming.children_read_ms = 3;
+        let stored = s.put_detail(&incoming).unwrap();
+        assert_eq!(stored.card, current.card);
+        assert_eq!(stored.brought, std::slice::from_ref(&child));
+        assert_eq!(s.card("PROD-3"), Some(child.clone()));
+        let expected = Detail { children: vec![child], children_read_ms: 3, ..current };
+        assert_eq!(stored.children, expected);
+        assert_eq!(s.detail("PROD-4"), Some(expected));
+    }
+
+    #[test]
+    fn a_cached_parent_detail_reads_the_current_child_without_a_new_parent_reading() {
+        let mut s = Store::memory().unwrap();
+        let mut parent = detail(card("PROD-4", "Pai", 2), "");
+        parent.children = vec![card("PROD-3", "Filho", 11)];
         parent.full_children = 1;
         s.put_detail(&parent).unwrap();
-        assert_eq!(s.card("PROD-3").unwrap().summary, "Da busca dos filhos");
-        // A reading whose issue is older than the cache's: its children still count.
-        s.put_cards(&[card("PROD-4", "Pai mais novo", 2)]).unwrap();
-        parent.children = vec![card("PROD-3", "Filho mais novo", 11)];
+        assert_eq!(s.detail("PROD-4").as_ref(), Some(&parent));
+
+        let newest = card("PROD-3", "Filho lido na lista", 11);
+        s.put_cards(std::slice::from_ref(&newest)).unwrap();
+        assert_eq!(s.detail("PROD-4"), Some(Detail { children: vec![newest], ..parent }));
+    }
+
+    #[test]
+    fn a_failed_child_search_keeps_the_known_children_and_adds_new_subtasks_once() {
+        let mut s = Store::memory().unwrap();
+        let mut parent = detail(card("PROD-4", "Pai", 2), "");
+        parent.children = vec![card("PROD-3", "Filho original", 10)];
+        parent.full_children = 1;
         s.put_detail(&parent).unwrap();
-        assert_eq!(s.card("PROD-4").unwrap().summary, "Pai mais novo");
-        assert_eq!(s.card("PROD-3").unwrap().summary, "Filho mais novo");
-        // The cached detail of the parent shows each child as the cache has it now.
-        let mut pai = detail(card("PROD-4", "Pai mais novo", 2), "");
-        pai.children = vec![card("PROD-3", "Filho mais novo", 11)];
-        pai.full_children = 1;
-        s.put_detail(&pai).unwrap();
-        s.put_cards(&[card("PROD-3", "Filho lido na lista", 11)]).unwrap();
-        assert_eq!(s.detail("PROD-4").map(|d| d.children[0].summary.clone()).as_deref(), Some("Filho lido na lista"));
-        // A newer reading whose search for children failed keeps the ones stored.
-        // A list reads a child's status renamed meanwhile; then the parent's reading whose search
-        // for children failed, embedding a new subtask: the detail keeps the old ones and adds it;
-        // the old child's card keeps what the list read.
-        s.put_cards(&[card("PROD-3", "Renomeado na lista", 11)]).unwrap();
-        let mut sem_filhos = detail(card("PROD-4", "Pai", 3), "");
-        sem_filhos.children_partial = true;
-        sem_filhos.children = vec![card("PROD-30", "Subtarefa nova", 0)];
-        let stood_in = s.put_detail(&sem_filhos).unwrap().children.children;
-        let keys: Vec<&str> = stood_in.iter().map(|c| c.key.as_str()).collect();
-        assert_eq!(keys, vec!["PROD-3", "PROD-30"]);
-        assert_eq!(stood_in[0].summary, "Renomeado na lista", "as the cache has it now");
-        let d = s.detail("PROD-4").unwrap();
-        let keys: Vec<&str> = d.children.iter().map(|c| c.key.as_str()).collect();
-        assert_eq!((keys, d.full_children, d.children_partial), (vec!["PROD-3", "PROD-30"], 1, true));
-        assert_eq!(s.card("PROD-3").unwrap().summary, "Renomeado na lista");
-        // A detail stored with a child twice (before searches dropped repeats): once, read back.
-        let mut twice = detail(card("PROD-5", "Pai", 1), "");
-        twice.children = vec![card("PROD-51", "Filho", 1), card("PROD-51", "Filho", 1)];
-        twice.full_children = 2;
-        s.put_detail(&twice).unwrap();
-        let back = s.detail("PROD-5").unwrap();
-        assert_eq!((back.children.len(), back.full_children), (1, 1));
+
+        let known = card("PROD-3", "Renomeado na lista", 11);
+        s.put_cards(std::slice::from_ref(&known)).unwrap();
+        let new = card("PROD-30", "Subtarefa nova", 0);
+        let mut failed = detail(card("PROD-4", "Pai", 3), "corpo novo");
+        failed.children_partial = true;
+        failed.children_read_ms = 3;
+        failed.children = vec![new.clone(), new.clone()];
+        let expected = Detail { children: vec![known.clone(), new], full_children: 1, ..failed.clone() };
+        for name in ["first reading", "replay"] {
+            let stored = s.put_detail(&failed).unwrap();
+            assert_eq!(stored.card, expected.card, "{name}");
+            assert_eq!(stored.children.children, expected.children, "{name}");
+            assert_eq!((stored.children.full_children, stored.children.children_partial, stored.children.children_read_ms), (1, true, 3), "{name}");
+            assert_eq!(s.detail("PROD-4").as_ref(), Some(&expected), "{name}");
+            assert_eq!(s.card("PROD-3").as_ref(), Some(&known), "{name}");
+        }
+    }
+
+    #[test]
+    fn reading_a_legacy_detail_deduplicates_its_children_and_full_count() {
+        let mut s = Store::memory().unwrap();
+        let parent = detail(card("PROD-5", "Pai", 1), "corpo");
+        let child = card("PROD-51", "Filho", 1);
+        let partial = card("PROD-52", "Subtarefa embutida", 1);
+        let legacy = Detail { children: vec![child.clone(), child.clone(), partial.clone()], full_children: 2, ..parent.clone() };
+        s.put_cards(std::slice::from_ref(&parent.card)).unwrap();
+        assert_eq!(s.conn.execute("UPDATE issue SET detail = ?1 WHERE key = ?2", params![serde_json::to_string(&legacy).unwrap(), parent.card.key]).unwrap(), 1);
+
+        let expected = Detail { children: vec![child, partial], full_children: 1, ..parent };
+        assert_eq!(s.detail("PROD-5"), Some(expected));
+    }
+
+    #[test]
+    fn a_child_search_that_repeats_a_child_reads_back_once() {
+        let mut s = Store::memory().unwrap();
+        let child = card("PROD-51", "Filho", 1);
+        let reading = Detail { children: vec![child.clone(), child.clone()], full_children: 2, ..detail(card("PROD-5", "Pai", 1), "corpo") };
+        s.put_detail(&reading).unwrap();
+        assert_eq!(s.detail("PROD-5"), Some(Detail { children: vec![child.clone()], full_children: 1, ..reading }));
+        assert_eq!(s.card("PROD-51"), Some(child));
     }
 
     #[test]
@@ -839,69 +902,80 @@ mod tests {
         let mut s = Store::memory().unwrap();
         let scope = |p: &'static str| move |_: Vec<String>| Some(vec![p.to_owned()]);
         assert_eq!(s.put_list("mine", "q", &[card("PROD-4", "Novo", 1)], 200, scope("NOVO")).unwrap(), (true, Some((1, vec!["NOVO".into()]))));
+        let fetched = s.list("mine", "q").unwrap().1;
         assert_eq!(s.put_list("mine", "q", &[], 100, scope("VELHO")).unwrap(), (false, None));
         assert!(!s.put_list("mine", "q", &[], 200, scope("VELHO")).unwrap().0, "a tie isn't newer");
-        assert_eq!(s.list("mine", "q").unwrap().0.len(), 1);
+        assert_eq!(s.list("mine", "q"), Some((vec![card("PROD-4", "Novo", 1)], fetched)));
         assert_eq!(s.projects(), (1, vec!["NOVO".into()]), "a refused answer never rescopes");
         // Whatever the request's stamp, each accepted rescoping gets the next revision.
         assert_eq!(s.put_list("recent", "r", &[], 150, scope("OUTRO")).unwrap(), (true, Some((2, vec!["OUTRO".into()]))));
-        // A cache from before the revision kept the bare list.
+        assert_eq!(s.projects(), (2, vec!["OUTRO".into()]));
+        assert!(s.list("mine", "other").is_none());
+        let other = card("PROD-5", "Outra consulta", 2);
+        s.put_list("mine", "other", std::slice::from_ref(&other), 50, |_| None).unwrap();
+        let other_fetched = s.list("mine", "other").unwrap().1;
+        assert_eq!(s.list("mine", "other"), Some((vec![other], other_fetched)));
+        assert_eq!(s.list("mine", "q"), Some((vec![card("PROD-4", "Novo", 1)], fetched)));
+    }
+
+    #[test]
+    fn reads_a_project_scope_cached_before_revisions() {
+        let s = Store::memory().unwrap();
         s.set("projects", &vec!["LEGADO"]).unwrap();
         assert_eq!(s.projects(), (0, vec!["LEGADO".into()]));
-        s.put_list("mine", "other", &[], 50, |_| None).unwrap();
-        assert_eq!(s.list("mine", "q").unwrap().0.len(), 1, "another query keeps its own snapshot");
     }
 
     #[test]
-    fn a_reading_with_fewer_comments_keeps_the_stored_ones() {
+    fn put_list_rolls_back_cards_index_and_snapshot_if_the_scope_write_fails() {
         let mut s = Store::memory().unwrap();
-        let mut full = detail(card("PROD-5", "Pix", 10), "descrição");
-        full.comments = vec![crate::model::Comment { id: "1".into(), author: None, created_ms: 0, edited: false, body: "comentário antigo".into(), mentions: vec![], mention_names: Vec::new() }];
-        full.comments_total = 1;
-        s.put_detail(&full).unwrap();
-        let mut partial = detail(card("PROD-5", "Pix", 10), "descrição");
-        partial.comments_total = 1; // the comment exists, this reading didn't bring it
-        s.put_detail(&partial).unwrap();
-        assert_eq!(s.detail("PROD-5").unwrap().comments.len(), 1);
-        assert_eq!(s.search("antigo", 10).len(), 1, "still indexed");
-        // A complete reading with fewer comments: one was deleted, so it goes.
-        s.put_detail(&detail(card("PROD-5", "Pix", 10), "descrição")).unwrap();
-        assert!(s.detail("PROD-5").unwrap().comments.is_empty());
-        assert!(s.search("antigo", 10).is_empty());
-        // A reading that reached the issue's count but saw the set move is still partial.
-        let mut two = detail(card("PROD-6", "Boleto", 10), "");
-        two.comments = (1..=2).map(|i| crate::model::Comment { id: i.to_string(), author: None, created_ms: 0, edited: false, body: format!("c{i}"), mentions: vec![], mention_names: Vec::new() }).collect();
-        two.comments_total = 2;
-        s.put_detail(&two).unwrap();
-        let mut moved = detail(card("PROD-6", "Boleto", 10), "");
-        moved.comments = two.comments[..1].to_vec();
-        moved.comments_total = 1;
-        moved.comments_partial = true;
-        s.put_detail(&moved).unwrap();
-        let kept = s.detail("PROD-6").unwrap();
-        assert_eq!(kept.comments.len(), 2);
-        assert!(kept.missing_comments(), "the failed refresh is still flagged");
-        // A reading that skipped the comments on purpose (the MCP's `comments: false`).
-        let mut whole = detail(card("PROD-7", "Cartão", 10), "");
-        whole.comments = two.comments.clone();
-        whole.comments_total = 2;
-        s.put_detail(&whole).unwrap();
-        let mut skipped = detail(card("PROD-7", "Cartão", 10), "");
-        skipped.comments_total = 2;
-        s.put_detail(&skipped).unwrap();
-        assert!(!s.detail("PROD-7").unwrap().missing_comments(), "nothing missing from the stored set");
+        let scope = |key: &'static str| move |_: Vec<String>| Some(vec![key.into()]);
+        let old = card("PROD-4", "Original", 1);
+        s.put_list("mine", "q", std::slice::from_ref(&old), 10, scope("PROD")).unwrap();
+        let snapshot = s.list("mine", "q").unwrap();
+        s.conn.execute_batch("
+            CREATE TRIGGER reject_scope BEFORE UPDATE ON kv WHEN NEW.k = 'projects'
+            BEGIN SELECT RAISE(ABORT, 'scope write failed'); END;
+        ").unwrap();
+        let updated = card("PROD-4", "Alterado", 2);
+        let new = card("PAG-1", "Novo", 3);
+        let cards = [updated.clone(), new.clone()];
+        let err = s.put_list("mine", "q", &cards, 20, scope("PAG")).unwrap_err();
+        assert!(err.to_string().contains("scope write failed"), "{err}");
+        assert_eq!(s.list("mine", "q"), Some(snapshot));
+        assert_eq!(s.projects(), (1, vec!["PROD".into()]));
+        assert_eq!(s.card("PROD-4"), Some(old.clone()));
+        assert_eq!(s.search("Original", 10), [old]);
+        assert!(s.card("PAG-1").is_none());
+        assert!(s.search("Alterado", 10).is_empty());
+
+        s.conn.execute_batch("DROP TRIGGER reject_scope").unwrap();
+        assert_eq!(s.put_list("mine", "q", &cards, 20, scope("PAG")).unwrap(), (true, Some((2, vec!["PAG".into()]))));
+        assert_eq!(s.list("mine", "q").unwrap().0, cards);
+        assert_eq!(s.search("Alterado", 10), [updated]);
+        assert_eq!(s.search("Novo", 10), [new]);
     }
 
     #[test]
-    fn a_card_is_found_by_its_id_under_its_newest_key() {
-        let mut s = Store::memory().unwrap();
-        let mut old = card("PROD-9", "Antes da mudança de projeto", 10);
-        old.id = "10009".into();
-        let mut moved = card("PAG-3", "Depois", 20);
-        moved.id = "10009".into();
-        s.put_cards(&[old, moved]).unwrap();
-        assert_eq!(s.card_by_id("10009").map(|c| c.key).as_deref(), Some("PAG-3"));
-        assert!(s.card_by_id("").is_none());
+    fn a_partial_comment_read_keeps_the_stored_comments_and_a_complete_one_can_remove_them() {
+        let c = card("PROD-5", "Pix", 10);
+        let older = crate::model::Comment { body: "comentário antigo".into(), ..test_support::comment("1", 1) };
+        let more_recent = crate::model::Comment { body: "comentário recente".into(), ..test_support::comment("2", 2) };
+        let full = Detail { comments: vec![older, more_recent], comments_total: 2, ..detail(c.clone(), "") };
+        for (name, shown, total, partial, kept, kept_total, kept_partial) in [
+            ("incomplete", 1, 2, false, 2, 2, false),
+            ("unstable", 1, 1, true, 2, 2, true),
+            ("skipped", 0, 2, false, 2, 2, false),
+            ("deleted", 0, 0, false, 0, 0, false),
+        ] {
+            let mut s = Store::memory().unwrap();
+            s.put_detail(&full).unwrap();
+            let reading = Detail { comments: full.comments[..shown].to_vec(), comments_total: total, comments_partial: partial, ..detail(c.clone(), "") };
+            s.put_detail(&reading).unwrap();
+            let got = s.detail(&c.key).unwrap();
+            assert_eq!(got.comments, full.comments[..kept], "{name}");
+            assert_eq!((got.comments_total, got.comments_partial), (kept_total, kept_partial), "{name}");
+            assert_eq!(s.search("antigo", 10), if kept == 0 { vec![] } else { vec![c.clone()] }, "{name}");
+        }
     }
 
     #[test]
@@ -962,23 +1036,78 @@ mod tests {
 
     #[test]
     fn a_moved_card_leaves_no_copy_under_its_old_key() {
-        let mut s = Store::memory().unwrap();
-        let mut old = card("PROD-4", "A", 0);
-        old.id = "7".into();
-        let mut moved = card("PAG-1", "A", 0);
-        moved.id = "7".into();
-        s.put_cards(&[old.clone(), moved]).unwrap();
-        assert_eq!(s.card_by_id("7").map(|c| c.key).as_deref(), Some("PAG-1"), "the same version: the last stored");
-        assert!(s.card("PROD-4").is_none());
-        // A late reading of the old key, older than what's stored: kept apart, never shown by id.
-        old.updated_ms = -1;
-        s.put_cards(&[old]).unwrap();
-        assert_eq!(s.card_by_id("7").map(|c| c.key).as_deref(), Some("PAG-1"));
+        for new_version in [10, 20] {
+            let mut s = Store::memory().unwrap();
+            let old = Card { id: "7".into(), ..card("PROD-4", "Antes", 10) };
+            let moved = Card { id: "7".into(), ..card("PAG-1", "Depois", new_version) };
+            s.put_cards(&[old.clone(), moved.clone()]).unwrap();
+            assert_eq!(s.card_by_id("7"), Some(moved.clone()));
+            assert!(s.card_by_id("").is_none());
+            assert!(s.card(&old.key).is_none());
+            let old = Card { updated_ms: 9, ..old };
+            s.put_cards(std::slice::from_ref(&old)).unwrap();
+            assert_eq!(s.card_by_id("7"), Some(moved));
+            assert!(s.card(&old.key).is_none());
+        }
+    }
+
+    #[test]
+    fn opening_v2_cache_rebuilds_fts_and_removes_obsolete_snapshots() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("cache.sqlite3");
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch("
+            CREATE TABLE issue (key TEXT PRIMARY KEY);
+            INSERT INTO issue VALUES ('PROD-1');
+            CREATE VIRTUAL TABLE issue_fts USING fts5(text);
+            INSERT INTO issue_fts VALUES ('obsolete');
+            CREATE TABLE list (name TEXT, jql TEXT, keys TEXT, fetched_ms INTEGER);
+            INSERT INTO list VALUES ('mine', 'q', '[]', 200);
+            PRAGMA user_version = 2;
+        ").unwrap();
+        drop(old);
+
+        let mut s = Store::open(&path).unwrap();
+        assert_eq!(s.conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), VERSION);
+        assert!(s.card("PROD-1").is_none());
+        assert!(s.search("obsolete", 10).is_empty());
+        assert!(s.list("mine", "q").is_none());
+        let new = card("PROD-2", "Novo", 10);
+        s.put_detail(&detail(new.clone(), "descrição pesquisável")).unwrap();
+        for query in ["PROD-2", "pesquisável"] {
+            assert_eq!(s.search(query, 10), std::slice::from_ref(&new));
+        }
+        assert!(s.put_list("mine", "q", std::slice::from_ref(&new), 100, |_| None).unwrap().0);
+        assert_eq!(s.list("mine", "q").unwrap().0, [new]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_private_refuses_a_linked_database_or_sidecar_without_touching_the_target() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        for suffix in ["", "-wal", "-shm"] {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path();
+            let path = dir.join("state.sqlite3");
+            let linked = dir.join(format!("state.sqlite3{suffix}"));
+            let target = dir.join("sentinel");
+            std::fs::write(&target, b"intact").unwrap();
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+            symlink(&target, &linked).unwrap();
+            assert!(open_private(&path).is_err(), "{suffix:?}");
+            assert_eq!(std::fs::read(&target).unwrap(), b"intact", "{suffix:?}");
+            assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o644, "{suffix:?}");
+            assert_eq!(std::fs::read_link(&linked).unwrap(), target);
+            if !suffix.is_empty() {
+                assert!(!path.exists(), "{suffix:?}");
+            }
+        }
     }
 
     #[test]
     fn a_cache_of_a_newer_schema_is_refused_not_dropped() {
-        let dir = std::env::temp_dir().join(format!("jbb-store-newer-{}", std::process::id()));
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
         let path = dir.join("x.v3.sqlite3");
         let mut s = Store::open(&path).unwrap();
         s.put_cards(&[card("PROD-1", "Fica", 1)]).unwrap();
@@ -987,7 +1116,8 @@ mod tests {
         let err = Store::open(&path).err().unwrap_or_default();
         assert!(err.contains("mais novo"), "{err}");
         let raw = Connection::open(&path).unwrap();
-        assert_eq!(raw.query_row("SELECT count(*) FROM issue", [], |r| r.get::<_, i64>(0)).unwrap(), 1, "nothing dropped");
-        let _ = std::fs::remove_dir_all(&dir);
+        let stored: String = raw.query_row("SELECT card FROM issue WHERE key = 'PROD-1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(serde_json::from_str::<Card>(&stored).unwrap(), card("PROD-1", "Fica", 1));
+        assert_eq!(raw.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), VERSION + 1);
     }
 }

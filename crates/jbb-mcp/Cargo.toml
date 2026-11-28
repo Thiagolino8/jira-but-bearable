@@ -8,3 +8,6 @@ license.workspace = true
 jbb-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+jbb-core = { workspace = true, features = ["test-support"] }

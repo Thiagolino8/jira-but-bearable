@@ -48,10 +48,16 @@ mod tests {
 
     #[test]
     fn up_for_grabs_works_before_projects_are_known() {
-        let jql = jql_for(find("up-for-grabs").unwrap(), &[]);
-        assert!(!jql.contains("currentUser") && !jql.contains("{projects}"), "{jql}");
-        assert!(jql.contains("assignee is EMPTY"));
-        assert!(jql_for(find("sprint").unwrap(), &[]).contains("assignee = currentUser()"));
-        assert!(jql_for(find("sprint").unwrap(), &["PAG".into()]).contains("project in (\"PAG\")"));
+        let cases: [(_, &[_], _); 5] = [
+            ("up-for-grabs", &[], "sprint in openSprints() AND assignee is EMPTY AND statusCategory = \"To Do\" ORDER BY rank"),
+            ("sprint", &[], "sprint in openSprints() AND assignee = currentUser() ORDER BY rank"),
+            ("sprint", &["PAG"], "sprint in openSprints() AND project in (\"PAG\") ORDER BY rank"),
+            ("sprint", &["PAG", "OPS"], "sprint in openSprints() AND project in (\"PAG\", \"OPS\") ORDER BY rank"),
+            ("up-for-grabs", &["PAG"], "sprint in openSprints() AND project in (\"PAG\") AND assignee is EMPTY AND statusCategory = \"To Do\" ORDER BY rank"),
+        ];
+        for (view, projects, expected) in cases {
+            let projects: Vec<_> = projects.iter().map(|p| (*p).to_owned()).collect();
+            assert_eq!(jql_for(find(view).unwrap(), &projects), expected, "{view}: {projects:?}");
+        }
     }
 }

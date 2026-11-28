@@ -17,6 +17,8 @@ use crate::filters::{Choice, Dim, Edit, Filters, Saved};
 
 mod capture;
 mod inbox;
+#[cfg(test)]
+mod tests;
 pub use capture::Capture;
 pub use inbox::{Inbox, VIEW as INBOX};
 
@@ -416,7 +418,7 @@ pub struct App {
     /// earlier load of the same) is ignored.
     filters_account: u64,
     /// The window was asked to close while filters were still being written or a sign-out was
-    /// still forgetting the credentials: it closes once they're done (see `main::poll`).
+    /// still forgetting the credentials: it closes once they're done (see `shell::poll`).
     pub closing: bool,
     /// Sign-outs whose credentials aren't forgotten yet (see `Ev::SignedOut`).
     pub signing_out: usize,
@@ -426,6 +428,8 @@ pub struct App {
     list_req: u64,
     change_seq: u64,
     pub now: f64,
+    /// The wall clock (Unix ms): what lists, the inbox and recent changes are dated by. Tests fix it.
+    pub clock: fn() -> i64,
     pub inbox: Inbox,
     /// A frame was drawn since the last `poll`, with the selected card's whole detail as it
     /// showed it (none: no such detail): read by the next `poll` (see `mark_drawn_read`).
@@ -511,6 +515,7 @@ impl App {
             list_req: 0,
             change_seq: 0,
             now: 0.0,
+            clock: time::now_ms,
             inbox: Inbox::default(),
             drawn_read: std::cell::Cell::new(None),
         };
@@ -541,13 +546,6 @@ impl App {
 
     pub fn cards(&self) -> &[Card] {
         self.list().map_or(&[], |l| l.cards.as_slice())
-    }
-
-    /// As if a reading showed card `key` in status `status` everywhere.
-    #[cfg(test)]
-    pub fn show_status(&mut self, key: &str, status: &str) {
-        let cards = self.known.values_mut().chain(self.details.values_mut().map(|d| &mut d.card)).chain(self.lists.values_mut().flat_map(|l| l.cards.iter_mut()));
-        cards.filter(|c| c.key == key).for_each(|c| c.status.id = status.into());
     }
 
     /// The card as shown: our pending change, else the newest version seen.
@@ -751,7 +749,7 @@ impl App {
                 let seen = self.seen.clone();
                 let l = self.lists.entry(v.id.clone()).or_default();
                 l.cards = seen;
-                l.fetched_ms = time::now_ms();
+                l.fetched_ms = (self.clock)();
             }
             ViewKind::Search if std::mem::take(&mut self.search_stale) => self.fetch_list(&v.id),
             ViewKind::Search => {}
@@ -795,7 +793,7 @@ impl App {
     /// The ids of the cards changed here in the last ten minutes, latest last (Jira takes 50):
     /// its search index may not have caught up with them yet.
     pub fn reconcile(&mut self) -> Vec<u64> {
-        let now = time::now();
+        let now = (self.clock)() / 1000;
         self.changed.retain(|(_, at)| now - at < 600);
         let ids: Vec<u64> = self.changed.iter().filter_map(|(key, _)| self.issue_id(key)).collect();
         ids[ids.len().saturating_sub(50)..].to_vec()
@@ -1216,12 +1214,6 @@ impl App {
         Some(key)
     }
 
-    /// The version of `key` known, to shape it as an earlier one would have.
-    #[cfg(test)]
-    pub fn known_mut(&mut self, key: &str) -> Option<&mut Card> {
-        self.known.get_mut(key)
-    }
-
     /// The number of the latest search asked.
     #[cfg(test)]
     pub fn jql_seq(&self) -> u64 {
@@ -1603,23 +1595,6 @@ impl App {
             *c = card.clone();
         }
         moved
-    }
-
-    /// `key` opened in this session before the window had its card.
-    #[cfg(test)]
-    pub fn opening_unknown(&mut self, key: &str) {
-        self.selected = Some(key.to_owned());
-        self.opened.insert(key.to_owned(), self.opened.values().max().map_or(1, |m| m + 1));
-        self.awaited.insert(key.to_owned());
-    }
-
-    /// "Abertos aqui" as `cards`, each opened in this session, the first last.
-    #[cfg(test)]
-    pub fn opened_here(&mut self, cards: Vec<Card>) {
-        for (i, c) in cards.iter().enumerate() {
-            self.opened.insert(c.key.clone(), (cards.len() - i) as u64);
-        }
-        self.seen = cards;
     }
 
     /// A card opened before the window had it, arrived: into "Abertos aqui" where its opening
@@ -2057,7 +2032,7 @@ impl App {
                     Ok(cards) => {
                         l.cards = cards;
                         l.jql = jql;
-                        l.fetched_ms = time::now_ms();
+                        l.fetched_ms = (self.clock)();
                         l.error = None;
                     }
                     Err(e) => l.error = Some(e),
@@ -2292,7 +2267,7 @@ impl App {
                     // Moved, or maybe (a walk may stop midway): lists ask Jira for it as it is.
                     self.search_stale |= self.current != "search";
                     self.changed.retain(|(k, _)| *k != key);
-                    self.changed.push((key.clone(), time::now()));
+                    self.changed.push((key.clone(), (self.clock)() / 1000));
                     if self.issue_id(&key).is_none() {
                         self.changed_unknown.insert(key.clone());
                     }
@@ -2431,7 +2406,7 @@ impl App {
                     }
                     Err(e) => l.error = Some(e),
                 }
-                l.fetched_ms = time::now_ms();
+                l.fetched_ms = (self.clock)();
                 let moved = fresh.iter().fold(false, |moved, c| self.spread(c) | moved);
                 if self.current != "search" && moved {
                     self.rebuild_rows();

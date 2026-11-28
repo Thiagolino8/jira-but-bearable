@@ -692,21 +692,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn adf_round_trip_reads_well() {
-        let md = "# Título\n\nUm **forte** e *leve* com `code` e [link](https://x.io).\nSegunda linha\n\n- um\n- dois\n  - dois.um\n\n1. a\n2. b\n\n> citação\n\n```rust\nfn main() {}\n```\n\n---\n\nVeja https://example.com.";
-        let adf = from_markdown(md);
-        let back = to_markdown(&adf);
-        assert!(back.contains("# Título"), "{back}");
-        assert!(back.contains("**forte**") && back.contains("*leve*") && back.contains("`code`"), "{back}");
-        assert!(back.contains("[link](https://x.io)"), "{back}");
-        assert!(back.contains("- dois\n  - dois.um"), "{back}");
-        assert!(back.contains("1. a\n2. b"), "{back}");
-        assert!(back.contains("> citação"), "{back}");
-        assert!(back.contains("```rust\nfn main() {}\n```"), "{back}");
-        assert!(back.contains("[https://example.com](https://example.com)."), "{back}");
-    }
-
-    #[test]
     fn finds_each_mention_once_at_any_depth() {
         let doc = json!({"type":"doc","content":[
             {"type":"paragraph","content":[{"type":"mention","attrs":{"id":"ana","text":"@Ana"}},{"type":"text","text":" e "},{"type":"mention","attrs":{"id":"caio","text":"@Caio"}}]},
@@ -718,7 +703,7 @@ mod tests {
     #[test]
     fn snake_case_stays_plain() {
         let adf = from_markdown("use user_id_field here");
-        assert_eq!(adf["content"][0]["content"].as_array().map(Vec::len), Some(1));
+        assert_eq!(adf["content"][0]["content"], json!([{ "type": "text", "text": "use user_id_field here" }]));
         assert_eq!(to_markdown(&adf), "use user_id_field here");
     }
 
@@ -731,18 +716,28 @@ mod tests {
             {"type":"table","content":[{"type":"tableRow","content":[{"type":"tableHeader","content":[{"type":"paragraph","content":[{"type":"text","text":"A"}]}]}]},{"type":"tableRow","content":[{"type":"tableCell","content":[{"type":"paragraph","content":[{"type":"text","text":"1"}]}]}]}]}
         ]});
         let md = to_markdown(&doc);
-        assert!(md.contains("> **Atenção:** cuidado"), "{md}");
-        assert!(md.contains("@Ana veja <https://a.b>"), "{md}");
-        assert!(md.contains("- [x] feito"), "{md}");
-        assert!(md.contains("| A |\n| --- |\n| 1 |"), "{md}");
-        assert_eq!(lossy_node(&doc).as_deref(), Some("panel"));
-        assert_eq!(lossy(&doc).as_deref(), Some("panel"));
-        assert_eq!(lossy_node(&from_markdown("só **texto** e [link](https://a.b)\n\n| A |\n| - |\n| 1 |")), None);
+        assert_eq!(md, "> **Atenção:** cuidado\n\n@Ana veja <https://a.b>\n\n- [x] feito\n\n| A |\n| --- |\n| 1 |");
+    }
+
+    #[test]
+    fn lossy_reports_unsupported_nodes_and_marks_even_when_nested() {
+        let panel = json!({"type":"doc","content":[{"type":"panel","content":[{"type":"paragraph"}]}]});
         let card = json!({"type":"doc","content":[{"type":"paragraph","content":[{"type":"inlineCard","attrs":{"url":"https://a.b"}}]}]});
-        assert_eq!(lossy_node(&card).as_deref(), Some("inlineCard"));
         let merged = json!({"type":"doc","content":[{"type":"table","content":[{"type":"tableRow","content":[{"type":"tableHeader","attrs":{"colspan":2},"content":[{"type":"paragraph"}]}]}]}]});
-        assert_eq!(lossy_node(&merged).as_deref(), Some("célula mesclada"));
-        assert_eq!(lossy_node(&Value::Null), None);
+        let plain = from_markdown("> text");
+        let mut marked = plain.clone();
+        marked["content"][0]["content"][0]["content"][0]["marks"] = json!([{ "type": "underline" }, { "type": "subsup" }]);
+        for (doc, why) in [
+            (panel, Some("panel")),
+            (card, Some("inlineCard")),
+            (merged, Some("célula mesclada")),
+            (marked, Some("underline")),
+            (plain, None),
+            (Value::Null, None),
+            (from_markdown("só **texto** e [link](https://a.b)\n\n| A |\n| - |\n| 1 |"), None),
+        ] {
+            assert_eq!(lossy(&doc).as_deref(), why, "{doc}");
+        }
     }
 
     #[test]
@@ -754,13 +749,18 @@ mod tests {
         let para = &adf["content"][1]["content"];
         assert_eq!(para[0]["text"], "C:\\src\\app e ");
         assert_eq!(para[1]["text"], "a `b` c");
+        assert_eq!(para[1]["marks"], json!([{ "type": "code" }]));
         assert!(para.as_array().unwrap().iter().all(|n| n["type"] != "text" || !n["text"].as_str().unwrap().is_empty()));
     }
 
     #[test]
     fn tight_list_items_and_cells_get_paragraphs() {
         let adf = from_markdown("- um\n- dois\n\n| A | B |\n| - | - |\n| 1 | 2 |");
-        assert_eq!(adf["content"][0]["content"][0]["content"][0]["type"], "paragraph");
+        let items = adf["content"][0]["content"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        for (item, text) in items.iter().zip(["um", "dois"]) {
+            assert_eq!(item["content"], json!([{ "type": "paragraph", "content": [{ "type": "text", "text": text }] }]));
+        }
         assert_eq!(adf["content"][1]["type"], "table");
         assert_eq!(adf["content"][1]["content"][0]["content"][0]["type"], "tableHeader");
         assert_eq!(adf["content"][1]["content"][1]["content"][1]["content"][0]["content"][0]["text"], "2");
@@ -769,12 +769,12 @@ mod tests {
     #[test]
     fn images_keep_their_address() {
         let adf = from_markdown("![](https://x.io/a.png) e [![logo](https://x.io/l.png)](https://x.io)");
-        let para = adf["content"][0]["content"].as_array().unwrap().clone();
+        let para = adf["content"][0]["content"].as_array().unwrap();
         assert_eq!(para[0]["text"], "imagem");
         assert_eq!(para[0]["marks"][0]["attrs"]["href"], "https://x.io/a.png");
         let inner = para.iter().find(|n| n["text"].as_str().is_some_and(|t| t.starts_with("logo"))).unwrap();
         assert_eq!(inner["text"], "logo (https://x.io/l.png)");
-        assert_eq!(inner["marks"].as_array().unwrap().iter().filter(|m| m["type"] == "link").count(), 1);
+        assert_eq!(inner["marks"], json!([{ "type": "link", "attrs": { "href": "https://x.io" } }]));
     }
 
     #[test]
@@ -796,6 +796,7 @@ mod tests {
         for code in ["linha\n\n", "\nlinha", "", "a\n\n\nb\n"] {
             let doc = json!({"type":"doc","version":1,"content":[{"type":"codeBlock","attrs":{},"content":[{"type":"text","text":code}]}]});
             let back = from_markdown(&to_markdown(&doc));
+            assert_eq!(back["content"][0]["type"], "codeBlock", "{code:?}");
             let text = back["content"][0]["content"][0]["text"].as_str().unwrap_or("");
             assert_eq!(text, code);
             assert_eq!(lossy(&doc), None, "{code:?}");
@@ -815,19 +816,26 @@ mod tests {
         let cell = |kind: &str, t: &str| json!({"type":kind,"content":[{"type":"paragraph","content":[{"type":"text","text":t}]}]});
         let headless = json!({"type":"doc","version":1,"content":[{"type":"table","content":[
             {"type":"tableRow","content":[cell("tableCell","a")]},{"type":"tableRow","content":[cell("tableCell","b")]}]}]});
-        assert!(lossy(&headless).is_some());
+        assert_eq!(lossy(&headless).as_deref(), Some("tabela sem uma linha de cabeçalho no topo"));
         let ragged = json!({"type":"doc","version":1,"content":[{"type":"table","content":[
             {"type":"tableRow","content":[cell("tableHeader","A"),cell("tableHeader","B")]},{"type":"tableRow","content":[cell("tableCell","1")]}]}]});
-        assert!(lossy(&ragged).is_some(), "a short row comes back padded");
+        assert_eq!(lossy(&ragged).as_deref(), Some("formatação que não volta igual"), "a short row comes back padded");
         let split = json!({"type":"doc","version":1,"content":[{"type":"heading","attrs":{"level":2},"content":[
             {"type":"text","text":"um"},{"type":"hardBreak"},{"type":"text","text":"dois"}]}]});
-        assert!(lossy(&split).is_some(), "a heading holds one line");
+        assert_eq!(lossy(&split).as_deref(), Some("formatação que não volta igual"), "a heading holds one line");
     }
 
     #[test]
     fn everyday_descriptions_can_be_replaced() {
-        let md = "# Título\n\nUm **forte**, *leve*, ~~riscado~~ e `code` com [link](https://x.io).\nSegunda linha\n\n- um\n- dois\n  - dois.um\n\n3. a\n4. b\n\n> citação\n\n```rust\nfn main() {}\n```\n\n---\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\nVeja https://example.com.";
-        assert_eq!(lossy(&from_markdown(md)), None);
+        let md = "# Título\n\nUm **forte**, *leve*, ~~riscado~~ e `code` com [link](https://x.io).\nSegunda linha\n\n- um\n- dois\n  - dois.um\n\n1. a\n2. b\n\n> citação\n\n3. a\n4. b\n\n```rust\nfn main() {}\n```\n\n---\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\nVeja https://example.com.";
+        let doc = from_markdown(md);
+        let expected = md.replace(".\nSegunda linha", ".  \nSegunda linha").replace("https://example.com", "[https://example.com](https://example.com)");
+        assert_eq!(to_markdown(&doc), expected);
+        assert_eq!(lossy(&doc), None);
+    }
+
+    #[test]
+    fn jira_s_whitespace_and_bare_urls_can_be_replaced() {
         // Spaces at the edges of a bold word, and a bare address, as Jira stores them.
         let doc = json!({"type":"doc","version":1,"content":[{"type":"paragraph","content":[
             {"type":"text","text":"veja "},{"type":"text","text":" isto ","marks":[{"type":"strong"}]},{"type":"text","text":"em https://a.b"}]},
