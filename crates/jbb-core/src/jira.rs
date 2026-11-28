@@ -274,6 +274,11 @@ fn issue(key: &str) -> Result<&str> {
     if looks_like_key(key) { Ok(key) } else { Err(Error::Invalid(format!("“{key}” não é uma chave de card (ex.: ABC-123)."))) }
 }
 
+/// [`issue`], or an issue's id: the issue itself, whatever key it has now.
+fn issue_or_id(key: &str) -> Result<&str> {
+    if crate::model::is_issue_id(key) { Ok(key) } else { issue(key) }
+}
+
 /// `key` if it's a project key (`ABC`, `ABC_2`).
 pub fn project_key(key: &str) -> Result<&str> {
     let mut chars = key.chars();
@@ -783,7 +788,7 @@ impl Client {
     }
 
     pub fn transitions(&self, key: &str) -> Result<Vec<Transition>> {
-        let v = self.get(&format!("/rest/api/3/issue/{}/transitions", issue(key)?), &[])?;
+        let v = self.get(&format!("/rest/api/3/issue/{}/transitions", issue_or_id(key)?), &[])?;
         Ok(v["transitions"]
             .as_array()
             .into_iter()
@@ -793,10 +798,29 @@ impl Client {
             .collect())
     }
 
-    /// The card's status now, straight from Jira, and its id.
+    /// The card's status now, straight from Jira, and its id. `key` may be the id itself.
     pub fn status_of(&self, key: &str) -> Result<(Status, String)> {
-        let v = self.get(&format!("/rest/api/3/issue/{}", issue(key)?), &[("fields", "status")])?;
+        let v = self.get(&format!("/rest/api/3/issue/{}", issue_or_id(key)?), &[("fields", "status")])?;
         Ok((status(&v["fields"]["status"]), s(&v["id"])))
+    }
+
+    /// Every status the issue types of project `project` use, each once, in Jira's order.
+    pub fn project_statuses(&self, project: &str) -> Result<Vec<Status>> {
+        let v = self.get(&format!("/rest/api/3/project/{}/statuses", project_key(project)?), &[])?;
+        let mut out: Vec<Status> = Vec::new();
+        for st in v.as_array().into_iter().flatten().flat_map(|t| t["statuses"].as_array().into_iter().flatten()) {
+            let st = status(st);
+            if !st.id.is_empty() && !out.iter().any(|x| x.id == st.id) {
+                out.push(st);
+            }
+        }
+        Ok(out)
+    }
+
+    /// [`Client::status_of`], and whether someone has the card now.
+    pub fn status_and_assigned(&self, key: &str) -> Result<(Status, String, bool)> {
+        let v = self.get(&format!("/rest/api/3/issue/{}", issue_or_id(key)?), &[("fields", "status,assignee")])?;
+        Ok((status(&v["fields"]["status"]), s(&v["id"]), v["fields"]["assignee"].is_object()))
     }
 
     /// The boards of a project, each with its columns (`/rest/agile/1.0`), every page of them.
@@ -859,17 +883,23 @@ impl Client {
     /// Board `id` as its configuration has it now: name, columns, filter and sub-filter.
     pub fn board(&self, id: u64) -> Result<Board> {
         let cfg = self.get(&format!("/rest/agile/1.0/board/{id}/configuration"), &[])?;
+        // A limit counts cards only when the board limits by count (not by story points).
+        let counted = cfg["columnConfig"]["constraintType"].as_str() == Some("issueCount");
         let columns = cfg["columnConfig"]["columns"]
             .as_array()
             .into_iter()
             .flatten()
-            .map(|c| Column { name: s(&c["name"]), statuses: c["statuses"].as_array().into_iter().flatten().map(|x| s(&x["id"])).filter(|x| !x.is_empty()).collect() })
+            .map(|c| Column {
+                name: s(&c["name"]),
+                statuses: c["statuses"].as_array().into_iter().flatten().map(|x| s(&x["id"])).filter(|x| !x.is_empty()).collect(),
+                max: c["max"].as_u64().filter(|_| counted).and_then(|m| u32::try_from(m).ok()),
+            })
             .collect();
         Ok(Board { id, name: s(&cfg["name"]), columns, filter_id: s(&cfg["filter"]["id"]).parse().ok().or(cfg["filter"]["id"].as_u64()), sub_query: s(&cfg["subQuery"]["query"]) })
     }
 
     pub fn transition(&self, key: &str, id: &str) -> Result<()> {
-        self.send("POST", &format!("/rest/api/3/issue/{}/transitions", issue(key)?), &json!({ "transition": { "id": id } })).map(drop)
+        self.send("POST", &format!("/rest/api/3/issue/{}/transitions", issue_or_id(key)?), &json!({ "transition": { "id": id } })).map(drop)
     }
 
     pub fn add_comment(&self, key: &str, markdown: &str) -> Result<Comment> {
@@ -879,7 +909,7 @@ impl Client {
 
     /// `None` unassigns.
     pub fn assign(&self, key: &str, account_id: Option<&str>) -> Result<()> {
-        self.send("PUT", &format!("/rest/api/3/issue/{}/assignee", issue(key)?), &json!({ "accountId": account_id })).map(drop)
+        self.send("PUT", &format!("/rest/api/3/issue/{}/assignee", issue_or_id(key)?), &json!({ "accountId": account_id })).map(drop)
     }
 
     /// Changes the summary and/or replaces the description. Refuses to replace a description

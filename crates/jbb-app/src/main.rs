@@ -10,6 +10,7 @@
 mod demo;
 mod engine;
 mod filters;
+mod kanban;
 mod state;
 mod theme;
 mod ui;
@@ -33,6 +34,7 @@ fn init() -> App {
     // The credentials are read on a worker; `Ev::Loaded` brings them.
     let mut app = App::new(Engine::start());
     app.pending_open = key_arg();
+    app.engine.send(engine::Cmd::LoadBoardPrefs);
     app
 }
 
@@ -71,6 +73,9 @@ fn may_close(s: &mut App) -> Option<bool> {
     }
     if visits > 0 {
         what.push(format!("registrar {} em “Abertos aqui”", if visits == 1 { "1 card aberto".to_owned() } else { format!("{visits} cards abertos") }));
+    }
+    if lost.board > s.lost_told.board {
+        what.push("guardar as preferências do quadro".to_owned());
     }
     let marks = lost.marks - s.lost_told.marks;
     if marks > 0 {
@@ -111,6 +116,7 @@ fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         }
     }
     s.palette_tick(now, tx);
+    s.boards_tick(now, tx);
     // Its time counts from the frame that shows it, however late that comes.
     if s.toast.as_ref().is_none_or(|t| !t.live(now)) && s.toast_done() {
         changed = true;
@@ -166,6 +172,21 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.sidebar.toggle();
         return true;
     }
+    // Which transition takes a dropped card into its column: by number, or Escape to leave it.
+    if s.board_choice.is_some() {
+        match &ev.key {
+            Key::Escape => s.board_unchoose(),
+            Key::Text(d) if d.len() == 1 && d.as_bytes()[0].is_ascii_digit() && d != "0" => {
+                if !tx.key_repeat()
+                    && let Some(key) = s.board_choice.as_ref().map(|c| c.key.clone())
+                {
+                    s.board_pick(&key, usize::from(d.as_bytes()[0] - b'1'));
+                }
+            }
+            _ => return false,
+        }
+        return true;
+    }
     if ev.key == Key::Escape {
         // A select of the form open: just it closes.
         if let Some(c) = s.capture.as_mut().filter(|c| c.open) {
@@ -175,6 +196,10 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
         if s.palette.take().is_some() || s.menu.take().is_some() || std::mem::take(&mut s.help) {
+            return true;
+        }
+        if s.on_board() && s.board_escape(tx) {
+            tx.animated();
             return true;
         }
         tx.blur();
@@ -199,6 +224,10 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.toggle_later();
         return true;
     }
+    // The board under the open card's panel (a narrow window) takes no keys till it shows.
+    if s.on_board() && !s.board_covered.get() && on_board_key(s, ev, tx) {
+        return true;
+    }
     let text = match &ev.key {
         Key::Down => "j",
         Key::Up => "k",
@@ -206,8 +235,9 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         _ => return false,
     };
     match text {
-        "j" => s.step(1, tx),
-        "k" => s.step(-1, tx),
+        // The list's order, not the board's: not under a board (even one the panel covers).
+        "j" if !s.on_board() => s.step(1, tx),
+        "k" if !s.on_board() => s.step(-1, tx),
         "]" => s.step_view(1, tx),
         "[" => s.step_view(-1, tx),
         "/" => s.open_palette(""),
@@ -216,6 +246,7 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         "s" => s.open_menu(Menu::Status),
         "a" if s.selected.is_some() => s.menu = Some(Menu::Assignee),
         "f" => s.menu = Some(Menu::Filter),
+        "v" => s.toggle_board(tx),
         // A write: only a fresh press (a key held as a menu closed repeats into here).
         "i" if !tx.key_repeat() => s.take_it(),
         // The inbox's triage: writes too.
@@ -235,6 +266,55 @@ fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             if let Some(id) = s.views.get(i).map(|v| v.id.clone()) {
                 s.open_view(&id, tx);
             }
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// The board's own keys: arrows (or h j k l) go across and along the columns, Shift with them
+/// (or H and L) carries the selected card to the next column; the card's menus open its panel.
+fn on_board_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let fresh = !tx.key_repeat();
+    let text = match &ev.key {
+        Key::Left if ev.mods.shift => "H",
+        Key::Right if ev.mods.shift => "L",
+        Key::Left => "h",
+        Key::Right => "l",
+        Key::Down => "j",
+        Key::Up => "k",
+        Key::Enter if tx.focused().is_none() => " ",
+        Key::Text(t) => t.as_str(),
+        _ => return false,
+    };
+    match text {
+        "h" => s.board_step(-1, 0, tx),
+        "l" => s.board_step(1, 0, tx),
+        "j" => s.board_step(0, 1, tx),
+        "k" => s.board_step(0, -1, tx),
+        // A write: only a fresh press.
+        "H" if fresh => s.board_shift(-1, tx),
+        "L" if fresh => s.board_shift(1, tx),
+        "H" | "L" => {}
+        " " => match s.selected.clone() {
+            Some(key) => {
+                tx.animated();
+                s.open_board_detail(&key, tx);
+            }
+            None => s.board_step(0, 0, tx),
+        },
+        "x" => {
+            tx.animated();
+            s.fold_current(tx);
+        }
+        "g" => s.cycle_columns(),
+        "w" => s.cycle_lanes(),
+        "d" => s.toggle_compact(),
+        "s" => s.board_menu(Menu::Status),
+        "a" if s.selected.is_some() => s.board_menu(Menu::Assignee),
+        "c" if s.selected.is_some() => {
+            s.board_detail = true;
+            s.composer.focused = true;
         }
         _ => return false,
     }
@@ -275,7 +355,7 @@ fn scene_menu(s: &mut App) {
     let to = |id: &str, name: &str, cat| jbb_core::model::Transition { id: id.into(), name: name.into(), to: jbb_core::model::Status { id: name.into(), name: name.into(), category: cat } };
     use jbb_core::model::Category::*;
     s.transitions.insert("PAG-1214".into(), vec![to("11", "A fazer", ToDo), to("21", "Em revisão", InProgress), to("31", "Concluído", Done)]);
-    let col = |name: &str| jbb_core::board::Column { name: name.into(), statuses: vec![name.into()] };
+    let col = |name: &str| jbb_core::board::Column { name: name.into(), statuses: vec![name.into()], max: None };
     let board = jbb_core::board::Board { id: 1, name: "Pagamentos".into(), columns: vec![col("A fazer"), col("Em desenvolvimento"), col("Em revisão"), col("Homologação"), col("Concluído")], ..Default::default() };
     s.boards.insert("PAG-1214".into(), vec![board]);
 }
@@ -300,6 +380,25 @@ fn scene_capture(s: &mut App) {
 fn scene_help(s: &mut App) {
     scene_demo(s);
     s.help = true;
+}
+
+fn scene_board(s: &mut App) {
+    scene_demo(s);
+    s.current = "sprint".into();
+    s.kanban.views.entry(s.current.clone()).or_default().board = true;
+    let col = |name: &str, max| jbb_core::board::Column { name: name.into(), statuses: vec![name.into()], max };
+    let board = jbb_core::board::Board { id: 7, name: "Pagamentos".into(), columns: vec![col("A fazer", None), col("Em desenvolvimento", Some(3)), col("Em revisão", Some(2)), col("Concluído", None)], ..Default::default() };
+    s.project_boards.insert("PAG".into(), (vec![board], 0));
+    s.rebuild_rows();
+    if let Some(key) = s.cards().iter().find(|c| c.status.category == jbb_core::model::Category::InProgress).map(|c| c.key.clone()) {
+        s.selected = Some(key);
+    }
+}
+
+fn scene_board_lanes(s: &mut App) {
+    scene_board(s);
+    s.kanban.views.entry(s.current.clone()).or_default().lanes = kanban::Lanes::Assignee;
+    s.board_detail = true;
 }
 
 fn scene_signin(s: &mut App) {
@@ -330,6 +429,8 @@ fn main() {
             ("help", scene_help),
             ("capture", scene_capture),
             ("filter", scene_filter),
+            ("board", scene_board),
+            ("board-lanes", scene_board_lanes),
             ("signin", scene_signin),
         ],
         fonts: rune_theme_opencode::FONTS,
@@ -1994,7 +2095,7 @@ mod tests {
         typed(rt, "s");
         let key = rt.state.selected.clone().unwrap_or_default();
         let (req, status) = (rt.state.status_req(&key).unwrap_or_default(), rt.state.card(&key).map(|c| c.status.id.clone()).unwrap_or_default());
-        let col = |name: &str| jbb_core::board::Column { name: name.into(), statuses: vec![name.into()] };
+        let col = |name: &str| jbb_core::board::Column { name: name.into(), statuses: vec![name.into()], max: None };
         let boards = ids.iter().map(|&id| jbb_core::board::Board { id, name: format!("B{id}"), columns: vec![col(&status), col("Concluído")], ..Default::default() }).collect();
         let epoch = rt.state.engine.boards_epoch();
         rt.state.engine.emit(Ev::Columns { key: key.clone(), req, status, boards, epoch });
@@ -2204,5 +2305,782 @@ mod tests {
         assert!(rt.state.help);
         press(&mut rt, Key::Escape, Mods::default());
         assert!(!rt.state.help);
+    }
+
+    fn board() -> Runtime<App> {
+        let mut rt = demo();
+        scene_board(&mut rt.state);
+        rt.invalidate();
+        rt.frame(0.1);
+        rt
+    }
+
+    /// The column of the board titled `title`, by id.
+    fn board_col(rt: &Runtime<App>, title: &str) -> String {
+        rt.state.board_layout().cols.iter().find(|c| c.title == title).map(|c| c.id.clone()).unwrap_or_else(|| panic!("column {title}"))
+    }
+
+    fn status_of(rt: &Runtime<App>, key: &str) -> String {
+        rt.state.card(key).map(|c| c.status.name.clone()).unwrap_or_default()
+    }
+
+    /// Jira's answer to the transitions the board asked for `key`: one into each of `to`.
+    fn moves(rt: &mut Runtime<App>, key: &str, to: &[(&str, jbb_core::model::Category)]) {
+        let req = rt.state.status_req(key).expect("transitions asked");
+        let list = to.iter().map(|(n, c)| jbb_core::model::Transition { id: format!("t-{n}"), name: (*n).into(), to: jbb_core::model::Status { id: (*n).into(), name: (*n).into(), category: *c } }).collect();
+        rt.state.engine.emit(Ev::Transitions { key: key.into(), req, list: Ok(list) });
+        rt.frame(0.2);
+    }
+
+    #[test]
+    fn v_shows_the_list_as_a_board_and_back() {
+        let mut rt = demo();
+        assert!(!rt.state.on_board());
+        typed(&mut rt, "v");
+        assert!(rt.state.on_board());
+        assert!(rt.find("board-pane").is_some());
+        typed(&mut rt, "v");
+        assert!(!rt.state.on_board());
+        assert!(rt.find("list-pane").is_some());
+    }
+
+    #[test]
+    fn keys_walk_the_board_by_column_and_card() {
+        let mut rt = board();
+        let cols: Vec<String> = rt.state.board_layout().cols.iter().map(|c| c.title.clone()).collect();
+        assert_eq!(cols, ["A fazer", "Em desenvolvimento", "Em revisão", "Concluído"], "the Jira board's columns, in order");
+        let start = rt.state.selected.clone().expect("a card selected");
+        assert_eq!(status_of(&rt, &start), "Em desenvolvimento");
+        typed(&mut rt, "h");
+        let left = rt.state.selected.clone().unwrap_or_default();
+        assert_eq!(status_of(&rt, &left), "A fazer");
+        press(&mut rt, Key::Right, Mods::default());
+        assert_eq!(status_of(&rt, rt.state.selected.as_deref().unwrap_or_default()), "Em desenvolvimento");
+        typed(&mut rt, "j");
+        let below = rt.state.selected.clone().unwrap_or_default();
+        assert_eq!(status_of(&rt, &below), "Em desenvolvimento");
+        assert_ne!(below, start);
+        typed(&mut rt, "k");
+        assert_eq!(rt.state.selected.as_deref(), Some(start.as_str()));
+        press(&mut rt, Key::Enter, Mods::default());
+        assert!(rt.state.board_detail, "Enter opens the card beside the board");
+        press(&mut rt, Key::Escape, Mods::default());
+        assert!(!rt.state.board_detail);
+        // Folded, a column is passed over.
+        typed(&mut rt, "h");
+        typed(&mut rt, "x");
+        let todo = board_col(&rt, "A fazer");
+        assert!(rt.state.view_prefs().collapsed.contains(&todo), "folded in this list only");
+        assert_eq!(status_of(&rt, rt.state.selected.as_deref().unwrap_or_default()), "Em desenvolvimento");
+        typed(&mut rt, "h");
+        assert_eq!(status_of(&rt, rt.state.selected.as_deref().unwrap_or_default()), "Em desenvolvimento");
+    }
+
+    #[test]
+    fn shift_l_carries_the_card_to_the_next_column() {
+        use jbb_core::model::Category::*;
+        let mut rt = board();
+        let key = rt.state.selected.clone().unwrap_or_default();
+        typed(&mut rt, "L");
+        let review = board_col(&rt, "Em revisão");
+        assert_eq!(rt.state.moving.get(&key).map(|m| m.col.id.clone()), Some(review.clone()), "shown there at once");
+        let l = rt.state.board_layout();
+        let i = rt.state.cards().iter().position(|c| c.key == key).unwrap_or_default();
+        assert_eq!(l.find(i).map(|(c, _)| l.cols[c].id.clone()), Some(review));
+        moves(&mut rt, &key, &[("A fazer", ToDo), ("Em revisão", InProgress)]);
+        assert!(rt.state.moving.is_empty());
+        assert_eq!(status_of(&rt, &key), "Em revisão");
+        // Already moving: a second carry waits for the first.
+        typed(&mut rt, "L");
+        assert!(rt.state.toast.as_ref().is_some_and(|t| t.text.contains("salvando")));
+    }
+
+    #[test]
+    fn a_card_already_under_way_moved_on_stays_nobody_s() {
+        use jbb_core::model::Category::*;
+        let mut rt = board();
+        let key = "PAG-1224";
+        let dev = jbb_core::model::Status { id: "Em desenvolvimento".into(), name: "Em desenvolvimento".into(), category: InProgress };
+        for c in rt.state.lists.values_mut().flat_map(|l| l.cards.iter_mut()).filter(|c| c.key == key) {
+            c.status = dev.clone();
+        }
+        assert!(rt.state.card(key).is_some_and(|c| c.assignee.is_none() && c.status == dev));
+        rt.state.selected = Some(key.into());
+        typed(&mut rt, "L");
+        moves(&mut rt, key, &[("Em revisão", InProgress)]);
+        assert_eq!(status_of(&rt, key), "Em revisão");
+        rt.state.engine.emit(Ev::Changed { key: key.into(), change: Change::Card, what: String::new(), result: Ok(()) });
+        rt.frame(0.3);
+        assert!(!rt.state.engine.waits(|c| matches!(c, engine::Cmd::TakeIfFree { .. })), "not a start");
+    }
+
+    #[test]
+    fn a_board_s_filter_is_asked_again_for_cards_changed_and_old_answers_drop() {
+        let mut rt = board();
+        if let Some((bs, _)) = rt.state.project_boards.get_mut("PAG") {
+            bs[0].filter_id = Some(10);
+        }
+        // Ids as Jira has them (the demo's cards have none).
+        for c in rt.state.lists.values_mut().flat_map(|l| l.cards.iter_mut()) {
+            c.id = c.key.trim_start_matches("PAG-").to_owned();
+        }
+        rt.state.set_columns(kanban::Columns::Board);
+        rt.frame(0.1);
+        let key = "PAG-1224";
+        let id = rt.state.card(key).map(|c| c.id.clone()).unwrap_or_default();
+        let asked = |rt: &Runtime<App>| rt.state.engine.waits(|c| matches!(c, engine::Cmd::BoardMembers { ids, .. } if ids.contains(&id)));
+        assert!(asked(&rt));
+        let off = |rt: &Runtime<App>| rt.state.board_layout().cols.iter().any(|c| c.title == "Fora do board");
+        let predicate = rt.state.list_board().and_then(|b| b.predicate()).unwrap_or_default();
+        let left_out = |seq| Ev::BoardMembers { predicate: predicate.clone(), seq, picked: std::collections::HashSet::new(), settled: std::collections::HashSet::from([id.clone()]) };
+        // The board read again before the answer came: the answer was to the filter as it was.
+        let boards = rt.state.project_boards.get("PAG").map(|(b, _)| b.clone()).unwrap_or_default();
+        let epoch = rt.state.engine.boards_epoch();
+        rt.state.engine.emit(Ev::ProjectBoards { project: "PAG".into(), boards: Ok(boards), statuses: Vec::new(), epoch, read_at: std::time::Instant::now(), complete: true });
+        rt.frame(0.1);
+        rt.state.engine.emit(left_out(1));
+        rt.frame(0.1);
+        assert!(!off(&rt), "an answer to the old reading says nothing");
+        rt.state.engine.emit(left_out(2));
+        rt.frame(0.1);
+        assert!(off(&rt));
+        // The card changed since: not known anymore, and asked about again.
+        for c in rt.state.lists.values_mut().flat_map(|l| l.cards.iter_mut()).filter(|c| c.key == key) {
+            c.updated_ms += 1000;
+        }
+        rt.state.rebuild_rows();
+        rt.frame(0.1);
+        assert!(!off(&rt));
+        assert!(asked(&rt));
+        // An answer about it as it was, late: not taken for it as it is.
+        rt.state.engine.emit(left_out(2));
+        rt.frame(0.1);
+        assert!(!off(&rt));
+    }
+
+    #[test]
+    fn a_card_started_with_nobody_on_it_becomes_mine() {
+        use jbb_core::model::Category::*;
+        let mut rt = board();
+        let key = "PAG-1224";
+        assert!(rt.state.card(key).is_some_and(|c| c.assignee.is_none()));
+        rt.state.selected = Some(key.into());
+        typed(&mut rt, "L");
+        moves(&mut rt, key, &[("Em desenvolvimento", InProgress)]);
+        assert_eq!(status_of(&rt, key), "Em desenvolvimento");
+        rt.state.engine.emit(Ev::Changed { key: key.into(), change: Change::Card, what: String::new(), result: Ok(()) });
+        rt.frame(0.3);
+        // Asked of Jira as it is then: its workflow may have given it someone on the way.
+        let me = rt.state.me.as_ref().map(|u| u.account_id.clone());
+        assert!(rt.state.engine.waits(|c| matches!(c, engine::Cmd::TakeIfFree { key: k, me: m, .. } if k == key && Some(&m.account_id) == me.as_ref())));
+        // Meanwhile no other change of it starts; the answer ends that.
+        let before = rt.state.pending_change(key);
+        rt.state.assign_of(key, None);
+        assert_eq!(rt.state.pending_change(key), before, "refused while it's being taken");
+        // Jira found someone on it by then: nothing assigned, and the card free again.
+        rt.state.engine.emit(Ev::Taken { key: key.into(), result: Ok(false) });
+        rt.frame(0.3);
+        rt.state.assign_of(key, None);
+        assert_ne!(rt.state.pending_change(key), before);
+    }
+
+    #[test]
+    fn a_board_move_writes_only_to_the_card_it_was_made_on() {
+        use jbb_core::model::Category::*;
+        let mut rt = board();
+        let key = rt.state.selected.clone().unwrap_or_default();
+        let card = rt.state.card(&key).cloned().expect("the card");
+        typed(&mut rt, "L");
+        moves(&mut rt, &key, &[("Em revisão", InProgress)]);
+        // Jira is asked to check the issue and the status it left first.
+        assert!(rt.state.engine.waits(|c| matches!(c, engine::Cmd::Transition { key: k, was: Some(w), .. } if *k == key && w.issue == card.id && w.status == card.status.id)));
+    }
+
+    #[test]
+    fn with_no_transition_straight_there_the_card_walks_the_board() {
+        use jbb_core::model::Category::*;
+        let mut rt = board();
+        rt.state.selected = Some("PAG-1224".into());
+        // From "A fazer", two columns on: past "Em desenvolvimento".
+        let l = rt.state.board_layout();
+        let to = l.cols.iter().position(|c| c.title == "Em revisão").unwrap_or_default();
+        let mut tx = Tx::default();
+        rt.state.move_to("PAG-1224", &l, to, &mut tx);
+        moves(&mut rt, "PAG-1224", &[("Em desenvolvimento", InProgress)]);
+        assert!(rt.state.advancing.contains("PAG-1224"), "walks through the columns between");
+        // Turned off: the move is refused instead.
+        let mut rt = board();
+        rt.state.toggle_walk();
+        let l = rt.state.board_layout();
+        let mut tx = Tx::default();
+        rt.state.move_to("PAG-1224", &l, to, &mut tx);
+        moves(&mut rt, "PAG-1224", &[("Em desenvolvimento", InProgress)]);
+        assert!(!rt.state.advancing.contains("PAG-1224"));
+        assert!(rt.state.moving.is_empty());
+        assert!(rt.state.toast.as_ref().is_some_and(|t| t.error && t.text.contains("Nenhuma transição")));
+    }
+
+    #[test]
+    fn dropping_a_card_on_another_column_moves_it() {
+        let mut rt = board();
+        let l = rt.state.board_layout();
+        let first = l.cols.iter().position(|c| c.title == "A fazer").and_then(|c| l.column(c).first().copied()).expect("a card to do");
+        let key = rt.state.cards()[first].key.clone();
+        let key = key.as_str();
+        let found = rt.find(&format!("bcard-{key}"));
+        let (x, y) = found.unwrap_or_else(|| panic!("card {key} on the board; pane: {:?}", rt.find("board-pane")));
+        let review = board_col(&rt, "Em revisão");
+        let (cx, cy) = rt.find(&format!("kcol-{review}")).expect("column on the board");
+        rt.pointer_down(x, y);
+        rt.frame(0.2);
+        rt.pointer_move(x + 20.0, y + 4.0);
+        rt.frame(0.25);
+        assert!(rt.state.dragging.as_ref().is_some_and(|g| g.lifted), "past the lift: a drag");
+        rt.pointer_move(cx, cy);
+        rt.frame(0.3);
+        assert_eq!(rt.state.dragging.as_ref().and_then(|g| g.over.clone()), Some(review.clone()));
+        rt.pointer_up(cx, cy);
+        rt.frame(0.35);
+        assert!(rt.state.dragging.is_none());
+        assert_eq!(rt.state.moving.get(key).map(|m| m.col.id.clone()), Some(review));
+        assert_eq!(rt.state.selected.as_deref(), Some(key));
+    }
+
+    fn transition(id: &str, to: &str, cat: jbb_core::model::Category) -> jbb_core::model::Transition {
+        jbb_core::model::Transition { id: id.into(), name: format!("Via {id}"), to: jbb_core::model::Status { id: to.into(), name: to.into(), category: cat } }
+    }
+
+    #[test]
+    fn two_ways_into_a_column_are_the_persons_to_choose() {
+        use jbb_core::model::Category::*;
+        let mut rt = board();
+        let key = rt.state.selected.clone().unwrap_or_default();
+        typed(&mut rt, "L");
+        let req = rt.state.status_req(&key).unwrap_or_default();
+        rt.state.engine.emit(Ev::Transitions { key: key.clone(), req, list: Ok(vec![transition("a", "Em revisão", InProgress), transition("b", "Em revisão", InProgress), transition("c", "A fazer", ToDo)]) });
+        rt.frame(0.2);
+        let options: Vec<String> = rt.state.board_choice.as_ref().map(|c| c.options.iter().map(|t| t.id.clone()).collect()).unwrap_or_default();
+        assert_eq!(options, ["a", "b"], "only the ways into the column");
+        assert_eq!(status_of(&rt, &key), "Em desenvolvimento", "nothing taken yet");
+        typed(&mut rt, "2");
+        assert!(rt.state.board_choice.is_none() && rt.state.moving.is_empty());
+        assert_eq!(status_of(&rt, &key), "Em revisão");
+        // Escape leaves the card where it was.
+        let mut rt = board();
+        let key = rt.state.selected.clone().unwrap_or_default();
+        typed(&mut rt, "L");
+        let req = rt.state.status_req(&key).unwrap_or_default();
+        rt.state.engine.emit(Ev::Transitions { key: key.clone(), req, list: Ok(vec![transition("a", "Em revisão", InProgress), transition("b", "Em revisão", InProgress)]) });
+        rt.frame(0.2);
+        press(&mut rt, Key::Escape, Mods::default());
+        assert!(rt.state.board_choice.is_none() && rt.state.moving.is_empty());
+        assert_eq!(status_of(&rt, &key), "Em desenvolvimento");
+    }
+
+    #[test]
+    fn choices_for_two_cards_come_one_after_the_other() {
+        use jbb_core::model::Category::*;
+        let mut rt = board();
+        let first = rt.state.selected.clone().unwrap_or_default();
+        typed(&mut rt, "L");
+        let second = "PAG-1201".to_owned();
+        assert_ne!(first, second);
+        assert_eq!(status_of(&rt, &second), "Em desenvolvimento");
+        rt.state.selected = Some(second.clone());
+        typed(&mut rt, "L");
+        let two = || vec![transition("a", "Em revisão", InProgress), transition("b", "Em revisão", InProgress)];
+        for key in [&first, &second] {
+            let req = rt.state.status_req(key).unwrap_or_default();
+            rt.state.engine.emit(Ev::Transitions { key: key.clone(), req, list: Ok(two()) });
+        }
+        rt.frame(0.2);
+        assert_eq!(rt.state.board_choice.as_ref().map(|c| c.key.clone()), Some(first.clone()));
+        // A number past the options picks nothing, and the choice stays.
+        typed(&mut rt, "9");
+        assert_eq!(rt.state.board_choice.as_ref().map(|c| c.key.clone()), Some(first.clone()));
+        typed(&mut rt, "1");
+        assert_eq!(status_of(&rt, &first), "Em revisão");
+        assert_eq!(rt.state.board_choice.as_ref().map(|c| c.key.clone()), Some(second.clone()), "the other card's turn");
+        press(&mut rt, Key::Escape, Mods::default());
+        assert!(rt.state.board_choice.is_none() && rt.state.moving.is_empty());
+        assert_eq!(status_of(&rt, &second), "Em desenvolvimento");
+    }
+
+    #[test]
+    fn a_choice_goes_once_its_board_is_found_changed() {
+        use jbb_core::model::Category::*;
+        let mut rt = board();
+        let key = rt.state.selected.clone().unwrap_or_default();
+        typed(&mut rt, "L");
+        let req = rt.state.status_req(&key).unwrap_or_default();
+        rt.state.engine.emit(Ev::Transitions { key: key.clone(), req, list: Ok(vec![transition("a", "Em revisão", InProgress), transition("b", "Em revisão", InProgress)]) });
+        rt.frame(0.2);
+        assert!(rt.state.board_choice.is_some());
+        // Another card's advance found the board changed in Jira.
+        rt.state.engine.forget_board_now(7);
+        rt.state.engine.emit(Ev::Progress { text: String::new() });
+        rt.frame(0.2);
+        assert!(rt.state.board_choice.is_none() && rt.state.moving.is_empty(), "its columns may lead elsewhere now");
+        assert_eq!(status_of(&rt, &key), "Em desenvolvimento");
+        // Said, and its columns read again at once.
+        assert!(rt.state.toast.as_ref().is_some_and(|t| t.text.contains("mudou no Jira")));
+        assert!(rt.state.engine.waits(|c| matches!(c, engine::Cmd::ProjectBoards { project } if project == "PAG")));
+    }
+
+    #[test]
+    fn a_shared_board_read_remapped_by_another_project_calls_a_move_off_only_if_newer() {
+        use std::time::{Duration, Instant};
+        let mut rt = board();
+        let mut boards = rt.state.project_boards.get("PAG").map(|(b, _)| b.clone()).unwrap_or_default();
+        let epoch = rt.state.engine.boards_epoch();
+        let shown = Instant::now();
+        rt.state.engine.emit(Ev::ProjectBoards { project: "PAG".into(), boards: Ok(boards.clone()), statuses: Vec::new(), epoch, read_at: shown, complete: true });
+        rt.frame(0.1);
+        let key = rt.state.selected.clone().unwrap_or_default();
+        typed(&mut rt, "L");
+        assert!(rt.state.moving.contains_key(&key));
+        // Another project of the board's, with its own copy: remapped.
+        boards[0].columns[2].statuses.push("Em teste".into());
+        let other = |read_at| Ev::ProjectBoards { project: "OUT".into(), boards: Ok(boards.clone()), statuses: Vec::new(), epoch, read_at, complete: true };
+        rt.state.engine.emit(other(shown.checked_sub(Duration::from_secs(60)).unwrap_or(shown)));
+        rt.frame(0.1);
+        assert!(rt.state.moving.contains_key(&key), "read before the copy the move was made on");
+        rt.state.engine.emit(other(Instant::now() + Duration::from_millis(1)));
+        rt.frame(0.1);
+        assert!(!rt.state.moving.contains_key(&key), "read since: the columns may lead elsewhere");
+        // And the board shows, and moves by, that newer copy from then on.
+        let review = board_col(&rt, "Em revisão");
+        assert!(rt.state.board_layout().cols.iter().any(|c| c.id == review && c.statuses.iter().any(|s| s == "Em teste")));
+        assert_eq!(rt.state.list_board().map(|b| b.columns[2].statuses.len()), Some(2));
+        // A later reading of that project in part, without the board: what it knew stands.
+        rt.state.engine.emit(Ev::ProjectBoards { project: "OUT".into(), boards: Ok(Vec::new()), statuses: Vec::new(), epoch, read_at: Instant::now() + Duration::from_millis(2), complete: false });
+        rt.frame(0.1);
+        assert_eq!(rt.state.list_board().map(|b| b.columns[2].statuses.len()), Some(2), "not back to the older copy");
+        // A third project read it as OUT did; then OUT, read whole, no longer has it: the third's
+        // copy stands, not PAG's older one.
+        rt.state.engine.emit(Ev::ProjectBoards { project: "QA".into(), boards: Ok(boards.clone()), statuses: Vec::new(), epoch, read_at: Instant::now() + Duration::from_millis(3), complete: true });
+        rt.state.engine.emit(Ev::ProjectBoards { project: "OUT".into(), boards: Ok(Vec::new()), statuses: Vec::new(), epoch, read_at: Instant::now() + Duration::from_millis(4), complete: true });
+        rt.frame(0.1);
+        assert_eq!(rt.state.list_board().map(|b| b.columns[2].statuses.len()), Some(2));
+    }
+
+    #[test]
+    fn a_board_shown_by_another_copy_with_another_filter_knows_nothing_of_the_old_one() {
+        use std::time::{Duration, Instant};
+        let mut rt = board();
+        for c in rt.state.lists.values_mut().flat_map(|l| l.cards.iter_mut()) {
+            c.id = c.key.trim_start_matches("PAG-").to_owned();
+        }
+        rt.state.set_columns(kanban::Columns::Board);
+        let epoch = rt.state.engine.boards_epoch();
+        let boards = rt.state.project_boards.get("PAG").map(|(b, _)| b.clone()).unwrap_or_default();
+        let with_filter = |f| {
+            let mut b = boards.clone();
+            b[0].filter_id = Some(f);
+            b
+        };
+        let now = Instant::now();
+        let read = |rt: &mut Runtime<App>, project: &str, boards, ms| {
+            rt.state.engine.emit(Ev::ProjectBoards { project: project.into(), boards: Ok(boards), statuses: Vec::new(), epoch, read_at: now + Duration::from_millis(ms), complete: true });
+            rt.frame(0.1);
+            rt.state.list_board().and_then(|b| b.predicate()).unwrap_or_default()
+        };
+        let key = "PAG-1224";
+        let id = rt.state.card(key).map(|c| c.id.clone()).unwrap_or_default();
+        // The latest ask about the card by filter `by` waiting.
+        let last_ask = |rt: &Runtime<App>, by: &str| {
+            let last = std::cell::Cell::new(None);
+            rt.state.engine.waits(|c| {
+                if let engine::Cmd::BoardMembers { predicate, ids, seq, .. } = c
+                    && predicate == by
+                    && ids.contains(&id)
+                {
+                    last.set(last.get().max(Some(*seq)));
+                }
+                false
+            });
+            last.get()
+        };
+        let answer = |rt: &mut Runtime<App>, by: &str, member: bool| {
+            let seq = last_ask(rt, by).unwrap_or_default();
+            let settled = std::collections::HashSet::from([id.clone()]);
+            let picked = if member { settled.clone() } else { std::collections::HashSet::new() };
+            rt.state.engine.emit(Ev::BoardMembers { predicate: by.into(), seq, picked, settled });
+            rt.frame(0.1);
+        };
+        let left_out = |rt: &mut Runtime<App>, by: &str| answer(rt, by, false);
+        let off = |rt: &Runtime<App>| rt.state.board_layout().cols.iter().any(|c| c.title == "Fora do board");
+        // QA's copy, by filter 30, leaves the card out.
+        let thirty = read(&mut rt, "QA", with_filter(30), 1);
+        assert!(thirty.contains("30"));
+        let first = last_ask(&rt, &thirty);
+        assert!(first.is_some());
+        left_out(&mut rt, &thirty);
+        assert!(off(&rt), "filter 30 leaves it out");
+        // OUT's copy, read later, by filter 20: shown, and asked about.
+        let twenty = read(&mut rt, "OUT", with_filter(20), 2);
+        assert!(twenty.contains("20"));
+        assert!(!off(&rt), "filter 30's answer says nothing of filter 20");
+        left_out(&mut rt, &twenty);
+        assert!(off(&rt), "filter 20 leaves it out");
+        // OUT, read whole, no longer has the board: QA's copy shows again. Filter 30 may have
+        // been edited in Jira meanwhile: asked anew, its last answer standing till then.
+        assert_eq!(read(&mut rt, "OUT", Vec::new(), 3), thirty);
+        assert!(off(&rt), "out until filter 30 says otherwise");
+        let second = last_ask(&rt, &thirty);
+        assert!(second > first, "a new ask, not the one already waiting");
+        left_out(&mut rt, &thirty);
+        assert!(off(&rt));
+        // The same through a copy with no filter at all.
+        let mut none = boards.clone();
+        none[0].filter_id = None;
+        assert_eq!(read(&mut rt, "OUT", none, 4), "");
+        assert_eq!(read(&mut rt, "OUT", Vec::new(), 5), thirty);
+        assert!(off(&rt));
+        assert!(last_ask(&rt, &thirty) > second);
+        // Filter 30 takes it now.
+        answer(&mut rt, &thirty, true);
+        assert!(!off(&rt));
+    }
+
+    #[test]
+    fn a_move_deciding_leaves_the_others_asked_again_when_the_board_is_read_again() {
+        let mut rt = board();
+        for c in rt.state.lists.values_mut().flat_map(|l| l.cards.iter_mut()) {
+            c.id = c.key.trim_start_matches("PAG-").to_owned();
+        }
+        if let Some((bs, _)) = rt.state.project_boards.get_mut("PAG") {
+            bs[0].filter_id = Some(10);
+        }
+        rt.state.set_columns(kanban::Columns::Board);
+        rt.frame(0.1);
+        let ten = rt.state.list_board().and_then(|b| b.predicate()).unwrap_or_default();
+        let (a, b) = ("PAG-1224".to_owned(), "1201".to_owned());
+        // The latest ask by filter 10 about card id `of`.
+        let last_ask = |rt: &Runtime<App>, of: &str| {
+            let mut last = None;
+            rt.state.engine.waits(|c| {
+                if let engine::Cmd::BoardMembers { predicate, ids, seq, .. } = c
+                    && *predicate == ten
+                    && ids.iter().any(|i| i == of)
+                {
+                    last = last.max(Some(*seq));
+                }
+                false
+            });
+            last
+        };
+        // All in the filter but B, as answered.
+        let first = last_ask(&rt, &b);
+        let ids: std::collections::HashSet<String> = rt.state.cards().iter().map(|c| c.id.clone()).collect();
+        let picked = ids.iter().filter(|i| **i != b).cloned().collect();
+        rt.state.engine.emit(Ev::BoardMembers { predicate: ten.clone(), seq: first.unwrap_or_default(), picked, settled: ids });
+        rt.frame(0.1);
+        let off = |rt: &Runtime<App>| rt.state.board_layout().cols.iter().any(|c| c.title == "Fora do board");
+        assert!(off(&rt));
+        // A moving, undecided; the board read again (its filter may pick others now).
+        rt.state.selected = Some(a.clone());
+        typed(&mut rt, "L");
+        assert!(rt.state.moving.contains_key(&a));
+        let boards = rt.state.project_boards.get("PAG").map(|(b, _)| b.clone()).unwrap_or_default();
+        let epoch = rt.state.engine.boards_epoch();
+        rt.state.engine.emit(Ev::ProjectBoards { project: "PAG".into(), boards: Ok(boards), statuses: Vec::new(), epoch, read_at: std::time::Instant::now(), complete: true });
+        rt.frame(0.1);
+        assert!(last_ask(&rt, &b) > first, "B, not moving, asked anew");
+        // Till answered, B stays out, and goes nowhere.
+        assert!(off(&rt));
+        let key_b = format!("PAG-{b}");
+        rt.state.selected = Some(key_b.clone());
+        typed(&mut rt, "L");
+        assert!(!rt.state.moving.contains_key(&key_b));
+    }
+
+    #[test]
+    fn a_card_of_another_project_taken_in_is_judged_anew_when_the_board_is_read_again() {
+        let mut rt = board();
+        let (key, id) = ("PAG-1201".to_owned(), "1201".to_owned());
+        for c in rt.state.lists.values_mut().flat_map(|l| l.cards.iter_mut()) {
+            c.id = c.key.trim_start_matches("PAG-").to_owned();
+            if c.key == key {
+                c.project_key = "QA".into();
+            }
+        }
+        if let Some((bs, _)) = rt.state.project_boards.get_mut("PAG") {
+            bs[0].filter_id = Some(10);
+        }
+        rt.state.set_columns(kanban::Columns::Board);
+        rt.frame(0.1);
+        let ten = rt.state.list_board().and_then(|b| b.predicate()).unwrap_or_default();
+        let last_ask = |rt: &Runtime<App>| {
+            let mut last = None;
+            rt.state.engine.waits(|c| {
+                if let engine::Cmd::BoardMembers { predicate, ids, seq, .. } = c
+                    && *predicate == ten
+                    && ids.contains(&id)
+                {
+                    last = last.max(Some(*seq));
+                }
+                false
+            });
+            last
+        };
+        let taken_in = |rt: &mut Runtime<App>| {
+            let seq = last_ask(rt).unwrap_or_default();
+            let all = std::collections::HashSet::from([id.clone()]);
+            rt.state.engine.emit(Ev::BoardMembers { predicate: ten.clone(), seq, picked: all.clone(), settled: all });
+            rt.frame(0.1);
+        };
+        let off = |rt: &Runtime<App>| rt.state.board_layout().cols.iter().any(|c| c.title == "Fora do board");
+        assert!(off(&rt), "of another project, until the filter says");
+        let first = last_ask(&rt);
+        taken_in(&mut rt);
+        assert!(!off(&rt), "the filter takes it");
+        // Moved on, two ways in: the choice open.
+        let was = status_of(&rt, &key);
+        rt.state.selected = Some(key.clone());
+        typed(&mut rt, "L");
+        let req = rt.state.status_req(&key).unwrap_or_default();
+        let Some(to) = rt.state.moving.get(&key).map(|m| m.col.clone()) else { panic!("no move") };
+        let way = |id: &str| transition(id, &to.statuses[0], to.category);
+        rt.state.engine.emit(Ev::Transitions { key: key.clone(), req, list: Ok(vec![way("a"), way("b")]) });
+        rt.frame(0.1);
+        assert!(rt.state.board_choice.is_some());
+        // The board read again (its filter may leave it out now): unknown again till answered,
+        // so out, as one of another project, and going nowhere, the choice made or not.
+        let boards = rt.state.project_boards.get("PAG").map(|(b, _)| b.clone()).unwrap_or_default();
+        let epoch = rt.state.engine.boards_epoch();
+        rt.state.engine.emit(Ev::ProjectBoards { project: "PAG".into(), boards: Ok(boards), statuses: Vec::new(), epoch, read_at: std::time::Instant::now(), complete: true });
+        rt.frame(0.1);
+        assert!(last_ask(&rt) > first, "asked anew");
+        assert!(off(&rt));
+        typed(&mut rt, "1");
+        assert!(!rt.state.engine.waits(|c| matches!(c, engine::Cmd::Transition { key: k, .. } if *k == key)));
+        assert_eq!(status_of(&rt, &key), was);
+        rt.state.selected = Some(key.clone());
+        typed(&mut rt, "H");
+        assert!(!rt.state.moving.contains_key(&key));
+        taken_in(&mut rt);
+        assert!(!off(&rt));
+    }
+
+    #[test]
+    fn a_move_is_judged_by_the_list_it_was_made_on() {
+        let mut rt = board();
+        let key = "PAG-1224".to_owned();
+        for c in rt.state.lists.values_mut().flat_map(|l| l.cards.iter_mut()) {
+            c.id = c.key.trim_start_matches("PAG-").to_owned();
+        }
+        if let Some((bs, _)) = rt.state.project_boards.get_mut("PAG") {
+            bs[0].filter_id = Some(10);
+        }
+        rt.state.set_columns(kanban::Columns::Board);
+        rt.frame(0.1);
+        // Moved before the filter answered: of the list's project, so not left out.
+        rt.state.selected = Some(key.clone());
+        typed(&mut rt, "L");
+        let req = rt.state.status_req(&key).unwrap_or_default();
+        let Some(to) = rt.state.moving.get(&key).map(|m| m.col.clone()) else { panic!("no move") };
+        // The list open now mostly of another project (another list opened, say).
+        for c in rt.state.lists.values_mut().flat_map(|l| l.cards.iter_mut()).filter(|c| c.key != key) {
+            c.project_key = "QA".into();
+        }
+        rt.state.rebuild_rows();
+        rt.frame(0.1);
+        // Its way in arrives: taken, as the list it was made on had it.
+        rt.state.engine.emit(Ev::Transitions { key: key.clone(), req, list: Ok(vec![transition("a", &to.statuses[0], to.category)]) });
+        rt.frame(0.1);
+        assert!(rt.state.engine.waits(|c| matches!(c, engine::Cmd::Transition { key: k, .. } if *k == key)));
+    }
+
+    #[test]
+    fn a_move_on_a_board_left_still_hears_its_filter_leave_the_card_out() {
+        let mut rt = board();
+        // Ids as Jira has them (the demo's cards have none).
+        for c in rt.state.lists.values_mut().flat_map(|l| l.cards.iter_mut()) {
+            c.id = c.key.trim_start_matches("PAG-").to_owned();
+        }
+        // Two boards of the project, by filters 10 and 11; the first shown.
+        if let Some((bs, _)) = rt.state.project_boards.get_mut("PAG") {
+            bs[0].filter_id = Some(10);
+            let mut other = bs[0].clone();
+            other.id = 8;
+            other.filter_id = Some(11);
+            bs.push(other);
+        }
+        rt.state.set_columns(kanban::Columns::Board);
+        rt.frame(0.1);
+        let ten = rt.state.list_board().and_then(|b| b.predicate()).unwrap_or_default();
+        let key = "PAG-1224".to_owned();
+        rt.state.selected = Some(key.clone());
+        let id = rt.state.card(&key).map(|c| c.id.clone()).unwrap_or_default();
+        let was = status_of(&rt, &key);
+        let mut seq = None;
+        rt.state.engine.waits(|c| {
+            if let engine::Cmd::BoardMembers { predicate, ids, seq: s, .. } = c
+                && *predicate == ten
+                && ids.contains(&id)
+            {
+                seq = seq.max(Some(*s));
+            }
+            false
+        });
+        // Dropped on the next column before the filter answered; then the other board picked.
+        typed(&mut rt, "L");
+        let Some(to) = rt.state.moving.get(&key).map(|m| m.col.clone()) else { panic!("no move") };
+        rt.state.pick_board(8);
+        rt.frame(0.1);
+        assert!(rt.state.list_board().is_some_and(|b| b.id == 8));
+        assert!(seq.is_some());
+        assert!(rt.state.moving.contains_key(&key), "the move stands, its filter unanswered");
+        // Filter 10 leaves it out: the move, made on its board, is off before any transition.
+        rt.state.engine.emit(Ev::BoardMembers { predicate: ten, seq: seq.unwrap_or_default(), picked: std::collections::HashSet::new(), settled: std::collections::HashSet::from([id]) });
+        rt.frame(0.1);
+        let req = rt.state.status_req(&key).unwrap_or_default();
+        // A way straight into the column: taken, were the move still standing.
+        rt.state.engine.emit(Ev::Transitions { key: key.clone(), req, list: Ok(vec![transition("a", &to.statuses[0], to.category)]) });
+        rt.frame(0.1);
+        assert!(!rt.state.moving.contains_key(&key));
+        assert!(!rt.state.engine.waits(|c| matches!(c, engine::Cmd::Transition { key: k, .. } if *k == key)));
+        assert_eq!(status_of(&rt, &key), was);
+    }
+
+    #[test]
+    fn the_board_taken_on_its_own_is_judged_as_it_is_now() {
+        let mut rt = board();
+        if let Some((bs, _)) = rt.state.project_boards.get_mut("PAG") {
+            let mut eight = jbb_core::board::Board { id: 8, name: "Outro".into(), ..bs[0].clone() };
+            eight.columns.truncate(2);
+            bs.push(eight);
+        }
+        assert_eq!(rt.state.list_board().map(|b| b.id), Some(7), "shows the most");
+        // Read with another project since: 7 now maps only its last column.
+        let mut seven = rt.state.list_board().cloned().unwrap_or_default();
+        for c in seven.columns.iter_mut().take(3) {
+            c.statuses.clear();
+        }
+        let epoch = rt.state.engine.boards_epoch();
+        rt.state.engine.emit(Ev::ProjectBoards { project: "OUT".into(), boards: Ok(vec![seven]), statuses: Vec::new(), epoch, read_at: std::time::Instant::now(), complete: true });
+        rt.frame(0.1);
+        assert_eq!(rt.state.list_board().map(|b| b.id), Some(8));
+    }
+
+    #[test]
+    fn another_board_found_changed_leaves_a_move_be() {
+        use jbb_core::model::Category::*;
+        let mut rt = board();
+        if let Some((bs, _)) = rt.state.project_boards.get_mut("PAG") {
+            let other = jbb_core::board::Board { id: 8, name: "Outro".into(), ..bs[0].clone() };
+            bs.push(other);
+        }
+        assert_eq!(rt.state.list_board().map(|b| b.id), Some(7));
+        let key = rt.state.selected.clone().unwrap_or_default();
+        typed(&mut rt, "L");
+        // The project's other board changed in Jira while this one's move waits on Jira.
+        rt.state.engine.forget_board_now(8);
+        rt.state.engine.emit(Ev::Progress { text: String::new() });
+        rt.frame(0.2);
+        assert!(rt.state.moving.contains_key(&key), "made on a board still as read");
+        // Read again in part: the other board remapped, this one not read.
+        let mut eight = rt.state.project_boards.get("PAG").and_then(|(bs, _)| bs.iter().find(|b| b.id == 8).cloned()).unwrap_or_default();
+        eight.columns.pop();
+        let epoch = rt.state.engine.boards_epoch();
+        rt.state.engine.emit(Ev::ProjectBoards { project: "PAG".into(), boards: Ok(vec![eight]), statuses: Vec::new(), epoch, read_at: std::time::Instant::now(), complete: false });
+        rt.frame(0.2);
+        assert!(rt.state.moving.contains_key(&key), "missing from a reading in part says nothing");
+        moves(&mut rt, &key, &[("Em revisão", InProgress)]);
+        assert_eq!(status_of(&rt, &key), "Em revisão");
+    }
+
+    #[test]
+    fn a_move_is_called_off_when_its_card_changes_or_its_ask_fails() {
+        use jbb_core::model::Category::*;
+        let mut rt = board();
+        let key = rt.state.selected.clone().unwrap_or_default();
+        typed(&mut rt, "L");
+        // A refresh brings the card in another status before Jira answers.
+        rt.state.show_status(&key, "elsewhere");
+        moves(&mut rt, &key, &[("Em revisão", InProgress)]);
+        assert!(rt.state.moving.is_empty());
+        assert_ne!(status_of(&rt, &key), "Em revisão", "not moved from where it no longer is");
+        // The transitions couldn't be read: the next try asks again.
+        let mut rt = board();
+        let key = rt.state.selected.clone().unwrap_or_default();
+        typed(&mut rt, "L");
+        let req = rt.state.status_req(&key).unwrap_or_default();
+        rt.state.engine.emit(Ev::Transitions { key: key.clone(), req, list: Err("sem rede".into()) });
+        rt.frame(0.2);
+        assert!(rt.state.moving.is_empty());
+        typed(&mut rt, "L");
+        assert_ne!(rt.state.status_req(&key), Some(req), "asked again");
+        moves(&mut rt, &key, &[("Em revisão", InProgress)]);
+        assert_eq!(status_of(&rt, &key), "Em revisão");
+    }
+
+    #[test]
+    fn board_changes_made_before_the_saved_preferences_come_are_kept() {
+        let mut rt = demo();
+        rt.state.toggle_compact();
+        let mut saved = kanban::Prefs::default();
+        saved.views.entry("sprint".into()).or_default().board = true;
+        saved.walk = false;
+        rt.state.engine.emit(Ev::BoardPrefs(Ok(saved)));
+        rt.frame(0.1);
+        assert!(rt.state.kanban.compact, "the change made stands");
+        assert!(!rt.state.kanban.walk && rt.state.kanban.views["sprint"].board, "over what was saved");
+    }
+
+    #[test]
+    fn keys_under_a_covered_board_leave_the_selection_be() {
+        let mut app = App::new(Engine::idle());
+        scene_demo(&mut app);
+        scene_board(&mut app);
+        let mut rt = Runtime::new(app, ui::view, (640.0, 840.0), Env { system_dark: true, scale: 1.0 });
+        rt.poll = Some(poll);
+        rt.on_key = Some(on_key);
+        rt.frame(0.0);
+        press(&mut rt, Key::Enter, Mods::default());
+        rt.frame(0.1);
+        assert!(rt.state.board_covered.get(), "the panel takes the narrow window");
+        let at = rt.state.selected.clone();
+        assert!(at.is_some());
+        typed(&mut rt, "j");
+        typed(&mut rt, "k");
+        assert_eq!(rt.state.selected, at, "neither the board's order nor the list's");
+    }
+
+    #[test]
+    fn a_board_picked_keeps_its_columns_with_the_list_empty() {
+        let mut rt = board();
+        let id = rt.state.list_board().map(|b| b.id).expect("a board");
+        rt.state.pick_board(id);
+        let cur = rt.state.current.clone();
+        if let Some(l) = rt.state.lists.get_mut(&cur) {
+            l.cards.clear();
+        }
+        rt.state.rebuild_rows();
+        rt.invalidate();
+        rt.frame(0.1);
+        assert_eq!(rt.state.list_board().map(|b| b.id), Some(id), "found by its project, not the list's");
+        assert!(!rt.state.board_layout().cols.is_empty());
+        assert!(rt.find(&format!("kcol-{}", board_col(&rt, "A fazer"))).is_some(), "drawn, empty");
+    }
+
+    #[test]
+    fn a_card_let_go_off_the_columns_stays() {
+        let mut rt = board();
+        let key = rt.state.selected.clone().unwrap_or_default();
+        let (x, y) = rt.find(&format!("bcard-{key}")).expect("card on the board");
+        let review = board_col(&rt, "Em revisão");
+        let (cx, _) = rt.find(&format!("kcol-{review}")).expect("column on the board");
+        rt.pointer_down(x, y);
+        rt.frame(0.2);
+        rt.pointer_move(x + 20.0, y);
+        rt.frame(0.25);
+        // Over the column, but up in the header above the board.
+        rt.pointer_move(cx, 60.0);
+        rt.frame(0.3);
+        rt.pointer_up(cx, 60.0);
+        rt.frame(0.35);
+        assert!(rt.state.dragging.is_none() && rt.state.moving.is_empty());
     }
 }

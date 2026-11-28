@@ -53,7 +53,8 @@ pub fn pane(s: &App, l: &'static Look, layer: &mut Vec<El>) -> El {
                 .child(text(count).font(l.mono(11.0)).color(k.c.text_faint))
                 .child(el().grow(1.0))
                 .child(if loading { Spinner::new().build(k).key("list-spinner") } else { status.key("list-status") })
-                .child(filter_menu(s, l, layer)),
+                .child(filter_menu(s, l, layer))
+                .children((!s.in_inbox()).then(|| super::board::switch(s, l))),
         )
         .child(text(view.map_or(String::new(), |v| v.hint.clone())).font(k.ty.small).color(k.c.text_faint).truncate())
         .children(active_filters(s, l));
@@ -91,7 +92,7 @@ pub fn pane(s: &App, l: &'static Look, layer: &mut Vec<El>) -> El {
 
 /// The funnel next to the list's title: a menu of every value the list's cards have, by
 /// dimension, each a checkbox.
-fn filter_menu(s: &App, l: &Look, layer: &mut Vec<El>) -> El {
+pub(super) fn filter_menu(s: &App, l: &Look, layer: &mut Vec<El>) -> El {
     let k = &l.k;
     let f = s.filter().cloned().unwrap_or_default();
     let active = !f.is_empty();
@@ -141,7 +142,7 @@ fn filter_menu(s: &App, l: &Look, layer: &mut Vec<El>) -> El {
 }
 
 /// One chip per filtered dimension under the title; its × drops that dimension.
-fn active_filters(s: &App, l: &Look) -> Option<El> {
+pub(super) fn active_filters(s: &App, l: &Look) -> Option<El> {
     let k = &l.k;
     let f = s.filter()?;
     let cards = s.cards();

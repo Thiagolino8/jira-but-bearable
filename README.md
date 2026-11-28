@@ -18,6 +18,7 @@ O repositório tem três crates:
 - Buscar qualquer card com `Ctrl K`. O texto é buscado primeiro no cache local e, quando você para de digitar, no Jira. Uma chave como `PAG-123` abre direto. Texto começando com `:` roda como JQL.
 - Ler descrição e comentários renderizados em Markdown, com filhos, vínculos e anexos. Links para `/browse/CHAVE` abrem dentro do app.
 - Mudar status, pegar para si, trocar responsável e comentar em Markdown. A mudança aparece na hora e o app confirma com o Jira em seguida.
+- Ver qualquer lista como quadro (`v`), com as colunas do board do Jira (e seus limites de WIP), por status ou por categoria, e raias por pessoa, pai, prioridade ou tipo. Arrastar um card para outra coluna, ou `Shift L`/`Shift H`, faz a transição no Jira. Sem transição direta para uma coluna mais à direita do board do Jira, o card avança pelas colunas do caminho. Começar um card sem responsável (levá-lo para "em andamento" de outra categoria) o atribui a você, se ninguém o tiver assumido no Jira. As automações ficam no menu do raio e valem para todos os quadros, assim como os cards compactos; colunas, raias, colunas dobradas e o board escolhido ficam guardados por lista.
 - Fazer tudo pelo teclado. `?` mostra todos os atalhos.
 
 | Tecla | Ação |
@@ -33,6 +34,11 @@ O repositório tem três crates:
 | `o` | Abrir no navegador |
 | `r` | Recarregar lista |
 | `t` | Tema claro/escuro |
+| `v` | Lista ou quadro |
+| `h` `j` `k` `l` / setas | No quadro: andar entre colunas e cards |
+| `Shift H` / `Shift L` | No quadro: levar o card para a coluna ao lado |
+| `Enter` / `Esc` | No quadro: abrir / fechar o card ao lado |
+| `x`, `g`, `w`, `d` | No quadro: dobrar coluna, trocar colunas, trocar raias, cards compactos |
 
 ## Desempenho
 

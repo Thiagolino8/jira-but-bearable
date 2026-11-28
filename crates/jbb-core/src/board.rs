@@ -8,10 +8,13 @@ use serde::{Deserialize, Serialize};
 use crate::model::Transition;
 
 /// One column of a board: the workflow statuses mapped to it, by id.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Column {
     pub name: String,
     pub statuses: Vec<String>,
+    /// The most cards the column should hold (Jira's WIP limit), when the board limits by count.
+    #[serde(default)]
+    pub max: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,7 +98,7 @@ mod tests {
     use crate::model::{Category, Status};
 
     fn board() -> Board {
-        let col = |name: &str, ids: &[&str]| Column { name: name.into(), statuses: ids.iter().map(|s| (*s).to_owned()).collect() };
+        let col = |name: &str, ids: &[&str]| Column { name: name.into(), statuses: ids.iter().map(|s| (*s).to_owned()).collect(), max: None };
         Board {
             id: 1,
             name: "PAG".into(),

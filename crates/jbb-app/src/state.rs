@@ -15,8 +15,10 @@ use jbb_core::ipc::Message;
 use crate::engine::{Change, Cmd, Engine, Ev, Need, Read};
 use crate::filters::{Choice, Dim, Edit, Filters, Saved};
 
+mod board;
 mod capture;
 mod inbox;
+pub use board::{BOARD_PAD, Dragging, Move, MoveChoice};
 pub use capture::Capture;
 pub use inbox::{Inbox, VIEW as INBOX};
 
@@ -155,6 +157,10 @@ pub enum Menu {
     Filter,
     /// Until when to snooze the selected card of the inbox.
     Snooze,
+    /// The board's columns, lanes and automations.
+    BoardColumns,
+    BoardLanes,
+    BoardAuto,
 }
 
 pub struct Toast {
@@ -342,7 +348,8 @@ pub struct App {
     /// `drawing_offer` as of the last frame drawn on screen (see `frame_drawn`).
     drawn_offer: std::cell::Cell<Option<u64>>,
     /// The status each walk ending now last saw in Jira (see `Ev::Walked`).
-    walked: HashMap<String, Status>,
+    /// With the issue walked, by id (empty: not known): the status is only that issue's.
+    walked: HashMap<String, (Status, String)>,
     pub menu: Option<Menu>,
     pub composer: TextEdit,
     /// Unsent comments of the cards not on screen; the selected card's is in `composer`.
@@ -430,6 +437,61 @@ pub struct App {
     /// A frame was drawn since the last `poll`, with the selected card's whole detail as it
     /// showed it (none: no such detail): read by the next `poll` (see `mark_drawn_read`).
     drawn_read: std::cell::Cell<Option<Option<inbox::WholeRead>>>,
+    /// How the board view looks and what it does on its own (see `kanban`).
+    pub kanban: crate::kanban::Prefs,
+    /// Until the saved preferences are read: the changes made meanwhile, made again over them.
+    kanban_early: Option<Vec<crate::kanban::Edit>>,
+    /// The panel with the selected card beside the board.
+    pub board_detail: bool,
+    /// The card being dragged on the board.
+    pub dragging: Option<Dragging>,
+    /// Where each column of the board was last drawn, in window points: its id, left and right.
+    pub col_spans: std::cell::RefCell<Vec<(String, f32, f32)>>,
+    /// The board's viewport as last drawn while a card was dragged, in window points.
+    pub board_rect: std::cell::Cell<Option<[f32; 4]>>,
+    /// Where the pointer holds the card carried, from the card's corner, as first drawn lifted.
+    pub drag_grab: std::cell::Cell<Option<[f32; 2]>>,
+    /// The open card's panel covers the board, as last drawn (too narrow a window for both).
+    pub board_covered: std::cell::Cell<bool>,
+    /// Several transitions lead a card into the column it was dropped on: which one.
+    pub board_choice: Option<MoveChoice>,
+    /// Cards being assigned to me on their own (`Cmd::TakeIfFree`): no other change of theirs
+    /// starts meanwhile.
+    taking: HashSet<String>,
+    /// Which issues (by id) each Jira board filter (its JQL) picks, as read, with the card's
+    /// `updated_ms` then: a card changed since isn't known.
+    board_members: HashMap<String, HashMap<String, (bool, i64)>>,
+    /// Issues asked about a board filter and not answered yet: the card's `updated_ms` asked
+    /// about, when (asked again after a while), and the ask (only its answer counts).
+    members_asked: HashMap<(String, String), (i64, f64, u64)>,
+    /// The filter shown when `board_members` were last asked about.
+    members_for: Option<String>,
+    /// Answers of `board_members` leaving a card out (by filter and issue id) doubted since (their
+    /// board read again, or another filter shown meanwhile): they stand until asked again and
+    /// answered. (Answers taking a card in, doubted, go.)
+    members_unchecked: HashSet<(String, String)>,
+    /// The last ask of `members_asked`.
+    members_seq: u64,
+    /// By board id, then project: each Jira board as the latest reading of that project that
+    /// brought it has it.
+    board_copies: HashMap<u64, HashMap<String, board::BoardCopy>>,
+    /// By project: the boards epoch when its boards were last read again for one found changed.
+    rereads: HashMap<String, u64>,
+    /// Every status of each project, as last read with its boards.
+    project_statuses: HashMap<String, Vec<jbb_core::model::Status>>,
+    /// Other cards' choices, asked one at a time after it.
+    choices_waiting: Vec<MoveChoice>,
+    /// Each project's Jira boards (by key) as last read, with the boards epoch of that reading.
+    pub project_boards: HashMap<String, (Vec<Board>, u64)>,
+    /// Projects whose boards were asked for in this session: when they are read again (`None`:
+    /// on their way).
+    boards_asked: HashMap<String, Option<f64>>,
+    /// Moves to another column still deciding how to get there, by card.
+    pub moving: HashMap<String, Move>,
+    /// The request, status and issue (by id) the board last asked a card's transitions for.
+    move_asks: HashMap<String, (u64, String, String)>,
+    /// Cards to assign to me once their move lands (`Prefs::take_on_start`), as they were then.
+    take_after: HashMap<String, Card>,
 }
 
 impl App {
@@ -513,6 +575,30 @@ impl App {
             now: 0.0,
             inbox: Inbox::default(),
             drawn_read: std::cell::Cell::new(None),
+            kanban: crate::kanban::Prefs::default(),
+            kanban_early: Some(Vec::new()),
+            board_detail: false,
+            dragging: None,
+            col_spans: std::cell::RefCell::new(Vec::new()),
+            board_rect: std::cell::Cell::new(None),
+            board_choice: None,
+            choices_waiting: Vec::new(),
+            drag_grab: std::cell::Cell::new(None),
+            board_covered: std::cell::Cell::new(false),
+            taking: HashSet::new(),
+            board_members: HashMap::new(),
+            members_asked: HashMap::new(),
+            members_seq: 0,
+            members_for: None,
+            members_unchecked: HashSet::new(),
+            rereads: HashMap::new(),
+            board_copies: HashMap::new(),
+            project_statuses: HashMap::new(),
+            project_boards: HashMap::new(),
+            boards_asked: HashMap::new(),
+            moving: HashMap::new(),
+            move_asks: HashMap::new(),
+            take_after: HashMap::new(),
         };
         app.rebuild_views();
         app
@@ -640,6 +726,8 @@ impl App {
         }
         self.rows = rows;
         self.rows_version += 1;
+        // Another list, or its first cards: the board may want their project's boards.
+        self.ask_boards();
     }
 
     /// The open list's filters, if any are set.
@@ -967,6 +1055,10 @@ impl App {
             return;
         }
         self.palette = None;
+        // On the board, a card opened by name shows in the panel beside it.
+        if self.on_board() {
+            self.board_detail = true;
+        }
         self.select_as(&key, id, true, tx);
     }
 
@@ -1091,7 +1183,7 @@ impl App {
             return;
         }
         // Transitions first: they're what the menu is mostly for.
-        self.engine.send(Cmd::Transitions { key: key.clone(), req });
+        self.engine.send(Cmd::Transitions { key: key.clone(), req, issue: String::new() });
         if let Some(c) = self.card(&key) {
             self.engine.send(Cmd::Columns { key: key.clone(), project: c.project_key.clone(), status: c.status.id.clone(), req });
         }
@@ -1186,23 +1278,23 @@ impl App {
             self.toast(format!("O board {} mudou no Jira. Abra o menu de status de novo para ver as colunas atuais.", board.name), true);
             return;
         }
-        if self.advancing.contains(&key) || self.pending.get(&key).is_some_and(|p| !p.confirmed) {
+        if self.advancing.contains(&key) || self.taking.contains(&key) || self.pending.get(&key).is_some_and(|p| !p.confirmed) {
             self.toast(format!("{key} ainda está salvando a mudança anterior"), true);
             return;
         }
         self.advancing.insert(key.clone());
         self.forget_status(&key);
         self.toast(format!("Movendo {key} até {column}…"), false);
-        let from = self.card(&key).map(|c| c.status.id.clone()).unwrap_or_default();
-        self.engine.send(Cmd::Advance { key, board: Box::new(board), column, from });
+        let (from, issue) = self.card(&key).map(|c| (c.status.id.clone(), c.id.clone())).unwrap_or_default();
+        self.engine.send(Cmd::Advance { key, board: Box::new(board), column, from, issue });
     }
 
-    /// Shows a status or assignee change at once and remembers how the card was, so a refusal
-    /// from Jira puts it back. One change per card at a time.
-    fn change_card(&mut self, field: Field) -> Option<String> {
-        let key = self.selected.clone()?;
+    /// Shows a status or assignee change of card `key` at once and remembers how the card was,
+    /// so a refusal from Jira puts it back. One change per card at a time.
+    fn change_card_of(&mut self, key: &str, field: Field) -> Option<String> {
+        let key = key.to_owned();
         self.menu = None;
-        if self.advancing.contains(&key) || self.pending.get(&key).is_some_and(|p| !p.confirmed) {
+        if self.advancing.contains(&key) || self.taking.contains(&key) || self.pending.get(&key).is_some_and(|p| !p.confirmed) {
             self.toast(format!("{key} ainda está salvando a mudança anterior"), true);
             return None;
         }
@@ -1235,13 +1327,28 @@ impl App {
     }
 
     pub fn transition(&mut self, t: &Transition) {
-        let Some(key) = self.change_card(Field::Status(t.to.clone())) else { return };
+        let Some(key) = self.selected.clone() else { return };
+        self.transition_of(&key, t, None);
+    }
+
+    /// Takes transition `t` of card `key`; whether it went (none while another change settles).
+    /// `was`: the card as the person moved it, which Jira must still have under that key, in
+    /// that status (none: not checked).
+    pub fn transition_of(&mut self, key: &str, t: &Transition, was: Option<&Card>) -> bool {
+        let was = was.map(|c| Box::new(crate::engine::Was { issue: c.id.clone(), status: c.status.id.clone() }));
+        let Some(key) = self.change_card_of(key, Field::Status(t.to.clone())) else { return false };
         self.forget_status(&key);
-        self.engine.send(Cmd::Transition { key, id: t.id.clone(), to: t.to.name.clone() });
+        self.engine.send(Cmd::Transition { key, id: t.id.clone(), to: t.to.name.clone(), was });
+        true
     }
 
     pub fn assign(&mut self, to: Option<User>) {
-        let Some(key) = self.change_card(Field::Assignee(to.clone())) else { return };
+        let Some(key) = self.selected.clone() else { return };
+        self.assign_of(&key, to);
+    }
+
+    pub fn assign_of(&mut self, key: &str, to: Option<User>) {
+        let Some(key) = self.change_card_of(key, Field::Assignee(to.clone())) else { return };
         self.engine.send(Cmd::Assign { key, to });
     }
 
@@ -1846,6 +1953,7 @@ impl App {
         self.transitions.clear();
         self.boards.clear();
         self.boards_read.clear();
+        self.reset_board();
         self.prs.clear();
         self.prs_waiting = None;
         self.capture = None;
@@ -1899,7 +2007,7 @@ impl App {
         }
         for ev in events {
             // Signed out: only the sign-in flow and other processes still have a say.
-            if self.cfg.is_none() && !matches!(ev, Ev::Loaded(_) | Ev::Rejected { .. } | Ev::SignedIn(_) | Ev::SignedOut(_) | Ev::External(_) | Ev::FiltersNotSaved { .. }) {
+            if self.cfg.is_none() && !matches!(ev, Ev::Loaded(_) | Ev::Rejected { .. } | Ev::SignedIn(_) | Ev::SignedOut(_) | Ev::External(_) | Ev::FiltersNotSaved { .. } | Ev::BoardPrefs(_) | Ev::BoardPrefsNotSaved) {
                 continue;
             }
             self.on_event(ev, tx);
@@ -1914,6 +2022,19 @@ impl App {
     }
 
     fn on_event(&mut self, ev: Ev, tx: &mut Tx) {
+        // A card change that landed (or didn't) ends the board's part in it, after the rest.
+        let landed = match &ev {
+            Ev::Changed { key, change: Change::Card, result, .. } => Some((key.clone(), result.is_ok())),
+            _ => None,
+        };
+        self.handle_event(ev, tx);
+        if let Some((key, ok)) = landed {
+            self.move_landed(&key, ok);
+        }
+        self.settle_moves();
+    }
+
+    fn handle_event(&mut self, ev: Ev, tx: &mut Tx) {
         match ev {
             Ev::Loaded(Some(cfg)) => {
                 tx.instant();
@@ -2203,9 +2324,11 @@ impl App {
             Ev::Transitions { ref key, req, .. } | Ev::Columns { ref key, req, .. } if self.status_reqs.get(key) != Some(&req) => {}
             Ev::Transitions { key, list, .. } => match list {
                 Ok(l) => {
-                    self.transitions.insert(key, l);
+                    self.transitions.insert(key.clone(), l);
+                    self.resolve_move(&key);
                 }
                 Err(e) => {
+                    self.moves_failed(&key);
                     // Only the status menu of that card waits on them; any other menu stays.
                     if self.menu == Some(Menu::Status) && self.selected.as_deref() == Some(key.as_str()) {
                         self.menu = None;
@@ -2240,7 +2363,7 @@ impl App {
                     self.issue_ids.insert(key.clone(), id);
                 }
                 if let Some(s) = status {
-                    self.walked.insert(key, s);
+                    self.walked.insert(key, (s, issue));
                 }
             }
             Ev::Seen(cards) => {
@@ -2330,9 +2453,11 @@ impl App {
                         // stays on top until the refetch below. One that read nothing leaves all.
                         // That status goes on top like a change of ours Jira confirmed: shown
                         // everywhere until the refetch below (sent for it) answers.
-                        if let Some(status) = self.walked.remove(&key) {
+                        // Not to another issue the key names by now (the walk went by id).
+                        let base = self.known.get(&key).or_else(|| self.card(&key)).cloned();
+                        if let Some((status, _)) = self.walked.remove(&key).filter(|(_, id)| id.is_empty() || base.as_ref().is_none_or(|b| b.id.is_empty() || b.id == *id)) {
                             let prior = self.pending.remove(&key).and_then(|p| Box::new(p).without_status());
-                            if let Some(mut base) = self.known.get(&key).or_else(|| self.card(&key)).cloned() {
+                            if let Some(mut base) = base {
                                 base.status = status.clone(); // fresher than any reading here
                                 self.change_seq += 1;
                                 let mut p = Pending { before: base.clone(), field: Field::Status(status), shown: base.clone(), confirmed: true, id: self.change_seq, prior };
@@ -2483,6 +2608,11 @@ impl App {
                     s.error = Some(e);
                 }
             }
+            Ev::ProjectBoards { project, boards, statuses, epoch, read_at, complete } => self.boards_arrived(project, boards, statuses, (epoch, read_at), complete),
+            Ev::Taken { key, result } => self.taken(key, result),
+            Ev::BoardMembers { predicate, seq, picked, settled } => self.members_arrived(&predicate, seq, &picked, settled),
+            Ev::BoardPrefs(prefs) => self.board_prefs_arrived(prefs),
+            Ev::BoardPrefsNotSaved => self.toast("Não deu para guardar as preferências do quadro. Elas valem nesta janela, mas não serão lembradas.".into(), true),
         }
     }
 }

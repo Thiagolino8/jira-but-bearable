@@ -1703,7 +1703,7 @@ mod tests {
         ];
         let corrections = Corrections { types: None, links: vec![LinkRule { type_id: "fix".into(), parent_side: Side::Inward }] };
         let w = Weights::default();
-        let board = Board { id: 7, name: "B".into(), columns: vec![Column { name: "Code Review".into(), statuses: vec!["r".into()] }, Column { name: "Feito".into(), statuses: vec!["d".into()] }], filter_id: None, sub_query: String::new() };
+        let board = Board { id: 7, name: "B".into(), columns: vec![Column { name: "Code Review".into(), statuses: vec!["r".into()], max: None }, Column { name: "Feito".into(), statuses: vec!["d".into()], max: None }], filter_id: None, sub_query: String::new() };
         let boards: HashMap<String, Board> = ["1", "2", "3", "4", "5"].iter().map(|i| ((*i).to_owned(), board.clone())).collect();
         let ch = |at, from: &str, to: &str| StatusChange { at_ms: at, from: from.into(), to: to.into() };
         let mut changes: HashMap<String, Vec<StatusChange>> = HashMap::new();
