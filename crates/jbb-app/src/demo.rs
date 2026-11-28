@@ -1,0 +1,260 @@
+//! A made-up team's board for headless scenes (`jbb --snap x.png --scene demo`), so the
+//! design can be checked without a Jira account.
+
+use jbb_core::model::{Card, Category, Comment, Detail, IssueType, Link, ParentRef, Side, Status, User};
+use jbb_core::time;
+
+use std::collections::HashMap;
+
+use jbb_core::inbox::{Asked, ColumnTime, Facts, Frontier, Row, Weights};
+use jbb_core::state_db::Read;
+
+use crate::engine::InboxData;
+use crate::state::{App, ListState, Prs};
+
+fn user(id: &str, name: &str) -> User {
+    User { account_id: id.into(), name: name.into() }
+}
+
+fn status(name: &str, category: Category) -> Status {
+    Status { id: name.into(), name: name.into(), category }
+}
+
+fn kind(name: &str) -> IssueType {
+    IssueType { id: format!("t-{name}"), name: name.into(), subtask: name == "Subtarefa", level: if name == "Epic" { 1 } else { 0 } }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn card(key: &str, summary: &str, st: Status, k: &str, prio: &str, who: Option<User>, parent: Option<(&str, &str)>, hours_ago: i64) -> Card {
+    let now = time::now();
+    Card {
+        key: key.into(),
+        id: String::new(),
+        summary: summary.into(),
+        status: st,
+        kind: kind(k),
+        priority: Some(prio.into()),
+        priority_id: format!("p-{prio}"),
+        assignee: who,
+        reporter: Some(user("u-ana", "Ana Ribeiro")),
+        project_key: "PAG".into(),
+        project_id: "10010".into(),
+        project_name: "Pagamentos".into(),
+        parent: parent.map(|(k, s)| ParentRef { id: format!("id-{k}"), key: k.into(), summary: s.into() }),
+        labels: Vec::new(),
+        created_ms: (now - hours_ago * 3600 - 86_400 * 6) * 1000,
+        updated_ms: (now - hours_ago * 3600) * 1000,
+    }
+}
+
+const EPIC: (&str, &str) = ("PAG-1180", "Checkout em uma página");
+
+pub fn load(s: &mut App) {
+    let me = user("u-me", "Caio Moreira");
+    let bia = user("u-bia", "Bia Santos");
+    let rafa = user("u-rafa", "Rafael Okada");
+    let doing = || status("Em desenvolvimento", Category::InProgress);
+    let review = || status("Em revisão", Category::InProgress);
+    let todo = || status("A fazer", Category::ToDo);
+    let done = || status("Concluído", Category::Done);
+
+    let mine = vec![
+        card("PAG-1214", "Pix: QR code expira antes do tempo mostrado na tela", doing(), "Bug", "Highest", Some(me.clone()), Some(EPIC), 0),
+        card("PAG-1209", "Guardar o último método de pagamento usado por cliente", review(), "Story", "High", Some(me.clone()), Some(EPIC), 3),
+        card("PAG-1201", "Trocar polling do status do Pix por webhook", doing(), "Task", "Medium", Some(me.clone()), None, 20),
+        card("PAG-1226", "Mensagem de erro do cartão recusado sem motivo legível", todo(), "Bug", "High", Some(me.clone()), Some(EPIC), 5),
+        card("PAG-1230", "Teste de carga do endpoint de captura", todo(), "Task", "Medium", Some(me.clone()), None, 30),
+        card("PAG-1198", "Remover flag antiga do checkout v1", todo(), "Task", "Low", Some(me.clone()), None, 80),
+        card("PAG-1187", "Boleto: linha digitável copiada com espaços", done(), "Bug", "Medium", Some(me.clone()), Some(EPIC), 50),
+        card("PAG-1175", "Documentar contrato do evento payment.captured", done(), "Task", "Low", Some(me.clone()), None, 120),
+    ];
+    let grabs = vec![
+        card("PAG-1232", "Parcelamento: total exibido difere do cobrado em 1 centavo", todo(), "Bug", "High", None, Some(EPIC), 2),
+        card("PAG-1229", "Cupom não aplica quando o carrinho tem item de assinatura", todo(), "Bug", "Medium", None, None, 9),
+        card("PAG-1224", "Spike: tokenização de cartão com o novo provedor", todo(), "Story", "Medium", None, None, 26),
+    ];
+    let sprint: Vec<Card> = mine
+        .iter()
+        .cloned()
+        .chain(grabs.iter().cloned())
+        .chain([
+            card("PAG-1219", "Retry com backoff na notificação de estorno", doing(), "Task", "Medium", Some(bia.clone()), None, 4),
+            card("PAG-1216", "Página de recibo com link de segunda via", review(), "Story", "Medium", Some(rafa.clone()), Some(EPIC), 7),
+        ])
+        .collect();
+
+    let now = time::now();
+    let mut top = mine[0].clone();
+    top.labels = vec!["pix".into(), "cliente-reclamou".into()];
+    let detail = Detail {
+        card: top.clone(),
+        description: "O QR code do Pix mostra **30 minutos** de validade, mas a cobrança expira no provedor em **15**. \
+Quem paga entre o minuto 15 e o 30 recebe erro e o pedido fica pendente.\n\n\
+### Como reproduzir\n\n1. Fechar um pedido com Pix em homologação\n2. Esperar 16 minutos\n3. Pagar pelo app do banco\n\n\
+### Esperado\n\nA validade na tela é a mesma da cobrança. Se o provedor não aceitar 30 minutos, a tela mostra 15.\n\n\
+```\nPOST /v2/cob\n{ \"calendario\": { \"expiracao\": 900 } }\n```\n\n\
+> Ticket do suporte com 14 casos só ontem: [SUP-882](https://exemplo.atlassian.net/browse/SUP-882)"
+            .into(),
+        comments_total: 2,
+        comments_partial: false,
+        comments: vec![
+            Comment {
+                id: "1".into(),
+                author: Some(bia.clone()),
+                created_ms: (now - 3600 * 26) * 1000,
+                edited: false,
+                body: "Confirmei no log do provedor: estamos mandando `expiracao: 900` fixo desde o deploy de terça.".into(),
+                mentions: Vec::new(),
+                mention_names: Vec::new(),
+            },
+            Comment {
+                id: "2".into(),
+                author: Some(me.clone()),
+                created_ms: (now - 3600 * 2) * 1000,
+                edited: true,
+                body: "Vou ler a validade da configuração da loja e usar o mesmo valor nos dois lugares. PR até amanhã.".into(),
+                mentions: Vec::new(),
+                mention_names: Vec::new(),
+            },
+        ],
+        children: vec![
+            card("PAG-1215", "Ler validade da configuração da loja", done(), "Subtarefa", "Medium", Some(me.clone()), None, 1),
+            card("PAG-1217", "Contagem regressiva usa o horário do servidor", doing(), "Subtarefa", "Medium", Some(me.clone()), None, 1),
+            card("PAG-1218", "Teste de ponta a ponta com 16 minutos", todo(), "Subtarefa", "Medium", None, None, 1),
+        ],
+        full_children: 3,
+        children_partial: false,
+        children_read_ms: 0,
+        embedded_ids: vec![],
+        links: vec![Link {
+            id: "l-1".into(),
+            type_id: "10003".into(),
+            other_side: Side::Inward,
+            relation: "é causado por".into(),
+            issue_id: "id-PAG-1170".into(),
+            key: "PAG-1170".into(),
+            summary: "Unificar chamadas ao provedor de Pix".into(),
+            status: Some(done()),
+            kind: Some(kind("Story")),
+            priority: Some("Medium".into()),
+        }],
+        attachments: Vec::new(),
+        components: vec!["checkout".into()],
+        fix_versions: Vec::new(),
+        sprint: Some("Pagamentos 42".into()),
+        points: Some(3.0),
+        due: None,
+        resolution: None,
+        fetched_ms: now * 1000,
+    };
+
+    s.me = Some(me);
+    s.signin = None;
+    s.cfg = Some(jbb_core::Config::new("pagamentos".into(), "caio@pagamentos.dev".into(), String::new()));
+    s.booted = true;
+    s.projects = vec!["PAG".into()];
+    s.rebuild_views();
+    for (id, cards) in [("mine", mine), ("up-for-grabs", grabs), ("sprint", sprint)] {
+        let jql = s.view(id).map(|v| v.jql.clone()).unwrap_or_default();
+        s.lists.insert(id.into(), ListState { cards, jql, fetched_ms: (now - 40) * 1000, ..ListState::default() });
+    }
+    s.current = "mine".into();
+    s.rebuild_rows();
+    s.selected = Some(top.key.clone());
+    s.prs.insert(top.key.clone(), Prs { asked: f64::INFINITY, found: Some(Ok(prs())), open_possible: false });
+    s.seen = vec![top];
+    s.keep_detail(detail, None, crate::state::Source::Jira);
+}
+
+/// The pull requests of the demo's open card: one in review, one merged, and one maybe its.
+fn prs() -> jbb_core::github::Found {
+    use jbb_core::github::{Check, Pr};
+    let pr = |number: u64, title: &str, state: &str, review: Option<&str>, check: Option<(&str, &str)>| Pr {
+        number,
+        title: title.into(),
+        state: state.into(),
+        is_draft: false,
+        review_decision: review.map(Into::into),
+        status_check_rollup: check.map(|(status, conclusion)| vec![Check { status: Some(status.into()), conclusion: Some(conclusion.into()).filter(|c: &String| !c.is_empty()), state: None }]),
+        url: format!("https://github.com/org/pagamentos/pull/{number}"),
+        head_ref_name: format!("PAG-1214-pr-{number}"),
+    };
+    jbb_core::github::Found {
+        linked: vec![pr(482, "PAG-1214: usa a validade da cobrança no QR code", "OPEN", Some("REVIEW_REQUIRED"), Some(("IN_PROGRESS", ""))), pr(470, "PAG-1214: mostra a validade no checkout", "MERGED", Some("APPROVED"), Some(("COMPLETED", "SUCCESS")))],
+        possible: vec![pr(475, "Troca o polling do Pix por webhook", "OPEN", None, None)],
+    }
+}
+
+/// The demo's inbox (the scene `inbox`): its cards get Jira ids, which the other scenes' don't.
+pub fn load_inbox(s: &mut App) {
+    let list = |id: &str| s.lists.get(id).map(|l| l.cards.clone()).unwrap_or_default();
+    let (mine, grabs) = (list("mine"), list("up-for-grabs"));
+    let attention = inbox(&mine, &grabs, &user("u-rafa", "Rafael Okada"));
+    s.inbox_arrived(s.inbox.req(), Ok(Box::new(attention)), false);
+}
+
+/// The inbox of the made-up team, as the engine would read it: a correction, a comment that
+/// mentions me, a review standing still, a due date, an impediment and the rest.
+fn inbox(mine: &[Card], grabs: &[Card], rafa: &User) -> InboxData {
+    let now = time::now() * 1000;
+    const DAY: i64 = 86_400_000;
+    let with_id = |c: &Card| Card { id: c.key.trim_start_matches("PAG-").into(), ..c.clone() };
+    let find = |key: &str| mine.iter().chain(grabs).find(|c| c.key == key).map(with_id).expect("a card of the demo");
+    let row = |key: &str, facts: Facts| Row { card: find(key), facts, found: Vec::new(), partial: false };
+    let mut review = row(
+        "PAG-1209",
+        Facts { column: Some(ColumnTime { column: "Em revisão".into(), since_ms: now - 14 * DAY, median_ms: 4 * DAY, limit: false, statuses: Vec::new(), board: true }), ..Facts::default() },
+    );
+    review.found = vec![Comment {
+        id: "31".into(),
+        author: Some(rafa.clone()),
+        created_ms: now - 2 * 3_600_000,
+        edited: false,
+        body: "@Caio Moreira consegue olhar o teste que falhou no CI?".into(),
+        mentions: vec!["u-me".into()],
+        mention_names: vec!["Caio Moreira".into()],
+    }];
+    let today = now.div_euclid(DAY);
+    let rows = vec![
+        row("PAG-1214", Facts { corrects: vec!["PAG-1180".into()], ..Facts::default() }),
+        review,
+        row("PAG-1226", Facts { due_day: Some(today + 1), ..Facts::default() }),
+        row("PAG-1201", Facts { flagged: true, ..Facts::default() }),
+        row("PAG-1232", Facts { blocks: vec!["PAG-1216".into()], ..Facts::default() }),
+        // My question three days ago: past its working hours, whatever the weekday.
+        row("PAG-1230", Facts::default()),
+        row("PAG-1198", Facts { asked: Some(Asked { at_ms: now - 3 * DAY, to: Some("Ana Ribeiro".into()) }), ..Facts::default() }),
+    ];
+    let read = Read { version_ms: now - 30 * DAY, frontier: Frontier { ms: now - 30 * DAY, id: "1".into() } };
+    InboxData { rows, reads: HashMap::from([("1209".to_owned(), read)]), weights: Weights::default(), zone: jbb_core::inbox::Zone::fixed(-10_800), ..InboxData::default() }
+}
+
+/// The capture form of a task with every kind of field, filled in part.
+pub fn capture(s: &mut App) {
+    use jbb_core::capture::{self, Field, Input, Kind};
+    let parent = s.cards().first().cloned();
+    let Some(c) = s.capture.as_mut() else { return };
+    let project = c.project_key();
+    let kind = |id: &str, name: &str, subtask| Kind { id: id.into(), name: name.into(), subtask };
+    c.kind = "10001".into();
+    c.kinds = Some((project.clone(), Some(Ok(("10000".into(), vec![kind("10001", "Tarefa", false), kind("10002", "Bug", false), kind("10003", "Subtarefa", true)])))));
+    let f = |id: &str, name: &str, input, required| Field { id: id.into(), name: name.into(), input, required, default: false };
+    let fields = capture::form(vec![
+        f("summary", "Resumo", Input::Text, true),
+        f("description", "Descrição", Input::LongText, false),
+        f("parent", "Pai", Input::Parent, false),
+        f("assignee", "Responsável", Input::User, false),
+        f("priority", "Prioridade", Input::Choice(vec![("2".into(), "Alta".into()), ("3".into(), "Média".into())]), true),
+        f("duedate", "Data limite", Input::Date, true),
+    ]);
+    for (id, text) in [("summary", "Conciliação do Pix duplica estornos parciais"), ("description", "Acontece quando o estorno chega antes da liquidação."), ("duedate", "")] {
+        c.texts.insert(id.into(), rune::TextEdit::new(text));
+    }
+    if let Some(p) = parent {
+        c.texts.insert("parent".into(), rune::TextEdit::new(&p.key));
+        c.parent = Some((p.key.clone(), Some(Ok(Box::new(p)))));
+    }
+    c.picks.insert("assignee".into(), capture::ME.into());
+    c.picks.insert("priority".into(), "3".into());
+    c.fields = Some(((project, "10001".into()), Some(Ok(fields))));
+}

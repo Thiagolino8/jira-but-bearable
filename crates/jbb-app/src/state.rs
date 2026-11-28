@@ -1,0 +1,2494 @@
+//! The app's state and everything that changes it: events from the engine, and the actions a
+//! key, a click or the palette can take. Views only read this.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
+
+use jbb_core::board::Board;
+use jbb_core::model::{Card, Category, Detail, Filter, Status, Transition, User, looks_like_key};
+use jbb_core::{Config, time, views};
+use rune::{TextEdit, Tx};
+use rune_kit::shell::PaneState;
+
+use jbb_core::ipc::Message;
+
+use crate::engine::{Change, Cmd, Engine, Ev, Need, Read};
+use crate::filters::{Choice, Dim, Edit, Filters, Saved};
+
+mod capture;
+mod inbox;
+pub use capture::Capture;
+pub use inbox::{Inbox, VIEW as INBOX};
+
+/// Details kept in memory; the cache on disk keeps the rest.
+const DETAILS_KEPT: usize = 400;
+/// How many cards of a freshly loaded list get their detail fetched ahead of a click.
+const PREFETCH: usize = 25;
+
+pub struct SignIn {
+    pub site: TextEdit,
+    pub email: TextEdit,
+    pub token: TextEdit,
+    pub busy: bool,
+    pub error: Option<String>,
+}
+
+impl SignIn {
+    pub fn new(prev: Option<&Config>) -> Self {
+        let mut site = TextEdit::new(prev.map_or("", |c| c.site.as_str()));
+        site.focused = true;
+        Self { site, email: TextEdit::new(prev.map_or("", |c| c.email.as_str())), token: TextEdit::new(""), busy: false, error: None }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum ViewKind {
+    Inbox,
+    Builtin,
+    Filter,
+    Seen,
+    Search,
+}
+
+#[derive(Clone, Debug)]
+pub struct ViewDef {
+    pub id: String,
+    pub title: String,
+    pub hint: String,
+    pub jql: String,
+    pub kind: ViewKind,
+}
+
+#[derive(Default)]
+pub struct ListState {
+    pub cards: Vec<Card>,
+    /// The query `cards` answer: another one (the sprint lists, rescoped) starts empty.
+    pub jql: String,
+    /// When the list last arrived (Unix ms; 0: never).
+    pub fetched_ms: i64,
+    pub loading: bool,
+    pub error: Option<String>,
+    /// The latest request for this list; older answers are dropped.
+    pub req: u64,
+    /// The ids of changed cards that request asked Jira to read as they are (see `reconcile`).
+    pub reconciled: Vec<u64>,
+}
+
+/// See [`State::filter_at`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FilterAt {
+    view: String,
+    account: u64,
+}
+
+/// A row of the list pane: a group heading or a card (by index into the list's cards).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Row {
+    Group(Category, usize),
+    /// A band of the inbox, with how many cards it has.
+    Band(jbb_core::inbox::Band, usize),
+    /// A line of text between the rows (a source the inbox couldn't read, the cards that didn't
+    /// fit "Agora").
+    Note(String),
+    Card(usize),
+}
+
+pub struct Palette {
+    pub input: TextEdit,
+    pub sel: usize,
+    pub seq: u64,
+    /// The query `local` answers; Enter waits for it to catch up with `seq` (see `choose`).
+    pub local_seq: u64,
+    /// Enter was pressed before the cache answered the current query: choose when it does.
+    pub choose: bool,
+    pub local: Vec<Card>,
+    pub remote: Vec<Card>,
+    pub remote_pending: bool,
+    /// When typing paused long enough to ask Jira (clock seconds), and whether it was asked.
+    pub remote_due: f64,
+    pub remote_sent: bool,
+    pub remote_error: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub enum PaletteItem {
+    Open(String),
+    Card(Box<Card>),
+    View(String),
+    Jql(String),
+    Action(Action),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Refresh,
+    ToggleTheme,
+    Help,
+    SignOut,
+}
+
+impl Action {
+    pub fn label(self) -> &'static str {
+        match self {
+            Action::Refresh => "Recarregar lista",
+            Action::ToggleTheme => "Alternar tema claro/escuro",
+            Action::Help => "Atalhos de teclado",
+            Action::SignOut => "Sair desta conta",
+        }
+    }
+    pub fn shortcut(self) -> &'static str {
+        match self {
+            Action::Refresh => "R",
+            Action::ToggleTheme => "",
+            Action::Help => "?",
+            Action::SignOut => "",
+        }
+    }
+}
+
+pub const ACTIONS: [Action; 4] = [Action::Refresh, Action::ToggleTheme, Action::Help, Action::SignOut];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Menu {
+    Status,
+    Assignee,
+    Filter,
+    /// Until when to snooze the selected card of the inbox.
+    Snooze,
+}
+
+pub struct Toast {
+    pub text: String,
+    pub error: bool,
+    pub until: f64,
+    /// Says nothing of any account's cards (a filters change not saved): stays across a switch.
+    pub keep: bool,
+    /// Handed to the screen reader (once, whatever has focus: a menu open hides the toast).
+    pub said: bool,
+}
+
+impl Toast {
+    /// How long it stays on screen.
+    pub fn lasts(&self) -> f64 {
+        if self.error { 6.0 } else { 2.6 }
+    }
+
+    /// Still on screen at `now`: its time counts from the frame that shows it (see `poll`).
+    pub fn live(&self, now: f64) -> bool {
+        !self.said || now < self.until
+    }
+}
+
+/// Where a reading of a card comes from: it decides a tie with the version known (a status
+/// renamed in Jira doesn't change `updated`). Jira's latest word wins it; the cache's never does.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Source {
+    Jira,
+    Cache,
+}
+
+/// What a change of ours sets on a card.
+#[derive(Clone, Debug)]
+enum Field {
+    Status(Status),
+    Assignee(Option<User>),
+}
+
+impl Field {
+    fn set(&self, c: &mut Card) {
+        match self {
+            Field::Status(s) => c.status = s.clone(),
+            Field::Assignee(u) => c.assignee = u.clone(),
+        }
+    }
+}
+
+/// A status or assignee change shown before Jira has the final word on it.
+struct Pending {
+    /// The card as it was, to put back if Jira refuses.
+    before: Card,
+    /// What it sets: only that goes on top of newer readings, which keep everything else.
+    field: Field,
+    /// The card as shown meanwhile: the newest reading with this change (and those under it) on top.
+    shown: Card,
+    /// Jira accepted it; shown until the refetch sent for it (or for one above it) answers,
+    /// whatever it says. Another reading may have been read before the change landed, even a newer
+    /// version of the card (with an older value of ours back, say): it never settles one.
+    confirmed: bool,
+    /// Numbers the change, so only its own refetch settles it.
+    id: u64,
+    /// The confirmed change it was made on top of, its refetch not back yet: it stands again if
+    /// this one is refused.
+    prior: Option<Box<Pending>>,
+}
+
+impl Pending {
+    /// `card` with this change and the confirmed ones under it on top.
+    fn over(&self, card: &Card) -> Card {
+        let mut c = self.prior.as_ref().map_or_else(|| card.clone(), |p| p.over(card));
+        self.field.set(&mut c);
+        c
+    }
+
+    /// This chain without its status changes.
+    fn without_status(mut self: Box<Self>) -> Option<Box<Self>> {
+        let prior = self.prior.take().and_then(|p| p.without_status());
+        if matches!(self.field, Field::Status(_)) {
+            prior
+        } else {
+            self.prior = prior;
+            Some(self)
+        }
+    }
+
+    /// Whether this chain shows a status of ours (on top of what Jira was last read to have).
+    fn sets_status(&self) -> bool {
+        matches!(self.field, Field::Status(_)) || self.prior.as_ref().is_some_and(|p| p.sets_status())
+    }
+
+    /// The change Jira confirmed nearest the top, if any: a refetch sent now settles it.
+    fn confirmed_id(&self) -> Option<u64> {
+        if self.confirmed { Some(self.id) } else { self.prior.as_ref().and_then(|p| p.confirmed_id()) }
+    }
+}
+
+/// A toast as announced.
+pub struct Spoken {
+    pub text: String,
+    pub error: bool,
+    /// Stays through a sign-out (see `Toast::keep`).
+    pub keep: bool,
+}
+
+/// What a frame announced, by the `poll` clock of that frame: its toasts and the card whose
+/// waiting status menu it told how to retry. `retract`: part of it no longer holds (see `say`).
+#[derive(Default)]
+struct Said {
+    at: f64,
+    toasts: Vec<Spoken>,
+    notice: Option<String>,
+    retract: bool,
+}
+
+/// The retry notice of a status menu waiting on a failed refetch of `key`.
+fn unconfirmed_text(key: &str) -> String {
+    format!("Não deu para confirmar no Jira onde {key} está. Feche o menu e tecle R para tentar de novo.")
+}
+
+/// A card's pull requests: when they were last asked for, and the last answer.
+#[derive(Clone, Debug, Default)]
+pub struct Prs {
+    pub asked: f64,
+    pub found: Option<Result<jbb_core::github::Found, String>>,
+    /// "Possíveis" shown.
+    pub open_possible: bool,
+}
+
+/// How long, in seconds, a card's pull requests are kept before they're asked for again.
+const PRS_KEPT: f64 = 300.0;
+
+pub struct App {
+    pub engine: Arc<Engine>,
+    pub cfg: Option<Config>,
+    pub signin: Option<SignIn>,
+    pub me: Option<User>,
+    pub views: Vec<ViewDef>,
+    pub current: String,
+    pub lists: HashMap<String, ListState>,
+    pub rows: Vec<Row>,
+    pub rows_version: u64,
+    pub selected: Option<String>,
+    pub details: HashMap<String, Detail>,
+    detail_order: VecDeque<String>,
+    pub detail_loading: HashSet<String>,
+    pub detail_error: HashMap<String, String>,
+    pub transitions: HashMap<String, Vec<Transition>>,
+    /// The boards that show each card where it is now, for "Avançar até".
+    pub boards: HashMap<String, Vec<Board>>,
+    /// Per card, the engine's boards epoch its `boards` were read in: an option of a board found
+    /// changed since (a walk saw it) refuses when chosen.
+    boards_read: HashMap<String, u64>,
+    /// Each card's pull requests, by key, as last asked (see `App::prs_tick`).
+    pub prs: HashMap<String, Prs>,
+    /// The card whose pull requests were asked for last, until they come (or never will).
+    prs_waiting: Option<String>,
+    /// The quick capture's draft, kept while the form is closed.
+    pub capture: Option<Capture>,
+    /// The draft of a session Jira refused (the token went stale), with its site and account:
+    /// back once the same account signs in on the same site, else dropped.
+    held_capture: Option<(String, String, Capture)>,
+    /// The project of the last card captured (the form's first).
+    pub capture_project: Option<String>,
+    /// Per card, the number of the latest status menu opening or status change: an answer about
+    /// transitions or boards counts only if it's for that one.
+    status_reqs: HashMap<String, u64>,
+    status_seq: u64,
+    /// The status each card showed when its menu last asked: answers are about that one.
+    status_asked: HashMap<String, String>,
+    /// Cards being walked to a later column (see `advance`).
+    pub advancing: HashSet<String>,
+    /// Cards whose walk ended and whose refetch (numbered as here, for this walk alone) hasn't
+    /// yet shown where Jira has them: the status shown may be one the walk saw on its way, so
+    /// their status menu still waits. Another reading (a comment's refetch, sent before) may be
+    /// from before the walk ended.
+    pub walk_unsettled: HashMap<String, u64>,
+    /// An event closed a menu: keys until then (on the `poll` clock) were typed for it, before
+    /// anyone could see it go, and act as nothing (see `drops_keys`).
+    pub keys_dropped_until: f64,
+    /// The status request whose open menu the last view built with something to choose (a
+    /// transition or a column): set by `ui::detail`, cleared by each view first. A view may run
+    /// without its frame being drawn (Rune routes keys through it): see `drawn_offer`.
+    pub drawing_offer: std::cell::Cell<Option<u64>>,
+    /// `drawing_offer` as of the last frame drawn on screen (see `frame_drawn`).
+    drawn_offer: std::cell::Cell<Option<u64>>,
+    /// The status each walk ending now last saw in Jira (see `Ev::Walked`).
+    walked: HashMap<String, Status>,
+    pub menu: Option<Menu>,
+    pub composer: TextEdit,
+    /// Unsent comments of the cards not on screen; the selected card's is in `composer`.
+    pub drafts: HashMap<String, String>,
+    /// Cards with a comment on its way to Jira.
+    /// Comments on their way, by the key sent to: the issue's draft slot and the text sent.
+    pub sending: HashMap<String, (String, String)>,
+    /// Status or assignee changes not yet confirmed: the card as it was, and as shown.
+    pending: HashMap<String, Pending>,
+    /// Cards whose refetch after a change failed: sent again with the next refresh.
+    refetch_failed: HashSet<String>,
+    /// Each refetch that failed since last sent, by card and number (see `unconfirmed`).
+    refetches_failed: HashSet<(String, u64)>,
+    /// A status menu just found waiting on a refetch that failed: said to screen readers by the
+    /// next `poll`, if still so (see `take_unconfirmed_notice`).
+    unconfirmed_notice: Option<String>,
+    /// What the last frame that announced anything said (see `say`).
+    said: Option<Said>,
+    /// The newest version of each card seen so far: answers that arrive late never undo it.
+    known: HashMap<String, Card>,
+    /// When each card was last opened in this session (a sequence): orders "Abertos aqui".
+    opened: HashMap<String, u64>,
+    /// Opened before the window had the card: goes into "Abertos aqui" when it arrives.
+    awaited: HashSet<String>,
+    /// Awaited keys a reading told the issue of (and its key now): into "Abertos aqui" once the
+    /// event that read them is handled (after its copies moved to the new key).
+    identified: Vec<(String, String)>,
+    /// A row clicked whose key passed on to another issue: the key and the row's issue, asked of
+    /// Jira by id and selected under the key it has now when the answer comes (see `select`).
+    reopening: Option<(String, String)>,
+    pub palette: Option<Palette>,
+    pub help: bool,
+    pub toast: Option<Toast>,
+    /// The losses (see [`engine::Lost`]) a closing already warned about.
+    pub lost_told: crate::engine::Lost,
+    /// Failures that came while a lost filters change was on screen: shown after it, in order.
+    /// With whether each is a lost-writes warning (`Toast::keep`).
+    queued: VecDeque<(String, bool)>,
+    pub sidebar: PaneState,
+    pub projects: Vec<String>,
+    /// The revision of `projects` (see `Scope`): an older scope never replaces it.
+    projects_at: i64,
+    pub filters: Vec<Filter>,
+    pub seen: Vec<Card>,
+    pub dark: Option<bool>,
+    pub search_seq: u64,
+    jql_seq: u64,
+    /// Cards changed here lately (key, when): searches read them as they are now, by Jira's id.
+    changed: Vec<(String, i64)>,
+    /// Of those, the ones whose id wasn't known when the open list was asked again (a card cached
+    /// before ids were kept): asked once more when a reading brings it.
+    changed_unknown: HashSet<String>,
+    /// A card changed here while another list was open: the search, kept as it was (only asked
+    /// when run), asks again when opened.
+    search_stale: bool,
+    /// Ids of cards read along the way (a walk, a detail's embedded children), for those cached
+    /// without one.
+    issue_ids: HashMap<String, u64>,
+    pub search_title: String,
+    /// What each list is narrowed to (see `filters`), saved per account.
+    pub list_filters: Saved,
+    /// The account (its cache slug) `list_filters` was read for.
+    filters_slug: Option<String>,
+    /// The account's saved filters couldn't be read: changes stay in this window and the file is
+    /// left as it is.
+    filters_unsaved: bool,
+    /// The account's saved filters arrived (see `Ev::FiltersLoaded`): until then they can't be
+    /// changed, so nothing typed before can clash with them.
+    pub filters_ready: bool,
+    /// Numbers each account's filters in this window, so a late answer about another (or an
+    /// earlier load of the same) is ignored.
+    filters_account: u64,
+    /// The window was asked to close while filters were still being written or a sign-out was
+    /// still forgetting the credentials: it closes once they're done (see `main::poll`).
+    pub closing: bool,
+    /// Sign-outs whose credentials aren't forgotten yet (see `Ev::SignedOut`).
+    pub signing_out: usize,
+    pub pending_open: Option<String>,
+    /// The first lists arrived; a key from outside can be opened now.
+    pub booted: bool,
+    list_req: u64,
+    change_seq: u64,
+    pub now: f64,
+    pub inbox: Inbox,
+    /// A frame was drawn since the last `poll`, with the selected card's whole detail as it
+    /// showed it (none: no such detail): read by the next `poll` (see `mark_drawn_read`).
+    drawn_read: std::cell::Cell<Option<Option<inbox::WholeRead>>>,
+}
+
+impl App {
+    /// A window waiting for the engine's [`Ev::Loaded`]: no account and no sign-in form yet.
+    pub fn new(engine: Arc<Engine>) -> Self {
+        let mut app = Self {
+            engine,
+            cfg: None,
+            signin: None,
+            me: None,
+            views: Vec::new(),
+            current: INBOX.into(),
+            lists: HashMap::new(),
+            rows: Vec::new(),
+            rows_version: 0,
+            selected: None,
+            details: HashMap::new(),
+            detail_order: VecDeque::new(),
+            detail_loading: HashSet::new(),
+            detail_error: HashMap::new(),
+            transitions: HashMap::new(),
+            boards: HashMap::new(),
+            boards_read: HashMap::new(),
+            prs: HashMap::new(),
+            prs_waiting: None,
+            capture: None,
+            held_capture: None,
+            capture_project: None,
+            status_reqs: HashMap::new(),
+            status_seq: 0,
+            status_asked: HashMap::new(),
+            advancing: HashSet::new(),
+            walk_unsettled: HashMap::new(),
+            keys_dropped_until: 0.0,
+            drawing_offer: std::cell::Cell::new(None),
+            drawn_offer: std::cell::Cell::new(None),
+            walked: HashMap::new(),
+            menu: None,
+            composer: TextEdit::new(""),
+            drafts: HashMap::new(),
+            sending: HashMap::new(),
+            pending: HashMap::new(),
+            refetch_failed: HashSet::new(),
+            refetches_failed: HashSet::new(),
+            unconfirmed_notice: None,
+            said: None,
+            known: HashMap::new(),
+            opened: HashMap::new(),
+            awaited: HashSet::new(),
+            identified: Vec::new(),
+            reopening: None,
+            palette: None,
+            help: false,
+            toast: None,
+            lost_told: crate::engine::Lost::default(),
+            queued: VecDeque::new(),
+            sidebar: PaneState::new(232.0).range(180.0, 360.0),
+            projects: Vec::new(),
+            projects_at: 0,
+            filters: Vec::new(),
+            seen: Vec::new(),
+            dark: None,
+            search_seq: 0,
+            jql_seq: 0,
+            changed: Vec::new(),
+            changed_unknown: HashSet::new(),
+            search_stale: false,
+            issue_ids: HashMap::new(),
+            search_title: String::new(),
+            list_filters: Saved::new(),
+            filters_slug: None,
+            filters_unsaved: false,
+            filters_ready: false,
+            filters_account: 0,
+            closing: false,
+            signing_out: 0,
+            pending_open: None,
+            booted: false,
+            list_req: 0,
+            change_seq: 0,
+            now: 0.0,
+            inbox: Inbox::default(),
+            drawn_read: std::cell::Cell::new(None),
+        };
+        app.rebuild_views();
+        app
+    }
+
+    pub fn rebuild_views(&mut self) {
+        let mut v = vec![ViewDef { id: INBOX.into(), title: "Caixa de entrada".into(), hint: "O que pede sua atenção, mais urgente primeiro".into(), jql: String::new(), kind: ViewKind::Inbox }];
+        v.extend(views::VIEWS
+            .iter()
+            .map(|d| ViewDef { id: d.id.into(), title: d.title.into(), hint: d.hint.into(), jql: views::jql_for(d, &self.projects), kind: ViewKind::Builtin }));
+        v.push(ViewDef { id: "seen".into(), title: "Abertos aqui".into(), hint: "Os últimos cards que você abriu neste app".into(), jql: String::new(), kind: ViewKind::Seen });
+        v.extend(self.filters.iter().map(|f| ViewDef { id: format!("filter-{}", f.id), title: f.name.clone(), hint: f.jql.clone(), jql: f.jql.clone(), kind: ViewKind::Filter }));
+        if !self.search_title.is_empty() {
+            v.push(ViewDef { id: "search".into(), title: self.search_title.clone(), hint: String::new(), jql: String::new(), kind: ViewKind::Search });
+        }
+        self.views = v;
+    }
+
+    pub fn view(&self, id: &str) -> Option<&ViewDef> {
+        self.views.iter().find(|v| v.id == id)
+    }
+
+    pub fn list(&self) -> Option<&ListState> {
+        self.lists.get(&self.current)
+    }
+
+    pub fn cards(&self) -> &[Card] {
+        self.list().map_or(&[], |l| l.cards.as_slice())
+    }
+
+    /// As if a reading showed card `key` in status `status` everywhere.
+    #[cfg(test)]
+    pub fn show_status(&mut self, key: &str, status: &str) {
+        let cards = self.known.values_mut().chain(self.details.values_mut().map(|d| &mut d.card)).chain(self.lists.values_mut().flat_map(|l| l.cards.iter_mut()));
+        cards.filter(|c| c.key == key).for_each(|c| c.status.id = status.into());
+    }
+
+    /// The card as shown: our pending change, else the newest version seen.
+    pub fn card(&self, key: &str) -> Option<&Card> {
+        self.pending
+            .get(key)
+            .map(|p| &p.shown)
+            .or_else(|| self.known.get(key))
+            .or_else(|| self.details.get(key).map(|d| &d.card))
+            .or_else(|| self.lists.values().flat_map(|l| l.cards.iter()).find(|c| c.key == key))
+            .or_else(|| self.seen.iter().find(|c| c.key == key))
+    }
+
+    /// Issue `id`'s card as shown, under whatever key the window last saw it: the newest copy
+    /// found, then as [`App::card`] shows its key (our pending change over it).
+    pub(super) fn card_of_issue(&self, id: &str) -> Option<&Card> {
+        if id.is_empty() {
+            return None;
+        }
+        let copies = self.known.values().chain(self.details.values().map(|d| &d.card)).chain(self.lists.values().flat_map(|l| l.cards.iter())).chain(self.seen.iter());
+        let newest = copies.filter(|c| c.id == id).max_by_key(|c| c.updated_ms)?;
+        self.card(&newest.key).filter(|c| c.id == id).or(Some(newest))
+    }
+
+    /// The card a click or a key press under `key` means: [`App::card`], unless the open list's
+    /// row under the key is another issue (the key passed on since the list was read), then the
+    /// row's, the one the person sees.
+    fn meant(&self, key: &str) -> Option<&Card> {
+        let row = self.lists.get(&self.current).and_then(|l| l.cards.iter().find(|c| c.key == key));
+        match (self.card(key), row) {
+            (Some(c), Some(r)) if !c.same_issue(r) => Some(r),
+            (c, r) => c.or(r),
+        }
+    }
+
+    /// Where `key`'s unsent comment is kept: under its issue (`#id`) once the id is known, so it
+    /// outlives a change of key; else under the key.
+    fn draft_slot(&self, key: &str) -> String {
+        self.meant(key).filter(|c| !c.id.is_empty()).map_or_else(|| key.to_owned(), |c| format!("#{}", c.id))
+    }
+
+    /// Brings into the editor the comments of the issue selected as `key` (`id`, empty when
+    /// unknown) kept apart, by id and under the key, ahead of anything typed meanwhile.
+    fn pull_drafts(&mut self, key: &str, id: &str) {
+        let by_id = (!id.is_empty()).then(|| format!("#{id}")).and_then(|slot| self.drafts.remove(&slot));
+        for kept in [by_id, self.drafts.remove(key)].into_iter().flatten() {
+            self.composer = TextEdit::new(joined(kept, &self.composer.text));
+        }
+    }
+
+    /// Whether a comment is on its way to the issue selected as `key`.
+    pub fn is_sending(&self, key: &str) -> bool {
+        let slot = self.draft_slot(key);
+        self.sending.iter().any(|(k, (s, _))| k == key || *s == slot)
+    }
+
+    /// Asks for `key`'s detail by the issue meant under it ([`App::meant`]): Jira may have given
+    /// the key to another issue since.
+    fn ask_detail(&self, key: String, need: Need) {
+        let id = self.meant(&key).map(|c| c.id.clone()).unwrap_or_default();
+        self.engine.send(Cmd::Detail { key, id, need });
+    }
+
+    /// Lists grouped by status read better: what's moving first, then what's next, then done.
+    fn grouped(&self) -> bool {
+        matches!(self.current.as_str(), "mine" | "sprint" | "watching" | "reported")
+    }
+
+    pub fn rebuild_rows(&mut self) {
+        if self.in_inbox() {
+            self.rows = self.inbox_rows();
+            self.rows_version += 1;
+            return;
+        }
+        let cards = self.cards();
+        let f = self.list_filters.get(&self.current);
+        let shown = |c: &Card| f.is_none_or(|f| f.matches(c));
+        let mut rows = Vec::with_capacity(cards.len() + 3);
+        if self.grouped() {
+            for cat in [Category::InProgress, Category::ToDo, Category::Done] {
+                let idx: Vec<usize> = cards.iter().enumerate().filter(|(_, c)| c.status.category == cat && shown(c)).map(|(i, _)| i).collect();
+                if idx.is_empty() {
+                    continue;
+                }
+                rows.push(Row::Group(cat, idx.len()));
+                rows.extend(idx.into_iter().map(Row::Card));
+            }
+        } else {
+            rows.extend(cards.iter().enumerate().filter(|(_, c)| shown(c)).map(|(i, _)| Row::Card(i)));
+        }
+        self.rows = rows;
+        self.rows_version += 1;
+    }
+
+    /// The open list's filters, if any are set.
+    pub fn filter(&self) -> Option<&Filters> {
+        self.list_filters.get(&self.current)
+    }
+
+    /// The list (and account) the filters on screen belong to: a control built for them acts only
+    /// while they're still the ones open.
+    pub fn filter_at(&self) -> FilterAt {
+        FilterAt { view: self.current.clone(), account: self.filters_account }
+    }
+
+    /// Checks or unchecks `c` in the open list's filter on `d`.
+    pub fn toggle_filter(&mut self, at: &FilterAt, d: Dim, c: &Choice) {
+        let e = self.filter().cloned().unwrap_or_default().toggle_edit(d, c);
+        self.edit_filter(at, e);
+    }
+
+    /// Changes the open list's filters, redraws the list at once and has a worker save the
+    /// change (see `Cmd::SaveFilters`). Not before the saved ones arrived, nor once another list
+    /// (or account) is open than the one `at` was shown for (an input queued before the switch).
+    pub fn edit_filter(&mut self, at: &FilterAt, e: Edit) {
+        if *at != self.filter_at() {
+            return;
+        }
+        if !self.filters_ready {
+            self.toast("Os filtros salvos ainda estão carregando.".into(), false);
+            return;
+        }
+        let mut f = self.filter().cloned().unwrap_or_default();
+        f.apply(&e);
+        if f.is_empty() {
+            self.list_filters.remove(&self.current);
+        } else {
+            self.list_filters.insert(self.current.clone(), f);
+        }
+        self.rebuild_rows();
+        self.save_filter(e);
+    }
+
+    /// Has a worker apply `e` to the open list's saved filters (see `Cmd::SaveFilters`).
+    fn save_filter(&self, e: Edit) {
+        if let Some(slug) = self.filters_slug.clone().filter(|_| self.filters_ready && !self.filters_unsaved) {
+            self.engine.send(Cmd::SaveFilters { slug, view: self.current.clone(), edit: Box::new(e), account: self.filters_account });
+        }
+    }
+
+    /// Asks for the signed-in account's saved filters once its id is known, after any save of
+    /// them still on its way. Another account's filters never carry over: `reset_account` drops
+    /// them.
+    fn load_filters(&mut self) {
+        let Some(cfg) = &self.cfg else { return };
+        let Some(id) = cfg.account_id().map(str::to_owned).or_else(|| self.me.as_ref().map(|u| u.account_id.clone())) else { return };
+        let slug = cfg.cache_slug(&id);
+        if self.filters_slug.as_ref() == Some(&slug) {
+            return;
+        }
+        self.filters_slug = Some(slug.clone());
+        self.filters_ready = false;
+        self.filters_account += 1;
+        self.engine.send(Cmd::LoadFilters { slug, account: self.filters_account });
+    }
+
+    fn filters_loaded(&mut self, account: u64, saved: Result<Saved, String>) {
+        if account != self.filters_account || self.filters_ready {
+            return;
+        }
+        self.filters_ready = true;
+        match saved {
+            Ok(saved) => {
+                self.filters_unsaved = false;
+                self.list_filters = saved;
+            }
+            Err(e) => {
+                eprintln!("jbb: filtros salvos ilegíveis: {e}");
+                self.filters_unsaved = true;
+                self.toast("Não deu para ler os filtros salvos. O arquivo fica como está e os filtros desta sessão não serão guardados.".into(), true);
+            }
+        }
+        self.rebuild_rows();
+    }
+
+    /// Cards in the order the list shows them.
+    pub fn visible_keys(&self) -> Vec<String> {
+        let cards = self.cards();
+        self.rows.iter().filter_map(|r| if let Row::Card(i) = r { cards.get(*i).map(|c| c.key.clone()) } else { None }).collect()
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Navigation
+
+    pub fn open_view(&mut self, id: &str, tx: &mut Tx) {
+        // A view that no longer exists (a filter of the previous account) falls back to "mine".
+        let Some(v) = self.view(id).or_else(|| self.view("mine")).cloned() else { return };
+        if self.current != v.id {
+            self.engine.clear_prefetch(); // the old list's prefetching no longer helps
+        }
+        // Reopening the same list (its first content arriving) keeps the filter menu open.
+        let same = self.current == v.id;
+        self.current = v.id.clone();
+        // Out of the inbox, its selected row kept out of place goes where it belongs.
+        if !same {
+            self.inbox_left();
+        }
+        self.menu = self.menu.filter(|m| same && *m == Menu::Filter);
+        match v.kind {
+            ViewKind::Seen => {
+                let seen = self.seen.clone();
+                let l = self.lists.entry(v.id.clone()).or_default();
+                l.cards = seen;
+                l.fetched_ms = time::now_ms();
+            }
+            ViewKind::Search if std::mem::take(&mut self.search_stale) => self.fetch_list(&v.id),
+            ViewKind::Search => {}
+            ViewKind::Inbox if self.lists.get(INBOX).is_some_and(|l| l.loading) => {}
+            ViewKind::Builtin | ViewKind::Filter | ViewKind::Inbox => self.refresh(),
+        }
+        self.refetch_again(); // whatever the list (`refresh` did it already: nothing left then)
+        self.rebuild_rows();
+        // Keep the open card if it's in this list too; otherwise take the first.
+        let keys = self.visible_keys();
+        if !self.selected.as_ref().is_some_and(|k| keys.contains(k))
+            && let Some(first) = keys.first().cloned() {
+                self.select(&first, false, tx);
+            }
+        tx.scroll_to_instant("list-scroll", 0.0, 0.0);
+    }
+
+    pub fn refresh(&mut self) {
+        let id = self.current.clone();
+        if self.in_inbox() {
+            self.fetch_inbox();
+        }
+        self.fetch_list(&id);
+        self.refetch_again();
+    }
+
+    /// Cards whose refetch after a change failed: asked again, for the topmost change Jira already
+    /// confirmed (one still on its way could be read from before it).
+    fn refetch_again(&mut self) {
+        self.refetches_failed.clear(); // all sent again below
+        for key in std::mem::take(&mut self.refetch_failed) {
+            let change = self.pending.get(&key).and_then(Pending::confirmed_id).unwrap_or(0);
+            // A walk's own number too: only its refetch ends the wait for it.
+            if let Some(walk) = self.walk_unsettled.get(&key).copied().filter(|&w| w != change) {
+                self.ask_detail(key.clone(), Need::Refetch(walk));
+            }
+            self.ask_detail(key, Need::Refetch(change));
+        }
+    }
+
+    /// The ids of the cards changed here in the last ten minutes, latest last (Jira takes 50):
+    /// its search index may not have caught up with them yet.
+    pub fn reconcile(&mut self) -> Vec<u64> {
+        let now = time::now();
+        self.changed.retain(|(_, at)| now - at < 600);
+        let ids: Vec<u64> = self.changed.iter().filter_map(|(key, _)| self.issue_id(key)).collect();
+        ids[ids.len().saturating_sub(50)..].to_vec()
+    }
+
+    /// Jira's id of a card, if known here.
+    fn issue_id(&self, key: &str) -> Option<u64> {
+        self.card(key).and_then(|c| c.id.parse().ok()).or_else(|| self.issue_ids.get(key).copied())
+    }
+
+    /// Cards changed here whose id the open list's request lacked, known now (any reading: a
+    /// refetch, a list): the list asked again with them; the search, when next opened.
+    fn changed_ids_known(&mut self) {
+        // Only those a request would still send (changed lately, within Jira's 50).
+        let eligible = self.reconcile();
+        let changed = &self.changed;
+        self.changed_unknown.retain(|k| changed.iter().any(|(c, _)| c == k));
+        let known: Vec<(String, u64)> = self.changed_unknown.iter().filter_map(|k| Some((k.clone(), self.issue_id(k)?))).collect();
+        if known.is_empty() {
+            return;
+        }
+        for (k, _) in &known {
+            self.changed_unknown.remove(k);
+        }
+        let known: Vec<(String, u64)> = known.into_iter().filter(|(_, id)| eligible.contains(id)).collect();
+        // Only a list whose latest request lacked one of them (another may have had it already).
+        let lacks = |l: Option<&ListState>| l.is_some_and(|l| known.iter().any(|(_, id)| !l.reconciled.contains(id)));
+        self.search_stale |= self.current != "search" && lacks(self.lists.get("search"));
+        if lacks(self.lists.get(&self.current)) {
+            let id = self.current.clone();
+            self.fetch_list_with(&id, eligible);
+        }
+    }
+
+    /// Asks Jira for a list; only the answer to this latest request will be taken.
+    pub fn fetch_list(&mut self, id: &str) {
+        let reconcile = self.reconcile();
+        self.fetch_list_with(id, reconcile);
+    }
+
+    /// [`State::fetch_list`], reading as they are now the cards of `reconcile` (see `reconcile`).
+    fn fetch_list_with(&mut self, id: &str, reconcile: Vec<u64>) {
+        let Some(v) = self.view(id).cloned() else { return };
+        // The search keeps its query in its list: asked again, as a new search.
+        if v.id == "search" {
+            self.search_stale = false;
+            if let Some(l) = self.lists.get_mut("search").filter(|l| !l.jql.is_empty()) {
+                self.jql_seq += 1;
+                l.loading = true;
+                let jql = l.jql.clone();
+                if let Some(l) = self.lists.get_mut("search") {
+                    l.reconciled.clone_from(&reconcile);
+                }
+                self.engine.send(Cmd::Jql { seq: self.jql_seq, jql, reconcile });
+            }
+            return;
+        }
+        if v.jql.is_empty() {
+            return;
+        }
+        self.list_req += 1;
+        let l = self.lists.entry(v.id.clone()).or_default();
+        if l.jql != v.jql {
+            // What's shown answered another query: gone, so a failure can't leave it standing.
+            *l = ListState { jql: v.jql.clone(), ..ListState::default() };
+            if v.id == self.current {
+                self.rebuild_rows();
+            }
+        }
+        let l = self.lists.entry(v.id.clone()).or_default();
+        l.loading = true;
+        l.req = self.list_req;
+        let l = self.lists.entry(v.id.clone()).or_default();
+        l.reconciled.clone_from(&reconcile);
+        self.engine.send(Cmd::List { id: v.id, jql: v.jql, req: self.list_req, reconcile });
+    }
+
+    pub fn select(&mut self, key: &str, reveal: bool, tx: &mut Tx) {
+        self.select_as(key, "", reveal, tx);
+    }
+
+    /// [`App::select`], `hint` being the issue id the place clicked knows `key` by (empty: none),
+    /// for when the window has no card under the key yet.
+    fn select_as(&mut self, key: &str, hint: &str, reveal: bool, tx: &mut Tx) {
+        // A row whose key passed on to another issue since the list was read: its issue is asked
+        // for by id and selected under the key Jira gives it now. Until then (or if Jira can't
+        // say) nothing is selected under the key, so nothing done here reaches the other issue.
+        if let Some(row) = self.meant(key).filter(|m| self.card(key).is_some_and(|c| !c.same_issue(m))).cloned() {
+            self.reopening = Some((key.to_owned(), row.id.clone()));
+            self.engine.send(Cmd::Detail { key: key.to_owned(), id: row.id, need: Need::Show });
+            return;
+        }
+        self.reopening = None; // another card chosen since: a late answer selects nothing
+        if self.selected.as_deref() != Some(key) {
+            // The card's menus go with it; the list's filter stays open.
+            self.menu = self.menu.filter(|m| *m == Menu::Filter);
+            // Each issue keeps its own unsent comment; the same one under another key (an alias)
+            // keeps the editor as it is.
+            let slot = match self.draft_slot(key) {
+                slot if slot == key && !hint.is_empty() => format!("#{hint}"),
+                slot => slot,
+            };
+            match self.selected.take() {
+                Some(prev) if self.draft_slot(&prev) == slot => {}
+                prev => {
+                    let draft = std::mem::replace(&mut self.composer, TextEdit::new(""));
+                    // What the editor had goes back under the issue. Empty, nothing is removed: what
+                    // it loaded was taken out then, and anything kept since is another comment.
+                    if let Some(prev) = prev
+                        && !draft.text.trim().is_empty()
+                    {
+                        let prev_slot = self.draft_slot(&prev);
+                        let text = match self.drafts.remove(&prev_slot) {
+                            Some(kept) => joined(kept, &draft.text),
+                            None => draft.text.clone(),
+                        };
+                        self.drafts.insert(prev_slot, text);
+                    }
+                    let id = self.meant(key).map(|c| c.id.clone()).filter(|i| !i.is_empty()).unwrap_or_else(|| hint.to_owned());
+                    self.pull_drafts(key, &id);
+                }
+            }
+        }
+        self.selected = Some(key.to_owned());
+        self.release_held();
+        self.detail_loading.insert(key.to_owned());
+        self.detail_error.remove(key);
+        // Recorded now if the window has the card, else when its detail tells which issue it is:
+        // pending before the detail is asked for, so its answer always finds the opening.
+        // A card the window lacks, clicked where its id is known (a link, a child, the parent):
+        // recorded and asked for by that id.
+        let meant = self.meant(key).cloned();
+        let id = meant.as_ref().map(|c| c.id.clone()).filter(|i| !i.is_empty()).or_else(|| (!hint.is_empty()).then(|| hint.to_owned()));
+        self.engine.send(Cmd::Seen { key: key.to_owned(), id: id.clone() });
+        self.engine.send(Cmd::Detail { key: key.to_owned(), id: id.unwrap_or_default(), need: Need::Show });
+        self.opened.insert(key.to_owned(), self.opened.values().max().map_or(1, |m| m + 1));
+        self.awaited.insert(key.to_owned());
+        if let Some(c) = meant {
+            self.awaited.remove(key);
+            self.seen.retain(|x| !x.same_issue(&c) && x.key != c.key);
+            self.seen.insert(0, c);
+            self.seen.truncate(30);
+            self.seen_to_list();
+        }
+        if reveal {
+            tx.scroll_into_view(format!("row-{key}"));
+        }
+        tx.scroll_to_instant("detail-scroll", 0.0, 0.0);
+        // Prefetch the neighbours so j/k never waits.
+        let keys = self.visible_keys();
+        if let Some(i) = keys.iter().position(|k| k == key) {
+            for k in keys.iter().skip(i.saturating_sub(2)).take(6) {
+                if !self.details.contains_key(k) && k != key {
+                    self.ask_detail(k.clone(), Need::Prefetch);
+                }
+            }
+        }
+    }
+
+    /// Opens any card by key, in place of the list's selection.
+    pub fn open_key(&mut self, key: &str, tx: &mut Tx) {
+        self.open_issue(key, "", tx);
+    }
+
+    /// [`App::open_key`], the card being issue `id` (empty: unknown) as the place clicked knows it.
+    pub fn open_issue(&mut self, key: &str, id: &str, tx: &mut Tx) {
+        let key = key.trim().to_uppercase();
+        if !looks_like_key(&key) {
+            return;
+        }
+        self.palette = None;
+        self.select_as(&key, id, true, tx);
+    }
+
+    pub fn step(&mut self, delta: isize, tx: &mut Tx) {
+        let keys = self.visible_keys();
+        if keys.is_empty() {
+            return;
+        }
+        let at = self.selected.as_ref().and_then(|k| keys.iter().position(|x| x == k));
+        let next = match at {
+            Some(i) => (i as isize + delta).clamp(0, keys.len() as isize - 1) as usize,
+            None => 0,
+        };
+        let key = keys[next].clone();
+        if Some(&key) != self.selected.as_ref() {
+            self.select(&key, true, tx);
+        }
+    }
+
+    pub fn step_view(&mut self, delta: isize, tx: &mut Tx) {
+        let Some(i) = self.views.iter().position(|v| v.id == self.current) else { return };
+        let n = self.views.len() as isize;
+        let id = self.views[((i as isize + delta).rem_euclid(n)) as usize].id.clone();
+        self.open_view(&id, tx);
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Changes
+
+    /// Whether the status menu of `key` waits instead of asking: the status shown may not be the
+    /// one Jira has, so options read now could be another's. A walk of the card still going, or
+    /// ended with its refetch not landed; or a status change of ours shown on top, until its
+    /// refetch settles it (see `Ev::Detail`, which asks then).
+    pub fn status_waits(&self, key: &str) -> bool {
+        self.advancing.contains(key) || self.walk_unsettled.contains_key(key) || self.pending.get(key).is_some_and(Pending::sets_status)
+    }
+
+    /// Whether the refetch of `key` after a change failed (asked again with the next refresh):
+    /// its status menu, waiting on it, says so.
+    pub fn unconfirmed(&self, key: &str) -> bool {
+        let failed = |id: u64| self.refetches_failed.contains(&(key.to_owned(), id));
+        let walk = self.walk_unsettled.get(key).copied();
+        let ours = self.pending.get(key).filter(|p| p.sets_status()).and_then(|p| p.confirmed_id());
+        self.status_waits(key) && walk.into_iter().chain(ours).any(failed)
+    }
+
+    /// Has the next `poll` tell screen readers that the status menu of `key` waits on a refetch
+    /// that failed, and how to try again (the menu shows it). Not a toast: one queued behind
+    /// another failure could come after the retry already worked.
+    fn tell_unconfirmed(&mut self, key: &str) {
+        self.unconfirmed_notice = Some(key.to_owned());
+    }
+
+    /// What to announce for a `poll` at `now` saying `toast` and the retry notice for `notice`
+    /// (see `take_unconfirmed_notice`). Rune keeps one announcement per frame, the last, and
+    /// leaves it in the accessibility tree until another replaces it. So what a poll earlier in
+    /// the same frame said (polls of one frame share its clock) is said again in front: its
+    /// toasts, and its notice if still true. And when what was last said no longer holds (its
+    /// notice, in that frame; a card's news, after a sign-out, in any frame since) and nothing
+    /// new comes, it's replaced by what's left of it, even nothing. Assertive if any part is.
+    pub fn say(&mut self, now: f64, toast: Option<Spoken>, notice: Option<String>) -> Option<(String, bool)> {
+        let mut last = self.said.take().unwrap_or_default();
+        let same = last.at == now;
+        if same && last.notice.as_ref().is_some_and(|k| !self.still_unconfirmed(k)) {
+            last.notice = None;
+            last.retract = true;
+        }
+        let notice = notice.filter(|k| self.still_unconfirmed(k));
+        if toast.is_none() && notice.is_none() && !last.retract {
+            self.said = Some(last); // still what the tree holds
+            return None;
+        }
+        let (mut toasts, earlier) = if same || last.retract { (last.toasts, last.notice) } else { (Vec::new(), None) };
+        toasts.extend(toast);
+        let notice = notice.or(earlier);
+        let mut texts: Vec<String> = toasts.iter().map(|t| t.text.clone()).collect();
+        texts.extend(notice.as_deref().map(unconfirmed_text));
+        let assertive = notice.is_some() || toasts.iter().any(|t| t.error);
+        let text = texts.join(" ");
+        self.said = Some(Said { at: now, toasts, notice, retract: false });
+        Some((text, assertive))
+    }
+
+    /// Whether the open status menu of `key` waits on a failed refetch.
+    fn still_unconfirmed(&self, key: &str) -> bool {
+        self.menu == Some(Menu::Status) && self.selected.as_deref() == Some(key) && self.unconfirmed(key)
+    }
+
+    /// What to tell screen readers now (see `tell_unconfirmed`): only if that menu still waits
+    /// on a failed refetch.
+    pub fn take_unconfirmed_notice(&mut self) -> Option<String> {
+        self.unconfirmed_notice.take().filter(|k| self.still_unconfirmed(k))
+    }
+
+    /// Opens menu `m` from its trigger. Not while keys typed for a menu an event just closed
+    /// still arrive (see `drops_keys`): they'd go to this one.
+    pub fn open_menu(&mut self, m: Menu) {
+        if self.drops_keys(self.now) {
+            return;
+        }
+        match m {
+            Menu::Status => {
+                self.open_status_menu();
+                // Opened by the person onto a wait that can't end by itself: told how to retry.
+                if let Some(key) = self.selected.clone().filter(|k| self.unconfirmed(k)) {
+                    self.tell_unconfirmed(&key);
+                }
+            }
+            m => self.menu = Some(m),
+        }
+    }
+
+    pub fn open_status_menu(&mut self) {
+        let Some(key) = self.selected.clone() else { return };
+        self.menu = Some(Menu::Status);
+        let req = self.next_status_req(&key);
+        // What was offered before may be about another status: offered again only when asked.
+        self.transitions.remove(&key);
+        self.boards.remove(&key);
+        self.status_asked.insert(key.clone(), self.card(&key).map(|c| c.status.id.clone()).unwrap_or_default());
+        if self.status_waits(&key) {
+            return;
+        }
+        // Transitions first: they're what the menu is mostly for.
+        self.engine.send(Cmd::Transitions { key: key.clone(), req });
+        if let Some(c) = self.card(&key) {
+            self.engine.send(Cmd::Columns { key: key.clone(), project: c.project_key.clone(), status: c.status.id.clone(), req });
+        }
+    }
+
+    /// An open status menu whose card now shows another status than the one it asked about
+    /// asks again (someone moved the card, a list refresh showed it): nothing stale is offered.
+    pub fn recheck_status_menu(&mut self) {
+        if self.menu != Some(Menu::Status) {
+            return;
+        }
+        let Some(key) = self.selected.clone() else { return };
+        self.settle_status_menu(&key, false);
+    }
+
+    /// The open status menu of `key` after news about the card. Options on screen never change
+    /// under the keyboard: they stay while the card shows the status they were read for, and
+    /// close with the menu (and a notice) once it shows another. A menu with nothing to choose
+    /// yet asks again when the status moved, or when `ask` (a change just settled).
+    fn settle_status_menu(&mut self, key: &str, ask: bool) {
+        let now = self.card(key).map(|c| c.status.id.clone()).unwrap_or_default();
+        let moved = self.status_asked.get(key) != Some(&now);
+        if self.offers(key) {
+            if moved {
+                self.menu = None;
+                self.toast(format!("{key} mudou de status. Abra o menu de novo para ver as opções atuais."), true);
+            }
+        } else if moved || ask {
+            self.open_status_menu();
+        }
+    }
+
+    /// Whether the open status menu of `key`, as last drawn, showed anything to choose for its
+    /// current request (answers taken since aren't on screen yet; see `drawn_offer`).
+    fn offers(&self, key: &str) -> bool {
+        self.menu == Some(Menu::Status) && self.status_req(key).is_some_and(|r| self.drawn_offer.get() == Some(r))
+    }
+
+    /// A frame was drawn on screen: what its view offered is what the person sees.
+    pub fn frame_drawn(&self) {
+        self.drawn_offer.set(self.drawing_offer.get());
+        let read = self.shown_whole();
+        let new = read.as_ref().is_some_and(|(id, v, f)| self.inbox.advances(id, *v, f.as_ref()));
+        let before = self.drawn_read.replace(Some(read.clone()));
+        // Rune may not poll again after a frame that leaves the window idle: one wake takes it.
+        if new && before != Some(read) {
+            self.engine.wake();
+        }
+    }
+
+    /// Whether keys arriving at `now` (a handler's `tx.clock()`) are dropped: an event closed a
+    /// menu a moment ago, and they were typed for it.
+    pub fn drops_keys(&self, now: f64) -> bool {
+        now < self.keys_dropped_until
+    }
+
+    /// The request behind the status menu of `key` now: its options carry it.
+    pub fn status_req(&self, key: &str) -> Option<u64> {
+        self.status_reqs.get(key).copied()
+    }
+
+    /// Whether an option of the status menu, built for `key` under request `req`, still stands:
+    /// the same card selected, the menu open, nothing asked again since (a click queued before
+    /// the card moved or another card got selected does nothing).
+    pub fn offer_holds(&self, key: &str, req: Option<u64>) -> bool {
+        self.selected.as_deref() == Some(key) && self.menu == Some(Menu::Status) && req.is_some() && self.status_req(key) == req
+    }
+
+    fn next_status_req(&mut self, key: &str) -> u64 {
+        self.status_seq += 1;
+        self.status_reqs.insert(key.to_owned(), self.status_seq);
+        self.status_seq
+    }
+
+    /// The card's status is about to change: answers about where it was no longer apply.
+    fn forget_status(&mut self, key: &str) {
+        self.next_status_req(key);
+        self.transitions.remove(key);
+        self.boards.remove(key);
+    }
+
+    /// Moves the open card to column `column` of board `board`, through every column the
+    /// workflow demands on the way. Jira's answer comes as an [`Ev::Changed`]. Waits for any
+    /// change of the card still settling, so the walk never races it.
+    pub fn advance(&mut self, key: &str, board: Board, column: String) {
+        let key = key.to_owned();
+        self.menu = None;
+        // Offered from a reading of the board made before a walk found it changed (that walk's
+        // worker may have found it just now): the open menu isn't rebuilt under the pointer or
+        // the keyboard, the choice refuses here instead.
+        if self.engine.board_forgotten_since(board.id, self.boards_read.get(&key).copied().unwrap_or_default()) {
+            self.toast(format!("O board {} mudou no Jira. Abra o menu de status de novo para ver as colunas atuais.", board.name), true);
+            return;
+        }
+        if self.advancing.contains(&key) || self.pending.get(&key).is_some_and(|p| !p.confirmed) {
+            self.toast(format!("{key} ainda está salvando a mudança anterior"), true);
+            return;
+        }
+        self.advancing.insert(key.clone());
+        self.forget_status(&key);
+        self.toast(format!("Movendo {key} até {column}…"), false);
+        let from = self.card(&key).map(|c| c.status.id.clone()).unwrap_or_default();
+        self.engine.send(Cmd::Advance { key, board: Box::new(board), column, from });
+    }
+
+    /// Shows a status or assignee change at once and remembers how the card was, so a refusal
+    /// from Jira puts it back. One change per card at a time.
+    fn change_card(&mut self, field: Field) -> Option<String> {
+        let key = self.selected.clone()?;
+        self.menu = None;
+        if self.advancing.contains(&key) || self.pending.get(&key).is_some_and(|p| !p.confirmed) {
+            self.toast(format!("{key} ainda está salvando a mudança anterior"), true);
+            return None;
+        }
+        let before = self.card(&key)?.clone();
+        let mut shown = before.clone();
+        field.set(&mut shown);
+        self.put_card(&shown);
+        self.change_seq += 1;
+        let prior = self.pending.remove(&key).map(Box::new); // confirmed, or we'd have stopped above
+        self.pending.insert(key.clone(), Pending { before, field, shown, confirmed: false, id: self.change_seq, prior });
+        Some(key)
+    }
+
+    /// The version of `key` known, to shape it as an earlier one would have.
+    #[cfg(test)]
+    pub fn known_mut(&mut self, key: &str) -> Option<&mut Card> {
+        self.known.get_mut(key)
+    }
+
+    /// The number of the latest search asked.
+    #[cfg(test)]
+    pub fn jql_seq(&self) -> u64 {
+        self.jql_seq
+    }
+
+    /// The number of the change still pending on `key`.
+    #[cfg(test)]
+    pub fn pending_change(&self, key: &str) -> Option<u64> {
+        self.pending.get(key).map(|p| p.id)
+    }
+
+    pub fn transition(&mut self, t: &Transition) {
+        let Some(key) = self.change_card(Field::Status(t.to.clone())) else { return };
+        self.forget_status(&key);
+        self.engine.send(Cmd::Transition { key, id: t.id.clone(), to: t.to.name.clone() });
+    }
+
+    pub fn assign(&mut self, to: Option<User>) {
+        let Some(key) = self.change_card(Field::Assignee(to.clone())) else { return };
+        self.engine.send(Cmd::Assign { key, to });
+    }
+
+    pub fn take_it(&mut self) {
+        if let Some(me) = self.me.clone() {
+            self.assign(Some(me));
+        }
+    }
+
+    pub fn send_comment(&mut self, tx: &mut Tx) {
+        let body = self.composer.text.trim().to_owned();
+        let Some(key) = self.selected.clone() else { return };
+        if body.is_empty() || self.is_sending(&key) {
+            return;
+        }
+        self.sending.insert(key.clone(), (self.draft_slot(&key), body.clone()));
+        self.engine.send(Cmd::Comment { key, body });
+        tx.blur();
+    }
+
+    pub fn copy_key(&mut self, link: bool, tx: &mut Tx) {
+        let Some(key) = self.selected.clone() else { return };
+        let text = if link { self.cfg.as_ref().map_or(key.clone(), |c| c.browse_url(&key)) } else { key.clone() };
+        tx.copy(text.clone());
+        self.toast(if link { "Link copiado".into() } else { format!("{key} copiado") }, false);
+    }
+
+    /// Copies the branch suggested for the selected card (see `jbb_core::github::branch`).
+    pub fn copy_branch(&mut self, tx: &mut Tx) {
+        let Some(c) = self.selected.as_deref().and_then(|k| self.card(k)) else { return };
+        let branch = jbb_core::github::branch(&c.key, &c.summary);
+        tx.copy(branch.clone());
+        self.toast(format!("Branch {branch} copiada"), false);
+    }
+
+    /// Asks for the selected card's pull requests when they're not known, or known for longer
+    /// than `PRS_KEPT` (the last answer stays shown meanwhile). When to look again, if a card
+    /// is open.
+    pub fn prs_tick(&mut self) -> Option<f64> {
+        // Another card shown (or none): the lookup still waiting for the one left never runs.
+        if self.prs_waiting.is_some() && self.prs_waiting != self.selected {
+            self.prs_waiting = None;
+            self.engine.send(Cmd::KeepPrs { key: self.selected.clone() });
+        }
+        let c = self.selected.as_deref().and_then(|k| self.card(k)).filter(|c| !c.project_key.is_empty())?;
+        if let Some(p) = self.prs.get(&c.key).filter(|p| self.now - p.asked < PRS_KEPT) {
+            return Some(p.asked + PRS_KEPT).filter(|at| at.is_finite()); // the demo's never expire
+        }
+        let (key, project, summary) = (c.key.clone(), c.project_key.clone(), c.summary.clone());
+        self.prs.entry(key.clone()).or_default().asked = self.now;
+        self.prs_waiting = Some(key.clone());
+        self.engine.send(Cmd::Prs { key, project, summary });
+        Some(self.now + PRS_KEPT)
+    }
+
+    pub fn open_in_browser(&mut self, tx: &mut Tx) {
+        let (Some(key), Some(cfg)) = (self.selected.as_ref(), self.cfg.as_ref()) else { return };
+        let _ = tx.open_url(&cfg.browse_url(key));
+    }
+
+    /// Says a write of ours was lost (filters, openings): shown over any other failure (which
+    /// comes back after it), its full time. Another such warning on screen: it waits its turn,
+    /// unless `now` (the one that stops a closing): then that one comes back after.
+    pub fn warn_lost(&mut self, text: &str, now: bool) {
+        match self.toast.take().filter(|t| t.live(self.now)) {
+            Some(t) if t.keep && now => self.queued.push_front((t.text, true)),
+            Some(t) if t.keep => {
+                self.toast = Some(t);
+                self.queued.push_back((text.to_owned(), true));
+                return;
+            }
+            Some(t) if t.error => self.queued.push_front((t.text, false)),
+            _ => {}
+        }
+        self.show(text.to_owned(), true, true);
+    }
+
+    /// The toast's time is up (or there's none): the next failure waiting, if any, takes its
+    /// place. Whether anything changed.
+    pub fn toast_done(&mut self) -> bool {
+        let had = self.toast.take().is_some();
+        match self.queued.pop_front() {
+            Some((text, keep)) => {
+                self.show(text, true, keep);
+                true
+            }
+            None => had,
+        }
+    }
+
+    /// Shows `text` for a few seconds. Failures show one after another, in order, each its full
+    /// time; news never hides one.
+    pub fn toast(&mut self, text: String, error: bool) {
+        // A failure on screen stays its time: another waits its turn, news is dropped.
+        if self.toast.as_ref().is_some_and(|t| t.live(self.now) && (t.keep || t.error)) {
+            if error {
+                self.queued.push_back((text, false));
+            }
+            return;
+        }
+        // Failures still waiting (the warning's time just ran out) go first, in order; news
+        // never goes ahead of them.
+        match self.queued.pop_front() {
+            Some((first, keep)) => {
+                if error {
+                    self.queued.push_back((text, false));
+                }
+                self.show(first, true, keep);
+            }
+            None => self.show(text, error, false),
+        }
+    }
+
+    fn show(&mut self, text: String, error: bool, keep: bool) {
+        // Its time starts when it shows (see `poll`).
+        self.toast = Some(Toast { text, error, until: f64::INFINITY, keep, said: false });
+    }
+
+    pub fn submit_signin(&mut self) {
+        let Some(f) = self.signin.as_mut().filter(|f| !f.busy) else { return };
+        // `Config::base_url` accepts `acme`, `acme.atlassian.net` or a URL.
+        let (site, email, token) = (f.site.text.trim().to_owned(), f.email.text.trim().to_owned(), f.token.text.trim().to_owned());
+        if site.is_empty() || email.is_empty() || token.is_empty() {
+            f.error = Some("Preencha o site, o e-mail e o token.".into());
+            return;
+        }
+        f.busy = true;
+        f.error = None;
+        self.engine.send(Cmd::SignIn(Config::new(site, email, token)));
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Palette
+
+    pub fn open_palette(&mut self, initial: &str) {
+        let mut input = TextEdit::new(initial);
+        input.focused = true;
+        self.menu = None;
+        self.help = false;
+        self.palette = Some(Palette {
+            input,
+            sel: 0,
+            seq: 0,
+            local_seq: 0,
+            choose: false,
+            local: Vec::new(),
+            remote: Vec::new(),
+            remote_pending: false,
+            remote_due: 0.0,
+            remote_sent: false,
+            remote_error: None,
+        });
+        self.palette_changed(self.now);
+    }
+
+    /// Searches the cache at once and schedules Jira's search for when typing pauses.
+    pub fn palette_changed(&mut self, clock: f64) {
+        self.search_seq += 1;
+        let seq = self.search_seq;
+        let Some(p) = self.palette.as_mut() else { return };
+        p.seq = seq;
+        p.sel = 0;
+        p.choose = false;
+        let q = p.input.text.trim().to_owned();
+        p.remote.clear();
+        p.remote_error = None;
+        if q.is_empty() || q.starts_with(':') {
+            p.local.clear();
+            p.local_seq = seq;
+            p.remote_pending = false;
+            return;
+        }
+        self.engine.send(Cmd::Local { seq, query: q.clone() });
+        // Jira's full-text search is slow; wait until typing pauses (see `poll`).
+        p.remote_pending = q.chars().count() >= 3;
+        p.remote_sent = false;
+        p.remote_due = clock + 0.28;
+    }
+
+    pub fn palette_items(&self) -> Vec<PaletteItem> {
+        let Some(p) = self.palette.as_ref() else { return Vec::new() };
+        let q = p.input.text.trim();
+        let ql = q.to_lowercase();
+        let mut out = Vec::new();
+        if let Some(jql) = q.strip_prefix(':') {
+            if !jql.trim().is_empty() {
+                out.push(PaletteItem::Jql(jql.trim().to_owned()));
+            }
+            return out;
+        }
+        if looks_like_key(q) {
+            out.push(PaletteItem::Open(q.to_uppercase()));
+        }
+        // Up to 40 cards; the cache never crowds out what only Jira found (15 places kept).
+        // Cache results of an earlier query are never shown (nor clicked): they wait for this one's.
+        let local: &[Card] = if p.local_seq == p.seq { &p.local } else { &[] };
+        let keys: HashSet<&str> = local.iter().map(|c| c.key.as_str()).collect();
+        let remote: Vec<&Card> = p.remote.iter().filter(|c| !keys.contains(c.key.as_str())).collect();
+        let room = 40 - remote.len().min(15);
+        let cards = local.iter().take(room).chain(remote).take(40);
+        // Each as the window shows it now (a newer reading, a change of ours), wherever it came from.
+        let shown = |c: &Card| PaletteItem::Card(Box::new(self.card(&c.key).unwrap_or(c).clone()));
+        out.extend(cards.map(shown));
+        if q.is_empty() {
+            out.extend(self.seen.iter().take(8).map(shown));
+        }
+        for v in &self.views {
+            if q.is_empty() || v.title.to_lowercase().contains(&ql) {
+                out.push(PaletteItem::View(v.id.clone()));
+            }
+        }
+        for a in ACTIONS {
+            if !q.is_empty() && a.label().to_lowercase().contains(&ql) {
+                out.push(PaletteItem::Action(a));
+            }
+        }
+        out
+    }
+
+    /// Enter in the palette: the highlighted item, once the cache has answered what's typed.
+    pub fn palette_submit(&mut self, i: usize, tx: &mut Tx) {
+        match self.palette.as_mut() {
+            // A typed key always comes first, so it needs no answer to wait for.
+            Some(p) if p.local_seq != p.seq && !looks_like_key(p.input.text.trim()) => p.choose = true,
+            Some(_) => self.palette_choose(i, tx),
+            None => {}
+        }
+    }
+
+    pub fn palette_choose(&mut self, i: usize, tx: &mut Tx) {
+        if let Some(item) = self.palette_items().get(i).cloned() {
+            self.palette_open(item, tx);
+        }
+    }
+
+    /// Opens `item`: the one clicked, whatever the list shows by the time the click lands.
+    pub fn palette_open(&mut self, item: PaletteItem, tx: &mut Tx) {
+        self.palette = None;
+        match item {
+            PaletteItem::Open(k) => self.open_key(&k, tx),
+            PaletteItem::Card(c) => self.open_key(&c.key, tx),
+            PaletteItem::View(id) => self.open_view(&id, tx),
+            PaletteItem::Jql(jql) => self.run_jql(jql, tx),
+            PaletteItem::Action(a) => self.act(a, tx),
+        }
+    }
+
+    pub fn run_jql(&mut self, jql: String, tx: &mut Tx) {
+        self.jql_seq += 1;
+        self.search_title = format!("JQL: {}", jql.chars().take(40).collect::<String>());
+        self.rebuild_views();
+        let l = self.lists.entry("search".into()).or_default();
+        l.loading = true;
+        l.cards.clear();
+        l.jql.clone_from(&jql);
+        l.error = None;
+        let reconcile = self.reconcile();
+        self.search_stale = false; // asked now, as it is
+        if let Some(l) = self.lists.get_mut("search") {
+            l.reconciled.clone_from(&reconcile);
+        }
+        self.engine.send(Cmd::Jql { seq: self.jql_seq, jql, reconcile });
+        self.open_view("search", tx);
+    }
+
+    pub fn act(&mut self, a: Action, tx: &mut Tx) {
+        match a {
+            Action::Refresh => self.refresh(),
+            Action::ToggleTheme => self.dark = Some(!self.dark.unwrap_or(true)),
+            Action::Help => self.help = !self.help,
+            Action::SignOut => {
+                self.engine.sign_out();
+                self.signing_out += 1;
+                self.signin = Some(SignIn::new(self.cfg.as_ref()));
+                self.cfg = None;
+                self.reset_account();
+                self.held_capture = None;
+                tx.instant();
+            }
+        }
+    }
+
+    /// Asks Jira once typing has paused. Called from `poll`.
+    pub fn palette_tick(&mut self, now: f64, tx: &mut Tx) {
+        let Some(p) = self.palette.as_mut() else { return };
+        if !p.remote_pending || p.remote_sent {
+            return;
+        }
+        if now >= p.remote_due {
+            p.remote_sent = true;
+            self.engine.send(Cmd::Remote { seq: p.seq, query: p.input.text.trim().to_owned() });
+        } else {
+            tx.wake_at(p.remote_due);
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Engine events
+
+    /// Shows `card` wherever it appears (lists, "Abertos aqui"; the open detail's header reads
+    /// [`App::card`]), regrouping the open list when one of its cards changed.
+    fn put_card(&mut self, card: &Card) {
+        if self.spread(card) {
+            self.rebuild_rows();
+        }
+    }
+
+    /// [`App::put_card`] without regrouping: true when the open list needs it.
+    fn spread(&mut self, card: &Card) -> bool {
+        let mut moved = false;
+        self.inbox_touched(card);
+        // The selected card turns out to be under another key now: the selection (and its
+        // opening) follows the issue, and its detail is asked for under the new key. The editor
+        // stays as it is: it's the same issue's.
+        if let Some(old) = self.selected.clone().filter(|k| *k != card.key && !card.id.is_empty() && self.meant(k).is_some_and(|c| c.same_issue(card))) {
+            self.selected = Some(card.key.clone());
+            if let Some(at) = self.opened.remove(&old) {
+                let o = self.opened.entry(card.key.clone()).or_insert(at);
+                *o = (*o).max(at);
+            }
+            if self.awaited.remove(&old) {
+                self.awaited.insert(card.key.clone());
+            }
+            self.detail_loading.remove(&old);
+            self.detail_loading.insert(card.key.clone());
+            self.engine.send(Cmd::Detail { key: card.key.clone(), id: card.id.clone(), need: Need::Show });
+            moved = true;
+        }
+        for (id, l) in &mut self.lists {
+            // By issue: a card moved to another key is replaced where it stood under the old one,
+            // and another issue under its key is left alone.
+            for c in l.cards.iter_mut().filter(|c| c.same_issue(card)) {
+                moved |= id == &self.current && c != card;
+                *c = card.clone();
+            }
+        }
+        // "Abertos aqui" by issue: a card moved to another key takes its opening along; another
+        // issue that took a key opened here replaces nothing.
+        if let Some(c) = self.seen.iter_mut().find(|c| c.same_issue(card)) {
+            if c.key != card.key {
+                // The latest opening stands (it may be one under the new key already).
+                if let Some(o) = self.opened.remove(&c.key) {
+                    let at = self.opened.entry(card.key.clone()).or_insert(o);
+                    *at = (*at).max(o);
+                }
+                // An unsent comment kept under the old key (its id unknown back then) joins the
+                // issue's: in the editor, if the card is open (ahead of anything typed there
+                // meanwhile), else under its id.
+                if let Some(d) = self.drafts.remove(&c.key) {
+                    if self.selected.as_ref() == Some(&card.key) {
+                        self.composer = TextEdit::new(joined(d, &self.composer.text));
+                    } else if !card.id.is_empty() {
+                        self.drafts.entry(format!("#{}", card.id)).or_insert(d);
+                    } else {
+                        self.drafts.insert(c.key.clone(), d);
+                    }
+                }
+            }
+            *c = card.clone();
+        }
+        moved
+    }
+
+    /// `key` opened in this session before the window had its card.
+    #[cfg(test)]
+    pub fn opening_unknown(&mut self, key: &str) {
+        self.selected = Some(key.to_owned());
+        self.opened.insert(key.to_owned(), self.opened.values().max().map_or(1, |m| m + 1));
+        self.awaited.insert(key.to_owned());
+    }
+
+    /// "Abertos aqui" as `cards`, each opened in this session, the first last.
+    #[cfg(test)]
+    pub fn opened_here(&mut self, cards: Vec<Card>) {
+        for (i, c) in cards.iter().enumerate() {
+            self.opened.insert(c.key.clone(), (cards.len() - i) as u64);
+        }
+        self.seen = cards;
+    }
+
+    /// A card opened before the window had it, arrived: into "Abertos aqui" where its opening
+    /// goes (after the ones opened since).
+    fn seen_arrived(&mut self, key: &str) {
+        if let Some(c) = self.card(key).cloned() {
+            self.seen_arrived_as(key, c);
+        }
+    }
+
+    /// [`Self::seen_arrived`], `key` being card `c` (maybe under a new key).
+    fn seen_arrived_as(&mut self, key: &str, c: Card) {
+        let Some(&at) = self.opened.get(key) else { return };
+        if !self.awaited.remove(key) {
+            return;
+        }
+        self.seen.retain(|x| !x.same_issue(&c) && x.key != key);
+        let pos = self.seen.iter().take_while(|c| self.opened.get(&c.key).is_some_and(|&o| o > at)).count();
+        self.seen.insert(pos, c);
+        self.seen.truncate(30);
+        self.seen_to_list();
+    }
+
+    /// "Abertos aqui", if loaded, as `seen` now is. On screen, the cards already there keep their
+    /// places (j/k walk it: opening one never moves it under the cursor) and new ones go in
+    /// where `seen` has them; it's in `seen`'s order again the next time it opens.
+    fn seen_to_list(&mut self) {
+        let Some(l) = self.lists.get_mut("seen") else { return };
+        if self.current != "seen" {
+            l.cards = self.seen.clone();
+            return;
+        }
+        // By issue: one still there takes `seen`'s copy (its key may have changed).
+        l.cards.retain(|x| self.seen.iter().any(|c| c.same_issue(x)));
+        for (i, c) in self.seen.iter().enumerate() {
+            match l.cards.iter_mut().find(|x| x.same_issue(c)) {
+                Some(x) => *x = c.clone(),
+                None => l.cards.insert(i.min(l.cards.len()), c.clone()),
+            }
+        }
+        self.rebuild_rows();
+    }
+
+    /// Records `card` if it's the newest version seen, and returns what to show for it — the
+    /// newest version, with a change of ours on top until it's settled — and whether that differs
+    /// from what the other places showing the card have (a newer version, or our change settled).
+    /// `settles`: the change whose refetch read this card, after Jira accepted it: the truth.
+    fn settle(&mut self, card: Card, settles: Option<u64>, from: Source) -> (Card, bool) {
+        let (key, id) = (card.key.clone(), card.id.clone());
+        let out = self.settle_card(card, settles, from);
+        // Any reading may be the first to tell which issue a card opened before the window had it
+        // is (a list, before its detail — which may never come): its opening is recorded then.
+        if !id.is_empty() && out.0.id == id && self.awaited.contains(&key) {
+            self.engine.send(Cmd::Identified { key: key.clone(), now_key: out.0.key.clone(), id });
+            self.identified.push((key, out.0.key.clone()));
+        }
+        out
+    }
+
+    /// [`Self::settle`], but for the opening a reading may complete.
+    fn settle_card(&mut self, mut card: Card, settles: Option<u64>, from: Source) -> (Card, bool) {
+        // Any reading may be the first to tell the selected card's id (a list, before its detail):
+        // its comments kept apart by id join the editor then.
+        if self.selected.as_ref() == Some(&card.key) && !card.id.is_empty() {
+            self.pull_drafts(&card.key, &card.id);
+        }
+        // A copy of the same version cached before ids were kept takes them from the one known.
+        if let Some(k) = self.known.get(&card.key) {
+            card.fill_ids(k);
+        }
+        // The first reading of an issue under a new key (it moved): what was known of it under the
+        // old one goes, and the places still showing it there take this one (found by id even
+        // when another issue has the old key by now).
+        let mut moved = false;
+        if !card.id.is_empty() {
+            // A late reading from before the issue moved (a newer version is known under its new
+            // key): the newer one stands, and the old key goes nowhere.
+            if let Some(newer) = self.known.values().find(|c| c.id == card.id && c.key != card.key && c.updated_ms > card.updated_ms) {
+                return (newer.clone(), false);
+            }
+            if self.known.get(&card.key).is_none_or(|k| !k.same_issue(&card))
+                && let Some(old) = self.known.iter().find(|(k, c)| **k != card.key && c.id == card.id).map(|(k, _)| k.clone())
+            {
+                self.known.remove(&old);
+                moved = true;
+            }
+            // Copies still under another key (any reading, the same version included) take this one.
+            let elsewhere = |c: &Card| c.id == card.id && c.key != card.key;
+            moved |= self.seen.iter().any(elsewhere) || self.lists.values().any(|l| l.cards.iter().any(elsewhere));
+        }
+        let (newest, mut advanced) = match self.known.get_mut(&card.key) {
+            // Another issue took the key since this copy was read: the copy stands as it is, of
+            // its own issue, and changes nothing shown for the other.
+            Some(k) if !k.same_issue(&card) && (k.updated_ms > card.updated_ms || (from == Source::Cache && k.updated_ms == card.updated_ms)) => return (card, false),
+            Some(k) if k.updated_ms > card.updated_ms || (from == Source::Cache && k.updated_ms == card.updated_ms) => {
+                // The same version may know ids the one known lacks (another window got them);
+                // any version, the issue's own.
+                let filled = k.fill_ids(&card);
+                (k.clone(), filled || moved)
+            }
+            had => {
+                let advanced = moved || had.is_some_and(|k| k.updated_ms < card.updated_ms || (k.updated_ms == card.updated_ms && *k != card));
+                self.known.insert(card.key.clone(), card.clone());
+                (card, advanced)
+            }
+        };
+        // The refetch of a confirmed change under the one on top: that one (and any under it) is in
+        // this reading, so a refusal of the top one falls back to what Jira has, not to it.
+        if let Some(id) = settles
+            && let Some(p) = self.pending.get_mut(&newest.key)
+        {
+            let mut link = p;
+            loop {
+                match link.prior {
+                    Some(ref prior) if prior.id == id => {
+                        link.prior = None;
+                        break;
+                    }
+                    Some(ref mut prior) => link = prior,
+                    None => break,
+                }
+            }
+        }
+        let key = newest.key.clone();
+        let Some(p) = self.pending.get_mut(&key) else { return (newest, advanced) };
+        let shown = if p.confirmed && settles == Some(p.id) {
+            // This change's own refetch: Jira's word on it and everything under it.
+            self.pending.remove(&key);
+            advanced = true;
+            newest
+        } else {
+            // Ours stays on top of the newest reading; the rest of it shows.
+            let shown = p.over(&newest);
+            advanced = shown != p.shown;
+            p.shown = shown.clone();
+            shown
+        };
+        (shown, advanced)
+    }
+
+    /// Keeps a detail unless the body here is newer. `d.card` stays the version of its body; the
+    /// card itself is settled against the newest version seen (an answer from the cache can race
+    /// a list refresh) and shown everywhere.
+    pub fn keep_detail(&mut self, mut d: Detail, settles: Option<u64>, from: Source) -> bool {
+        let key = d.card.key.clone();
+        if let Some(k) = self.known.get(&key) {
+            d.card.fill_ids(k);
+        }
+        // The cache's body of the same version may be older than the one here (read from Jira).
+        // Of another issue under the key (it passed on), the one updated later holds it now.
+        let older = self.details.get(&key).is_some_and(|have| d.card.updated_ms < have.card.updated_ms || (from == Source::Cache && d.card.updated_ms == have.card.updated_ms));
+        let same = self.details.get(&key).is_none_or(|have| have.card.same_issue(&d.card));
+        // The children join by when their searches started, whichever body is kept; another
+        // issue's lend nothing.
+        if let Some(have) = self.details.get_mut(&key).filter(|_| same) {
+            have.join_children(&d);
+            if !older {
+                d.children_from(have);
+            }
+        }
+        let (card, advanced) = self.settle(d.card.clone(), settles, from);
+        if older {
+            if advanced {
+                self.put_card(&card);
+            }
+            return false;
+        }
+        self.detail_order.retain(|k| k != &key);
+        self.detail_order.push_back(key.clone());
+        self.details.insert(key, d);
+        self.put_card(&card);
+        while self.detail_order.len() > DETAILS_KEPT {
+            if let Some(old) = self.detail_order.pop_front()
+                && self.selected.as_ref() != Some(&old)
+            {
+                self.details.remove(&old);
+            }
+        }
+        true
+    }
+
+    /// Settles a list's answer: the cards to show, and those every other place must now show.
+    fn settle_all(&mut self, cards: Result<Vec<Card>, String>, from: Source) -> (Result<Vec<Card>, String>, Vec<Card>) {
+        let mut fresh = Vec::new();
+        let cards = cards.map(|cards| {
+            cards
+                .into_iter()
+                .map(|c| {
+                    let (shown, advanced) = self.settle(c, None, from);
+                    if advanced {
+                        fresh.push(shown.clone());
+                    }
+                    shown
+                })
+                .collect()
+        });
+        (cards, fresh)
+    }
+
+    /// Full readings of cards outside a list: the newer versions go everywhere.
+    fn take_newer(&mut self, cards: Result<Vec<Card>, String>, from: Source) -> Result<Vec<Card>, String> {
+        let (cards, fresh) = self.settle_all(cards, from);
+        if fresh.iter().fold(false, |moved, c| self.spread(c) | moved) {
+            self.rebuild_rows();
+        }
+        cards
+    }
+
+    /// Forgets everything that belonged to the signed-in account.
+    fn reset_account(&mut self) {
+        self.me = None;
+        self.booted = false;
+        self.lists.clear();
+        self.changed.clear(); // cards of another site
+        self.changed_unknown.clear();
+        self.issue_ids.clear();
+        self.rows.clear();
+        self.rows_version += 1;
+        self.selected = None;
+        self.details.clear();
+        self.detail_order.clear();
+        self.detail_loading.clear();
+        self.detail_error.clear();
+        self.transitions.clear();
+        self.boards.clear();
+        self.boards_read.clear();
+        self.prs.clear();
+        self.prs_waiting = None;
+        self.capture = None;
+        self.capture_project = None;
+        self.status_asked.clear();
+        self.advancing.clear();
+        self.walk_unsettled.clear();
+        self.walked.clear();
+        self.pending.clear();
+        self.refetch_failed.clear();
+        self.refetches_failed.clear();
+        self.unconfirmed_notice = None;
+        self.known.clear();
+        self.opened.clear();
+        self.awaited.clear();
+        self.drafts.clear();
+        self.composer = TextEdit::new("");
+        self.sending.clear();
+        self.menu = None;
+        self.current = INBOX.into();
+        self.reset_inbox();
+        self.palette = None;
+        self.projects.clear();
+        self.projects_at = 0;
+        self.filters.clear();
+        self.seen.clear();
+        self.search_title.clear();
+        self.list_filters.clear();
+        self.filters_slug = None;
+        self.filters_unsaved = false;
+        self.filters_ready = false;
+        self.filters_account += 1;
+        // It may name a card of the account that left; a lost filters change stays until read.
+        self.queued.retain(|(_, keep)| *keep);
+        // Said this frame about the account left: not said again (see `say`).
+        if let Some(s) = self.said.as_mut() {
+            s.retract |= s.notice.take().is_some() || s.toasts.iter().any(|t| !t.keep);
+            s.toasts.retain(|t| t.keep);
+        }
+        if !self.toast.as_ref().is_some_and(|t| t.keep && t.live(self.now)) {
+            self.toast = None;
+        }
+        self.rebuild_views();
+    }
+
+    /// Handles everything the engine has said since the last frame. True when the view changed.
+    pub fn absorb(&mut self, tx: &mut Tx) -> bool {
+        let events = self.engine.drain();
+        if events.is_empty() {
+            return false;
+        }
+        for ev in events {
+            // Signed out: only the sign-in flow and other processes still have a say.
+            if self.cfg.is_none() && !matches!(ev, Ev::Loaded(_) | Ev::Rejected { .. } | Ev::SignedIn(_) | Ev::SignedOut(_) | Ev::External(_) | Ev::FiltersNotSaved { .. }) {
+                continue;
+            }
+            self.on_event(ev, tx);
+            for (key, now_key) in std::mem::take(&mut self.identified) {
+                if let Some(c) = self.card(&now_key).cloned() {
+                    self.seen_arrived_as(&key, c);
+                }
+            }
+        }
+        self.changed_ids_known();
+        true
+    }
+
+    fn on_event(&mut self, ev: Ev, tx: &mut Tx) {
+        match ev {
+            Ev::Loaded(Some(cfg)) => {
+                tx.instant();
+                self.cfg = Some(cfg);
+                self.load_filters();
+                self.engine.send(Cmd::Boot);
+            }
+            Ev::Loaded(None) => {
+                tx.instant();
+                self.signin = Some(SignIn::new(None));
+            }
+            Ev::Rejected { cfg, error } => {
+                tx.instant();
+                // The account: as known, else as the refused credentials were confirmed for
+                // (typing starts before `/myself` answers on an empty cache).
+                let refused = self.cfg.as_ref().or(cfg.as_ref());
+                let site = refused.map(|c| c.base_url());
+                let account = self.me.as_ref().map(|m| m.account_id.clone()).or_else(|| refused.and_then(|c| c.account_id()).map(str::to_owned));
+                if let (Some(site), Some(account), Some(c)) = (site, account, self.capture.take()) {
+                    self.held_capture = Some((site, account, c));
+                }
+                self.reset_account();
+                self.cfg = None;
+                let mut form = SignIn::new(cfg.as_ref());
+                form.error = Some(error);
+                self.signin = Some(form);
+            }
+            Ev::Booted { me, lists, filters, projects, capture_project } => {
+                tx.instant();
+                self.booted = true;
+                self.capture_project = capture_project.or(self.capture_project.take());
+                self.me = me.or(self.me.take());
+                self.load_filters();
+                self.filters = filters;
+                (self.projects_at, self.projects) = projects;
+                self.rebuild_views();
+                for (id, cards, at) in lists {
+                    if self.lists.get(&id).is_none_or(|l| l.cards.is_empty()) {
+                        let cards = cards
+                            .into_iter()
+                            .map(|c| {
+                                let (c, advanced) = self.settle(c, None, Source::Cache);
+                                if advanced {
+                                    self.put_card(&c); // newer than a copy shown elsewhere
+                                }
+                                c
+                            })
+                            .collect();
+                        // Read from the cache for the query the view runs now.
+                        let jql = self.view(&id).map(|v| v.jql.clone()).unwrap_or_default();
+                        let l = self.lists.entry(id).or_default();
+                        l.cards = cards;
+                        l.jql = jql;
+                        l.fetched_ms = at;
+                    }
+                }
+                self.rebuild_rows();
+                let current = self.current.clone();
+                self.open_view(&current, tx);
+                if let Some(k) = self.pending_open.take() {
+                    self.open_key(&k, tx);
+                }
+                // Warm the other everyday lists in the background.
+                for id in ["mine", "sprint", "watching"] {
+                    if id != self.current {
+                        self.fetch_list(id);
+                    }
+                }
+            }
+            Ev::CaptureKinds { project, kinds } => self.on_capture_kinds(project, kinds),
+            Ev::CaptureFields { project, kind, fields } => self.on_capture_fields(project, kind, fields),
+            Ev::CaptureParent { key, card } => self.on_capture_parent(key, card),
+            Ev::Captured { draft, project, sent } => self.on_captured(draft, project, sent, tx),
+            // Never asked, after all: asked again when that card shows (not waiting five minutes).
+            Ev::PrsSkipped { key } => {
+                self.prs_waiting.take_if(|k| *k == key);
+                if let Some(p) = self.prs.get_mut(&key) {
+                    p.asked = f64::NEG_INFINITY;
+                }
+            }
+            Ev::Prs { key, found } => {
+                self.prs_waiting.take_if(|k| *k == key);
+                if let Some(p) = self.prs.get_mut(&key) {
+                    p.found = Some(found);
+                }
+            }
+            Ev::Inbox { req, data, cached } => {
+                self.inbox_arrived(req, data, cached);
+                // The inbox open with nothing chosen (its cards came after the start): the first.
+                if self.in_inbox()
+                    && self.selected.is_none()
+                    && let Some(k) = self.visible_keys().first().cloned()
+                {
+                    self.select(&k, false, tx);
+                }
+            }
+            Ev::NotKept(text, read) => {
+                self.toast(text, true);
+                if let Some(id) = read {
+                    self.inbox_read_lost(id);
+                }
+            }
+            Ev::Me(me) => {
+                self.me = Some(me);
+                self.load_filters();
+            }
+            Ev::Filters(f) => {
+                self.filters = f;
+                self.rebuild_views();
+            }
+            Ev::List { id, jql, req, cards, projects } => {
+                // The scope it stored is the cache's latest if its revision is: applied even when
+                // the cards themselves are stale for the view.
+                if let Some((rev, p)) = projects.filter(|(rev, _)| *rev > self.projects_at) {
+                    self.projects_at = rev;
+                    if p != self.projects {
+                        self.projects = p;
+                        self.rebuild_views();
+                        for other in ["sprint", "up-for-grabs"] {
+                            self.fetch_list(other);
+                        }
+                    }
+                }
+                // An answer to an older request, or to a query the view no longer runs, is stale as
+                // a list; its cards were read whole all the same (and cached): newer ones count.
+                if self.view(&id).is_none_or(|v| v.jql != jql) || self.lists.get(&id).is_none_or(|l| l.req != req) {
+                    let _ = self.take_newer(cards, Source::Jira);
+                    return;
+                }
+                let first_load = self.lists.get(&id).is_none_or(|l| l.cards.is_empty());
+                // The header says it, but a menu open over the list hides it from screen readers.
+                // As a failure toast: announced in turn with the others, never over one.
+                if let (Err(e), true) = (&cards, id == self.current) {
+                    let title = self.view(&id).map_or_else(String::new, |v| v.title.clone());
+                    self.toast(format!("Não deu para atualizar {title}: {e}"), true);
+                }
+                let (cards, fresh) = self.settle_all(cards, Source::Jira);
+                let l = self.lists.entry(id.clone()).or_default();
+                l.loading = false;
+                match cards {
+                    Ok(cards) => {
+                        l.cards = cards;
+                        l.jql = jql;
+                        l.fetched_ms = time::now_ms();
+                        l.error = None;
+                    }
+                    Err(e) => l.error = Some(e),
+                }
+                let moved = fresh.iter().fold(false, |moved, c| self.spread(c) | moved);
+                if id == self.current || moved {
+                    if first_load && id == self.current {
+                        tx.instant();
+                    }
+                    self.rebuild_rows();
+                    if self.selected.is_none()
+                        && let Some(k) = self.visible_keys().first().cloned()
+                    {
+                        self.select(&k, false, tx);
+                    }
+                }
+                // Fetch the top of the list ahead of clicks: opening a card should never wait.
+                let keys: Vec<String> = self.lists.get(&id).map(|l| l.cards.iter().take(PREFETCH).map(|c| c.key.clone()).collect()).unwrap_or_default();
+                for k in keys {
+                    if !self.details.contains_key(&k) {
+                        self.ask_detail(k, Need::Prefetch);
+                    }
+                }
+            }
+            Ev::Detail { key, detail, cached, need, read } => {
+                if !cached {
+                    self.detail_loading.remove(&key);
+                }
+                match detail {
+                    Ok(d) => {
+                        let selected = self.selected.as_ref() == Some(&key);
+                        let first = selected && !self.details.contains_key(&key);
+                        // Answers arrive out of order (cache, prefetch, a click); older ones are dropped.
+                        let settles = match need {
+                            Need::Refetch(change) if !cached => Some(change),
+                            _ => None,
+                        };
+                        // The walk's own refetch: where Jira has the card now.
+                        if settles.is_some() && self.walk_unsettled.get(&key).copied() == settles {
+                            self.walk_unsettled.remove(&key);
+                        }
+                        // From Jira, `read` (or its first `full_children`) were just read whole; the
+                        // rest are stand-ins, as the cache's (those it has whole: embedded copies
+                        // have no `updated`). From the cache, all are the cache's.
+                        let from = if cached { Source::Cache } else { Source::Jira };
+                        let (read, newer, card) = match read {
+                            Some(r) => {
+                                let Read { jira, cache, card } = *r;
+                                (jira, cache, card)
+                            }
+                            None if cached => (Vec::new(), Vec::new(), None),
+                            None => (d.children[..d.full_children.min(d.children.len())].to_vec(), Vec::new(), None),
+                        };
+                        let mut stand_ins: Vec<Card> = d.children.iter().filter(|c| c.updated_ms > 0 && !read.iter().any(|r| r.key == c.key && r.updated_ms >= c.updated_ms)).cloned().collect();
+                        stand_ins.extend(newer.into_iter().filter(|c| !d.children.iter().any(|x| x.key == c.key)));
+                        // Every id read, the embedded copies' too (their cards stay as they are).
+                        let embedded = d.embedded_ids.iter().map(|(k, i)| (k, i));
+                        for (key, id) in std::iter::once(&d.card).chain(&d.children).chain(&read).map(|c| (&c.key, &c.id)).chain(embedded) {
+                            if let Ok(id) = id.parse() {
+                                self.issue_ids.insert(key.clone(), id);
+                            }
+                        }
+                        // Asked by an old key of a moved card: Jira answered under the new one,
+                        // where the detail goes; the selection and the opening follow it.
+                        let now_key = d.card.key.clone();
+                        // Jira's answer only: the cache's copy may still have it under the old key.
+                        let reopened = (!cached && self.reopening.as_ref().is_some_and(|(k, i)| *k == key && *i == d.card.id)).then(|| d.card.clone());
+                        // Only when this is the card the window had under the key (or it had none):
+                        // a late answer for an issue that left the key moves nothing.
+                        let expected = self.meant(&key).is_none_or(|c| c.same_issue(&d.card));
+                        if now_key != key && expected {
+                            self.detail_loading.remove(&key);
+                            if self.selected.as_ref() == Some(&key) {
+                                self.selected = Some(now_key.clone());
+                            }
+                            if let Some(at) = self.opened.remove(&key) {
+                                let o = self.opened.entry(now_key.clone()).or_insert(at);
+                                *o = (*o).max(at);
+                            }
+                            if self.awaited.remove(&key) {
+                                self.awaited.insert(now_key.clone());
+                            }
+                        }
+                        // The selected card's id may be news (opened by a key, or an alias, before
+                        // the window knew which issue it is): once the selection is where Jira has
+                        // the card, its comments kept apart join the editor.
+                        if self.selected.as_ref() == Some(&now_key) {
+                            self.pull_drafts(&now_key, &d.card.id);
+                        }
+                        let kept = self.keep_detail(*d, settles, from);
+                        let _ = self.take_newer(Ok(read), Source::Jira);
+                        let _ = self.take_newer(Ok(stand_ins), Source::Cache);
+                        // Another window stored it newer meanwhile: shown, after this reading
+                        // settled our change (the change is settled by its own refetch).
+                        let _ = self.take_newer(Ok(card.into_iter().collect()), Source::Cache);
+                        // The truth after a change (whichever body was kept): a status menu open
+                        // on the card asks again about where it is now.
+                        if settles.is_some() && selected && self.menu == Some(Menu::Status) {
+                            self.settle_status_menu(&key, true);
+                        }
+                        if let Some(issue) = reopened {
+                            self.reopening = None;
+                            // Selected only where the window now shows that issue: never back into
+                            // the other one's place.
+                            if self.card(&now_key).is_some_and(|c| c.same_issue(&issue)) {
+                                self.select(&now_key, true, tx);
+                            } else {
+                                self.toast(format!("Não deu para abrir o card que estava em {key}."), true);
+                            }
+                            return;
+                        }
+                        if !kept {
+                            return;
+                        }
+                        if first {
+                            tx.instant(); // first paint of the selected card: no fade-in from nothing
+                        }
+                        self.seen_arrived(&now_key);
+                    }
+                    Err(e) => {
+                        // The card after a change, unknown: asked again with the next refresh. A change
+                        // still pending stays on top meanwhile (confirmed, it holds nothing back).
+                        let was = self.unconfirmed(&key);
+                        if let Need::Refetch(id) = need {
+                            self.refetch_failed.insert(key.clone());
+                            self.refetches_failed.insert((key.clone(), id));
+                        }
+                        if matches!(need, Need::Refetch(_)) && self.selected.as_ref() == Some(&key) && self.menu == Some(Menu::Status) {
+                            self.settle_status_menu(&key, true);
+                            // Its wait just came to rest on a failed refetch: told, once.
+                            if !was && self.unconfirmed(&key) {
+                                self.tell_unconfirmed(&key);
+                            }
+                        }
+                        if self.reopening.as_ref().is_some_and(|(k, _)| *k == key) {
+                            self.reopening = None;
+                            self.toast(format!("Não deu para abrir o card que estava em {key}: {e}"), true);
+                        }
+                        self.detail_error.insert(key, e);
+                    }
+                }
+            }
+            Ev::Transitions { ref key, req, .. } | Ev::Columns { ref key, req, .. } if self.status_reqs.get(key) != Some(&req) => {}
+            Ev::Transitions { key, list, .. } => match list {
+                Ok(l) => {
+                    self.transitions.insert(key, l);
+                }
+                Err(e) => {
+                    // Only the status menu of that card waits on them; any other menu stays.
+                    if self.menu == Some(Menu::Status) && self.selected.as_deref() == Some(key.as_str()) {
+                        self.menu = None;
+                    }
+                    self.toast(e, true);
+                }
+            },
+            Ev::Columns { key, status, boards, epoch, req } => {
+                // Only about where the card is shown to be now.
+                let project = self.card(&key).filter(|c| c.status.id == status).map(|c| c.project_key.clone());
+                match project {
+                    Some(_) if epoch == self.engine.boards_epoch() => {
+                        self.boards_read.insert(key.clone(), epoch);
+                        self.boards.insert(key, boards);
+                    }
+                    // A board was found unusable while these were read: read them again, if the
+                    // menu still waits on them.
+                    Some(project) => {
+                        self.boards.remove(&key);
+                        if self.menu == Some(Menu::Status) && self.selected.as_deref() == Some(key.as_str()) {
+                            self.engine.send(Cmd::Columns { key, project, status, req });
+                        }
+                    }
+                    None => {
+                        self.boards.remove(&key);
+                    }
+                }
+            }
+            Ev::Progress { text } => self.toast(text, false),
+            Ev::Walked { key, status, issue } => {
+                if let Ok(id) = issue.parse() {
+                    self.issue_ids.insert(key.clone(), id);
+                }
+                if let Some(s) = status {
+                    self.walked.insert(key, s);
+                }
+            }
+            Ev::Seen(cards) => {
+                // The cards opened in this session, after anything on disk: on top, in their own
+                // order. The rest is what the disk has now, in its order, in place of what an
+                // earlier reading put here (a later one may have found more).
+                let mut read = Vec::new();
+                for c in cards {
+                    let (c, advanced) = self.settle(c, None, Source::Cache);
+                    if advanced {
+                        self.put_card(&c); // a newer version (another window wrote it): everywhere
+                    }
+                    read.push(c);
+                }
+                let cards = read;
+                // An issue in both (moved since it was opened here) keeps its place on top, as the
+                // disk has it.
+                let mut fresh = cards;
+                let mut seen: Vec<Card> = Vec::new();
+                for c in self.seen.iter().filter(|c| self.opened.contains_key(&c.key)) {
+                    match fresh.iter().position(|f| f.same_issue(c)) {
+                        Some(i) => seen.push(fresh.remove(i)),
+                        None => seen.push(c.clone()),
+                    }
+                }
+                let fresh: Vec<Card> = fresh.into_iter().filter(|c| !seen.iter().any(|x| x.same_issue(c) || x.key == c.key)).collect();
+                seen.extend(fresh);
+                seen.truncate(30);
+                self.seen = seen;
+                self.seen_to_list();
+            }
+            Ev::FiltersNotSaved { account } => {
+                self.closing = false; // stay open so the failure is seen
+                let text = if account == self.filters_account {
+                    "Não deu para guardar os filtros. Eles valem nesta janela, mas não serão lembrados."
+                } else {
+                    "Não deu para guardar a última mudança de filtros da conta anterior."
+                };
+                self.warn_lost(text, false);
+            }
+            Ev::FiltersLoaded { account, saved } => self.filters_loaded(account, saved),
+            Ev::Changed { key, change, what, result } => {
+                // A walk ("Avançar até") made no change shown here: its result leaves alone any
+                // earlier one still pending, which the refetch below settles.
+                let walked = change == Change::Card && self.advancing.remove(&key);
+                // The number of the walk's refetch: that of the status it read, else a new one.
+                let mut walk_id = None;
+                if change == Change::Card {
+                    // Moved, or maybe (a walk may stop midway): lists ask Jira for it as it is.
+                    self.search_stale |= self.current != "search";
+                    self.changed.retain(|(k, _)| *k != key);
+                    self.changed.push((key.clone(), time::now()));
+                    if self.issue_id(&key).is_none() {
+                        self.changed_unknown.insert(key.clone());
+                    }
+                    // Its status menu, reopened while this went on, with options shown: closed, not
+                    // emptied under the keyboard (focus would fall to a neighbouring option). One
+                    // reopened during a walk shows none: it waits, and asks once the refetch below
+                    // shows where the card is (see `Ev::Detail`).
+                    if self.menu == Some(Menu::Status) && self.selected.as_deref() == Some(key.as_str()) && self.offers(&key) {
+                        self.menu = None;
+                    }
+                    self.forget_status(&key);
+                    // A status menu still waiting asks again once the refetch below shows where
+                    // the card really is (see `Ev::Detail`).
+                }
+                match change {
+                    Change::Comment => {
+                        // Only the text sent goes: one typed (or kept) since stays.
+                        if let Some((slot, body)) = self.sending.remove(&key)
+                            && result.is_ok()
+                        {
+                            for k in [&slot, &key] {
+                                if self.drafts.get(k).is_some_and(|d| d.trim() == body) {
+                                    self.drafts.remove(k);
+                                }
+                            }
+                            let open = self.selected.as_ref().is_some_and(|k| *k == key || self.draft_slot(k) == slot);
+                            if open && self.composer.text.trim() == body {
+                                self.composer = TextEdit::new("");
+                            }
+                        }
+                    }
+                    Change::Card if walked => {
+                        // A walk that read the status from Jira (or had a move accepted): an earlier
+                        // status change of ours says nothing anymore, that status shows; the rest
+                        // stays on top until the refetch below. One that read nothing leaves all.
+                        // That status goes on top like a change of ours Jira confirmed: shown
+                        // everywhere until the refetch below (sent for it) answers.
+                        if let Some(status) = self.walked.remove(&key) {
+                            let prior = self.pending.remove(&key).and_then(|p| Box::new(p).without_status());
+                            if let Some(mut base) = self.known.get(&key).or_else(|| self.card(&key)).cloned() {
+                                base.status = status.clone(); // fresher than any reading here
+                                self.change_seq += 1;
+                                let mut p = Pending { before: base.clone(), field: Field::Status(status), shown: base.clone(), confirmed: true, id: self.change_seq, prior };
+                                p.shown = p.over(&base);
+                                self.put_card(&p.shown);
+                                self.pending.insert(key.clone(), p);
+                                walk_id = Some(self.change_seq);
+                            }
+                        }
+                    }
+                    Change::Card => match (&result, self.pending.get_mut(&key)) {
+                        (Ok(()), Some(p)) => p.confirmed = true, // shown until the refetch below lands
+                        (Err(_), Some(_)) => {
+                            // Didn't happen: back to the confirmed change it was made on top of, if one
+                            // is still settling; else the card as Jira has it (as it was, or newer).
+                            if let Some(p) = self.pending.remove(&key) {
+                                match p.prior {
+                                    Some(mut prior) => {
+                                        if let Some(k) = self.known.get(&key) {
+                                            prior.shown = prior.over(k);
+                                        }
+                                        self.put_card(&prior.shown);
+                                        self.pending.insert(key.clone(), *prior);
+                                    }
+                                    None => {
+                                        let c = self.known.get(&key).filter(|k| k.updated_ms >= p.before.updated_ms).cloned().unwrap_or(p.before);
+                                        self.put_card(&c);
+                                    }
+                                }
+                            }
+                        }
+                        (_, None) => {}
+                    },
+                }
+                match result {
+                    Ok(()) => self.toast(what, false),
+                    Err(e) => self.toast(e, true),
+                }
+                // The truth after any change: refetch the card and the open list. Only a card
+                // change's own refetch may settle it (0 numbers no change).
+                let change = if change == Change::Card { self.pending.get(&key).map_or(0, |p| p.id) } else { 0 };
+                if walked {
+                    // Read nothing: a number of its own, the refetch for the change under it sent
+                    // too, as before.
+                    let id = walk_id.unwrap_or_else(|| {
+                        self.change_seq += 1;
+                        self.change_seq
+                    });
+                    self.walk_unsettled.insert(key.clone(), id);
+                    if id != change {
+                        self.ask_detail(key.clone(), Need::Refetch(id));
+                    }
+                }
+                self.ask_detail(key, Need::Refetch(change));
+                self.refresh();
+            }
+            Ev::Local { seq, cards } => {
+                // The cache may hold newer versions than the window (another window wrote them).
+                let _ = self.take_newer(Ok(cards.clone()), Source::Cache);
+                let Some(p) = self.palette.as_mut().filter(|p| p.seq == seq) else { return };
+                p.local = cards;
+                p.local_seq = seq;
+                if std::mem::take(&mut p.choose) {
+                    let sel = p.sel;
+                    self.palette_choose(sel, tx);
+                }
+            }
+            Ev::Remote { seq, cards } => {
+                // Full readings, cached as the lists' are: newer versions go everywhere.
+                let cards = self.take_newer(cards, Source::Jira);
+                if let Some(p) = self.palette.as_mut().filter(|p| p.seq == seq) {
+                    match cards {
+                        Ok(c) => p.remote = c,
+                        Err(e) => p.remote_error = Some(e),
+                    }
+                    p.remote_pending = false;
+                }
+            }
+            Ev::Jql { seq, cards } => {
+                if seq != self.jql_seq {
+                    let _ = self.take_newer(cards, Source::Jira);
+                    return;
+                }
+                let (cards, fresh) = self.settle_all(cards, Source::Jira);
+                let failed = cards.is_err();
+                // As a failure toast too: announced in turn, even with the filter menu open.
+                if let (Err(e), true) = (&cards, self.current == "search") {
+                    self.toast(format!("Não deu para buscar: {e}"), true);
+                }
+                let l = self.lists.entry("search".into()).or_default();
+                l.loading = false;
+                match cards {
+                    Ok(c) => {
+                        l.cards = c;
+                        l.error = None;
+                    }
+                    Err(e) => l.error = Some(e),
+                }
+                l.fetched_ms = time::now_ms();
+                let moved = fresh.iter().fold(false, |moved, c| self.spread(c) | moved);
+                if self.current != "search" && moved {
+                    self.rebuild_rows();
+                }
+                if self.current == "search" {
+                    self.rebuild_rows();
+                    // A refresh keeps the card selected if it's still there; a failure, whatever.
+                    let keys = self.visible_keys();
+                    if !failed
+                        && !self.selected.as_ref().is_some_and(|k| keys.contains(k))
+                        && let Some(k) = keys.first().cloned()
+                    {
+                        self.select(&k, false, tx);
+                    }
+                }
+            }
+            Ev::External(msg) => match msg {
+                Message::Open(key) if self.booted => self.open_key(&key, tx),
+                Message::Open(key) => self.pending_open = Some(key),
+                Message::Search(q) if self.signin.is_none() => self.open_palette(&q),
+                Message::Search(_) | Message::Focus => {}
+            },
+            Ev::SignedIn(result) => match result {
+                Ok((cfg, me)) => {
+                    tx.instant();
+                    self.reset_account();
+                    if let Some((_, _, c)) = self.held_capture.take().filter(|(site, account, _)| *site == cfg.base_url() && *account == me.account_id) {
+                        self.capture = Some(c.resumed());
+                    }
+                    self.cfg = Some(cfg);
+                    self.me = Some(me);
+                    self.load_filters();
+                    self.signin = None;
+                    self.engine.send(Cmd::Boot);
+                }
+                Err(e) => {
+                    if let Some(s) = self.signin.as_mut() {
+                        s.busy = false;
+                        s.error = Some(e);
+                    }
+                }
+            },
+            Ev::SignedOut(result) => {
+                self.signing_out = self.signing_out.saturating_sub(1);
+                if result.is_err() {
+                    self.closing = false; // stay open so the failure is seen
+                }
+                if let (Err(e), Some(s)) = (result, self.signin.as_mut()) {
+                    s.error = Some(e);
+                }
+            }
+        }
+    }
+}
+
+/// A comment kept apart (`kept`) ahead of what's `typed` in the editor.
+fn joined(kept: String, typed: &str) -> String {
+    let typed = typed.trim();
+    if typed.is_empty() { kept } else { format!("{kept}\n\n{typed}") }
+}

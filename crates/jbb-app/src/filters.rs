@@ -1,0 +1,731 @@
+//! Narrowing the open list by type, status, assignee, priority and project. Each list keeps its
+//! own choice, remembered per account across runs in an owner-only file (see [`load`], [`save`]).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io;
+use std::path::PathBuf;
+
+use jbb_core::config;
+use jbb_core::model::Card;
+use serde::{Deserialize, Serialize};
+
+/// What a list can be narrowed by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum Dim {
+    Kind,
+    Status,
+    Assignee,
+    Priority,
+    Project,
+}
+
+impl Dim {
+    pub const ALL: [Dim; 5] = [Dim::Status, Dim::Kind, Dim::Assignee, Dim::Priority, Dim::Project];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Dim::Kind => "Tipo",
+            Dim::Status => "Status",
+            Dim::Assignee => "Responsável",
+            Dim::Priority => "Prioridade",
+            Dim::Project => "Projeto",
+        }
+    }
+
+    /// The card's value for this dimension: Jira's id, which survives renames, or the name for
+    /// a card cached before ids were kept. "None" (no assignee, no priority) is the empty id.
+    pub fn key(self, c: &Card) -> Key {
+        let or = |id: &str, name: &str| if id.is_empty() { Key::Name(name.to_owned()) } else { Key::Id(id.to_owned()) };
+        match self {
+            Dim::Kind => or(&c.kind.id, &c.kind.name),
+            Dim::Status => or(&c.status.id, &c.status.name),
+            Dim::Assignee => Key::Id(c.assignee.as_ref().map_or_else(String::new, |u| u.account_id.clone())),
+            Dim::Priority => c.priority.as_deref().map_or_else(|| Key::Id(String::new()), |p| or(&c.priority_id, p)),
+            Dim::Project => or(&c.project_id, &c.project_key),
+        }
+    }
+
+    /// What the first version stored for the card (the name, the project key), still accepted.
+    fn name(self, c: &Card) -> Option<String> {
+        match self {
+            Dim::Kind => Some(c.kind.name.clone()),
+            Dim::Status => Some(c.status.name.clone()),
+            Dim::Assignee => None,
+            Dim::Priority => c.priority.clone(),
+            Dim::Project => Some(c.project_key.clone()),
+        }
+    }
+
+    /// How the card's value reads in the menu and on a chip.
+    pub fn display(self, c: &Card) -> String {
+        match self {
+            Dim::Kind => c.kind.name.clone(),
+            Dim::Status => c.status.name.clone(),
+            Dim::Assignee => c.assignee.as_ref().map_or_else(|| empty_label(self), |u| u.name.clone()),
+            Dim::Priority => c.priority.clone().unwrap_or_else(|| empty_label(self)),
+            Dim::Project if !c.project_name.is_empty() => format!("{} · {}", c.project_key, c.project_name),
+            Dim::Project => c.project_key.clone(),
+        }
+    }
+}
+
+/// A value of a dimension: Jira's id, or (older cards and filters) the name.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Key {
+    Id(String),
+    Name(String),
+}
+
+impl Key {
+    fn raw(&self) -> &str {
+        match self {
+            Key::Id(s) | Key::Name(s) => s,
+        }
+    }
+}
+
+impl std::fmt::Display for Key {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Key::Id(s) => write!(f, "id-{s}"),
+            Key::Name(s) => write!(f, "nome-{s}"),
+        }
+    }
+}
+
+/// One dimension's choice: ids, kept apart from names the first version stored (or picked on a
+/// card cached without its id), so an id never matches a name that happens to look like it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Chosen {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    ids: BTreeMap<String, Picked>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    names: BTreeSet<String>,
+}
+
+/// A chosen id: how it read when chosen (shown while no card of the list has it), and the name
+/// its cards went by, which a card cached without the id is matched on.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Picked {
+    label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+}
+
+impl Chosen {
+    fn is_empty(&self) -> bool {
+        self.ids.is_empty() && self.names.is_empty()
+    }
+
+    fn matches(&self, d: Dim, c: &Card) -> bool {
+        let by_name = d.name(c).is_some_and(|n| self.names.contains(&n));
+        match d.key(c) {
+            Key::Id(id) => self.ids.contains_key(&id) || by_name,
+            // A card cached without its id: by name, or by the name a chosen id's cards went by.
+            Key::Name(n) => by_name || self.ids.values().any(|p| p.name.as_ref() == Some(&n)),
+        }
+    }
+}
+
+/// The values chosen per dimension. A card shows when, for every dimension with a choice, its
+/// value is one of the chosen; an empty choice never stays in the map.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "BTreeMap<Dim, Stored>")]
+pub struct Filters(BTreeMap<Dim, Chosen>);
+
+/// One dimension's choice on disk: as now, or the bare set of names the first version wrote.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Stored {
+    Bare(BTreeSet<String>),
+    Now(Chosen),
+}
+
+impl From<BTreeMap<Dim, Stored>> for Filters {
+    fn from(m: BTreeMap<Dim, Stored>) -> Self {
+        let chosen = m.into_iter().map(|(d, s)| match s {
+            Stored::Now(c) => (d, c),
+            // The first version stored the assignee's account id, and "" for none.
+            Stored::Bare(v) if matches!(d, Dim::Assignee) => {
+                let ids = v.into_iter().map(|v| (v.clone(), Picked { label: if v.is_empty() { empty_label(d) } else { v }, name: None })).collect();
+                (d, Chosen { ids, names: BTreeSet::new() })
+            }
+            Stored::Bare(v) if matches!(d, Dim::Priority) && v.contains("") => {
+                let mut names = v;
+                names.remove("");
+                (d, Chosen { ids: BTreeMap::from([(String::new(), Picked { label: empty_label(d), name: None })]), names })
+            }
+            Stored::Bare(names) => (d, Chosen { ids: BTreeMap::new(), names }),
+        });
+        Self(chosen.filter(|(_, c)| !c.is_empty()).collect())
+    }
+}
+
+impl Filters {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Whether anything is chosen on `d`.
+    pub fn narrows(&self, d: Dim) -> bool {
+        self.0.contains_key(&d)
+    }
+
+    /// Checks `c` if it isn't, else unchecks it, under every form it was stored as.
+    #[cfg(test)]
+    pub fn toggle(&mut self, d: Dim, c: &Choice) {
+        let e = self.toggle_edit(d, c);
+        self.apply(&e);
+    }
+
+    /// The edit of checking or unchecking `c`, spelled out as the exact ids and names it drops or
+    /// adds here, so the file (which another window may have changed) gets just that.
+    pub fn toggle_edit(&self, d: Dim, c: &Choice) -> Edit {
+        let mut drop = Chosen::default();
+        let mut add = Chosen::default();
+        let set = self.0.get(&d);
+        let picked = |id: &str| set.and_then(|s| s.ids.get(id)).cloned().unwrap_or_default();
+        match (&c.key, c.checked) {
+            (Key::Id(id), true) => {
+                drop.ids.insert(id.clone(), picked(id));
+            }
+            // A name option stands for the name only: a card it lists that goes by a chosen id's
+            // old name is listed under that id instead (see `choices`).
+            (Key::Name(n), true) => {
+                drop.names.insert(n.clone());
+            }
+            (Key::Id(id), false) => {
+                add.ids.insert(id.clone(), Picked { label: c.label.clone(), name: c.name.clone() });
+            }
+            (Key::Name(n), false) => {
+                add.names.insert(n.clone());
+            }
+        }
+        // Only what this window has chosen: the file may hold the same name or id chosen in
+        // another window, which this click never touched.
+        let has = set.cloned().unwrap_or_default();
+        drop.ids.retain(|id, _| has.ids.contains_key(id));
+        drop.names.retain(|n| has.names.contains(n));
+        Edit::Change { dim: d, drop, add }
+    }
+
+    /// Applies one change.
+    pub fn apply(&mut self, e: &Edit) {
+        match e {
+            Edit::Change { dim, drop, add } => {
+                let set = self.0.entry(*dim).or_default();
+                set.ids.retain(|id, _| !drop.ids.contains_key(id));
+                set.names.retain(|n| !drop.names.contains(n));
+                set.ids.extend(add.ids.iter().map(|(id, p)| (id.clone(), p.clone())));
+                set.names.extend(add.names.iter().cloned());
+            }
+            Edit::Clear(d) => {
+                self.0.remove(d);
+            }
+            Edit::ClearAll => self.0.clear(),
+        }
+        self.0.retain(|_, set| !set.is_empty());
+    }
+
+    pub fn matches(&self, c: &Card) -> bool {
+        self.0.iter().all(|(d, set)| set.matches(*d, c))
+    }
+
+    /// Dimensions with a choice, in menu order.
+    pub fn dims(&self) -> impl Iterator<Item = Dim> + '_ {
+        Dim::ALL.into_iter().filter(|d| self.0.contains_key(d))
+    }
+}
+
+/// Every list's filters for one account, keyed by view id: what's saved between runs.
+pub type Saved = HashMap<String, Filters>;
+
+/// One change to a list's filters. Applied to what the window shows and, under the account's
+/// lock, to what the file has then: another window's change to the same list stays unless this one
+/// undoes that very choice.
+#[derive(Clone, Debug)]
+pub enum Edit {
+    /// Drops these ids and names (the `Picked` of a dropped id is ignored), then adds those.
+    Change { dim: Dim, drop: Chosen, add: Chosen },
+    /// Drops every choice on a dimension.
+    Clear(Dim),
+    ClearAll,
+}
+
+/// One choice in the menu: the value, how it reads, how many cards of the list have it, whether
+/// it's checked (under any form), and the older name its cards go by.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Choice {
+    pub key: Key,
+    pub label: String,
+    pub count: usize,
+    pub checked: bool,
+    name: Option<String>,
+    /// The project of the first card with it: tells apart two statuses or types of one name.
+    project: String,
+}
+
+/// The values `d` takes in `cards`, most common first, plus any chosen value no card has now (so
+/// it can still be unchecked). Labels that would read the same get told apart.
+pub fn choices(cards: &[Card], d: Dim, f: &Filters) -> Vec<Choice> {
+    let chosen = f.0.get(&d);
+    let mut by: BTreeMap<Key, Choice> = BTreeMap::new();
+    // The chosen ids whose cards went by name `n`.
+    let aliases = |s: &Chosen, n: &str| -> Vec<(Key, String)> { s.ids.iter().filter(|(_, p)| p.name.as_deref() == Some(n)).map(|(id, p)| (Key::Id(id.clone()), p.label.clone())).collect() };
+    let mut add = |key: Key, label: String, c: &Card| {
+        // What the option edits: its own id or name, never a match through another.
+        let checked = chosen.is_some_and(|s| match &key {
+            Key::Id(id) => s.ids.contains_key(id),
+            Key::Name(n) => s.names.contains(n),
+        });
+        let choice = by.entry(key.clone()).or_insert_with(|| Choice { key, label, count: 0, checked, name: d.name(c), project: c.project_key.clone() });
+        choice.count += 1;
+    };
+    // Each card under every chosen option that lets it through (its id; its name, chosen as such
+    // by the first version; for a card cached without ids, each chosen id whose cards went by its
+    // name: which one it has, it can't tell), else under its own value. Those last ones come after
+    // the cards that do have the id, which name the option as Jira has it now.
+    let mut by_old_name = Vec::new();
+    for c in cards {
+        let own = d.key(c);
+        let mut under = Vec::new();
+        let mut aliased = false;
+        if let Some(s) = chosen {
+            match &own {
+                Key::Id(id) if s.ids.contains_key(id) => under.push(own.clone()),
+                Key::Id(_) => {}
+                Key::Name(n) => {
+                    let a = aliases(s, n);
+                    aliased = !a.is_empty();
+                    by_old_name.extend(a.into_iter().map(|(k, l)| (k, l, c)));
+                }
+            }
+            if let Some(n) = d.name(c).filter(|n| s.names.contains(n)) {
+                under.push(Key::Name(n));
+            }
+        }
+        if under.is_empty() && !aliased {
+            under.push(own);
+        }
+        for key in under {
+            add(key, d.display(c), c);
+        }
+    }
+    for (key, label, c) in by_old_name {
+        add(key, label, c);
+    }
+    let mut orphans = Vec::new();
+    if let Some(s) = chosen {
+        for (id, p) in &s.ids {
+            if !by.contains_key(&Key::Id(id.clone())) {
+                orphans.push(Choice { key: Key::Id(id.clone()), label: p.label.clone(), count: 0, checked: true, name: p.name.clone(), project: String::new() });
+            }
+        }
+        for n in &s.names {
+            let shown = by.values().any(|c| c.name.as_ref() == Some(n) || c.key == Key::Name(n.clone()));
+            if !shown {
+                orphans.push(Choice { key: Key::Name(n.clone()), label: n.clone(), count: 0, checked: true, name: None, project: String::new() });
+            }
+        }
+    }
+    let mut out: Vec<Choice> = by.into_values().chain(orphans).collect();
+    disambiguate(d, &mut out);
+    out.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.label.to_lowercase().cmp(&b.label.to_lowercase())));
+    out
+}
+
+/// Labels that read the same get a tag, longer each round until none do: their project (two
+/// statuses or types of one name, as team-managed projects have), else the end of the id (two
+/// people of one name), else the whole id.
+fn disambiguate(d: Dim, out: &mut [Choice]) {
+    let base: Vec<String> = out.iter().map(|c| c.label.clone()).collect();
+    let tail = |v: &str, n: usize| v.chars().rev().take(n).collect::<Vec<_>>().into_iter().rev().collect::<String>();
+    for round in 0..3 {
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        for c in out.iter() {
+            *seen.entry(c.label.to_lowercase()).or_default() += 1;
+        }
+        let mut clash = false;
+        for (c, b) in out.iter_mut().zip(&base) {
+            if seen[&c.label.to_lowercase()] < 2 {
+                continue;
+            }
+            clash = true;
+            let raw = c.key.raw();
+            let tag = match round {
+                0 if d != Dim::Assignee && !c.project.is_empty() => c.project.clone(),
+                0 => format!("…{}", tail(raw, 6)),
+                1 => format!("…{}", tail(raw, 12)),
+                _ => raw.to_owned(),
+            };
+            // Up front, where a label cut short still shows it.
+            c.label = format!("{tag} · {b}");
+        }
+        if !clash {
+            return;
+        }
+    }
+    // Still the same somewhere (a tag that reads like another's label): number the repeats,
+    // in key order, so each reads apart and keeps its number while the list stays the same.
+    let mut order: Vec<usize> = (0..out.len()).collect();
+    order.sort_by(|&a, &b| out[a].key.cmp(&out[b].key));
+    let mut taken: BTreeSet<String> = BTreeSet::new();
+    for i in order {
+        let label = out[i].label.clone();
+        let mut n = 1;
+        while !taken.insert(out[i].label.to_lowercase()) {
+            n += 1;
+            out[i].label = format!("({n}) {label}");
+        }
+    }
+}
+
+fn empty_label(d: Dim) -> String {
+    match d {
+        Dim::Assignee => "Sem responsável".to_owned(),
+        Dim::Priority => "Sem prioridade".to_owned(),
+        _ => "(vazio)".to_owned(),
+    }
+}
+
+/// "Status: Em andamento, A fazer" for a chip, naming values as the list's cards do.
+pub fn summary(cards: &[Card], d: Dim, f: &Filters) -> String {
+    let names: Vec<String> = choices(cards, d, f).into_iter().filter(|c| c.checked).map(|c| c.label).collect();
+    format!("{}: {}", d.label(), names.join(", "))
+}
+
+// ---------------------------------------------------------------------------------------------
+// On disk: `<config>/filters/<account slug>.json`, owner-only.
+
+/// The filters folder, created owner-only (with the config folder) if needed.
+fn folder() -> io::Result<PathBuf> {
+    let base = config::dir()?;
+    config::private_dir(&base)?;
+    let dir = base.join("filters");
+    config::private_dir(&dir)?;
+    Ok(dir)
+}
+
+/// The account's saved filters. A file not there yet reads as none (or as what the first version
+/// kept in Rune's `prefs.json`); any other failure is an error, and the file stays as it is.
+pub fn load(slug: &str) -> io::Result<Saved> {
+    match config::read_private(&folder()?.join(format!("{slug}.json"))) {
+        Ok(raw) => serde_json::from_str(&raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => first_version(slug),
+        Err(e) => Err(e),
+    }
+}
+
+/// What the first version saved under `list_filters.<slug>` in `prefs.json`: none when there's
+/// no such file or key, an error when it can't be read or makes no sense.
+fn first_version(slug: &str) -> io::Result<Saved> {
+    let raw = match config::read_private(&config::dir()?.join("prefs.json")) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Saved::new()),
+        Err(e) => return Err(e),
+    };
+    let bad = |e: serde_json::Error| io::Error::new(io::ErrorKind::InvalidData, format!("prefs.json: {e}"));
+    let mut all: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&raw).map_err(bad)?;
+    all.remove(&format!("list_filters.{slug}")).map_or_else(|| Ok(Saved::new()), |v| serde_json::from_value(v).map_err(bad))
+}
+
+/// Saves change `e` to the filters of list `view`, applied to what the file has now: another
+/// window may have changed this list or others. Holds the account's lock throughout, so two
+/// windows never lose each other's change, and fails rather than replace a file it can't read.
+pub fn save(slug: &str, view: &str, e: &Edit) -> io::Result<()> {
+    let dir = folder()?;
+    let _lock = config::lock_private(&dir.join(format!(".{slug}.lock")))?;
+    let mut all = load(slug)?;
+    let mut f = all.remove(view).unwrap_or_default();
+    f.apply(e);
+    if !f.is_empty() {
+        all.insert(view.to_owned(), f);
+    }
+    let body = serde_json::to_vec_pretty(&all).map_err(io::Error::other)?;
+    config::write_private(&dir.join(format!("{slug}.json")), &body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jbb_core::model::{Category, IssueType, Status, User};
+
+    fn card(key: &str, status: (&str, &str), who: Option<(&str, &str)>, priority: Option<(&str, &str)>) -> Card {
+        Card {
+            key: key.into(),
+        id: String::new(),
+            summary: String::new(),
+            status: Status { id: status.0.into(), name: status.1.into(), category: Category::ToDo },
+            kind: IssueType { id: "10002".into(), name: "Tarefa".into(), subtask: false, level: 0 },
+            priority: priority.map(|p| p.1.into()),
+            priority_id: priority.map_or_else(String::new, |p| p.0.into()),
+            assignee: who.map(|(id, name)| User { account_id: id.into(), name: name.into() }),
+            reporter: None,
+            project_key: "PAG".into(),
+            project_id: "10010".into(),
+            project_name: "Pagamentos".into(),
+            parent: None,
+            labels: Vec::new(),
+            created_ms: 0,
+            updated_ms: 0,
+        }
+    }
+
+    fn pick(cards: &[Card], d: Dim, f: &mut Filters, label: &str) {
+        let c = choices(cards, d, f).into_iter().find(|c| c.label == label).expect("choice");
+        f.toggle(d, &c);
+    }
+
+    #[test]
+    fn or_within_a_dimension_and_across_them() {
+        let a = card("PAG-1", ("1", "A fazer"), Some(("u1", "Caio Moreira")), Some(("2", "Alta")));
+        let b = card("PAG-2", ("4", "Em revisão"), None, None);
+        let c = card("PAG-3", ("1", "A fazer"), None, Some(("2", "Alta")));
+        let all = [a.clone(), b.clone(), c.clone()];
+        let mut f = Filters::default();
+        assert!(f.matches(&a) && f.matches(&b));
+        pick(&all, Dim::Status, &mut f, "A fazer");
+        pick(&all, Dim::Status, &mut f, "Em revisão");
+        assert!(f.matches(&a) && f.matches(&b) && f.matches(&c));
+        pick(&all, Dim::Assignee, &mut f, "Sem responsável");
+        assert!(!f.matches(&a) && f.matches(&b) && f.matches(&c));
+        pick(&all, Dim::Priority, &mut f, "Alta");
+        assert!(!f.matches(&b) && f.matches(&c));
+    }
+
+    #[test]
+    fn a_renamed_status_still_matches_and_old_names_are_accepted() {
+        let before = [card("PAG-1", ("1", "A fazer"), None, None), card("PAG-2", ("3", "Feito"), None, None)];
+        let mut f = Filters::default();
+        pick(&before, Dim::Status, &mut f, "A fazer");
+        let renamed = card("PAG-1", ("1", "Backlog"), None, None);
+        assert!(f.matches(&renamed));
+        // The first version stored names; they still match, show as checked and uncheck.
+        let old: Filters = serde_json::from_str(r#"{"Status":["A fazer"]}"#).expect("parses");
+        assert!(old.matches(&before[0]) && !old.matches(&before[1]));
+        let mut old = old;
+        let c = choices(&before, Dim::Status, &old).into_iter().find(|c| c.key == Key::Name("A fazer".into())).expect("choice");
+        assert!(c.checked);
+        old.toggle(Dim::Status, &c);
+        assert!(old.is_empty());
+    }
+
+    #[test]
+    fn a_name_saved_as_such_counts_only_the_cards_it_lets_through() {
+        // "Abertos aqui": one card cached under the old name, one read since, renamed; one id.
+        let cards = [card("PAG-1", ("1", "A fazer"), None, None), card("PAG-2", ("1", "Backlog"), None, None)];
+        let old: Filters = serde_json::from_str(r#"{"Status":["A fazer"]}"#).expect("parses");
+        let all = choices(&cards, Dim::Status, &old);
+        let named = all.iter().find(|c| c.key == Key::Name("A fazer".into())).expect("by name");
+        assert_eq!((named.count, named.checked), (1, true));
+        let by_id = all.iter().find(|c| c.key == Key::Id("1".into())).expect("by id");
+        assert_eq!((by_id.count, by_id.checked), (1, false));
+    }
+
+    #[test]
+    fn unchecking_drops_only_what_this_window_chose() {
+        let fresh = card("PAG-1", ("4", "Em revisão"), None, None);
+        let mut shown = Filters::default();
+        pick(std::slice::from_ref(&fresh), Dim::Status, &mut shown, "Em revisão");
+        // Another window, with a card cached without ids, chose the same status by its name.
+        let mut file = shown.clone();
+        pick(&[card("PAG-9", ("", "Em revisão"), None, None)], Dim::Status, &mut file, "Em revisão");
+        let c = choices(std::slice::from_ref(&fresh), Dim::Status, &shown).remove(0);
+        let e = shown.toggle_edit(Dim::Status, &c);
+        shown.apply(&e);
+        file.apply(&e);
+        assert!(shown.is_empty());
+        assert!(file.matches(&card("PAG-9", ("", "Em revisão"), None, None)), "the other window's name stays");
+    }
+
+    #[test]
+    fn an_id_never_matches_a_name_that_looks_like_it() {
+        // Status id 10000 is "A fazer"; another status is literally named "10000".
+        let by_id = card("PAG-1", ("10000", "A fazer"), None, None);
+        let by_name = card("PAG-2", ("20000", "10000"), None, None);
+        let mut f = Filters::default();
+        pick(&[by_id.clone(), by_name.clone()], Dim::Status, &mut f, "A fazer");
+        assert!(f.matches(&by_id) && !f.matches(&by_name));
+        let checked: Vec<String> = choices(&[by_id, by_name], Dim::Status, &f).into_iter().filter(|c| c.checked).map(|c| c.label).collect();
+        assert_eq!(checked, ["A fazer"]);
+    }
+
+    #[test]
+    fn names_the_first_version_saved_still_match_by_name() {
+        let f: Filters = serde_json::from_str(r#"{"Status":["A fazer"],"Assignee":["u1"],"Priority":[""]}"#).expect("parses");
+        assert!(f.matches(&card("PAG-1", ("1", "A fazer"), Some(("u1", "Caio Moreira")), None)));
+        assert!(!f.matches(&card("PAG-1", ("1", "Backlog"), Some(("u1", "Caio Moreira")), None)), "a name, not an id");
+    }
+
+    #[test]
+    fn a_card_cached_without_its_id_still_matches_the_chosen_one() {
+        let fresh = card("PAG-1", ("1", "A fazer"), None, None);
+        let mut f = Filters::default();
+        pick(std::slice::from_ref(&fresh), Dim::Status, &mut f, "A fazer");
+        assert!(f.matches(&card("PAG-2", ("", "A fazer"), None, None)));
+        assert!(!f.matches(&card("PAG-3", ("", "Feito"), None, None)));
+    }
+
+    #[test]
+    fn unchecking_the_last_value_drops_the_dimension() {
+        let cards = [card("PAG-1", ("1", "A fazer"), None, None)];
+        let mut f = Filters::default();
+        pick(&cards, Dim::Kind, &mut f, "Tarefa");
+        pick(&cards, Dim::Kind, &mut f, "Tarefa");
+        assert!(f.is_empty());
+        assert_eq!(f, Filters::default());
+    }
+
+    #[test]
+    fn choices_count_values_and_keep_chosen_ones_no_card_has() {
+        let cards = [card("PAG-1", ("1", "A fazer"), Some(("u1", "Caio Moreira")), None), card("PAG-2", ("1", "A fazer"), None, None), card("PAG-3", ("3", "Feito"), None, None)];
+        let gone = [card("PAG-9", ("7", "Bloqueado"), None, None)];
+        let mut f = Filters::default();
+        pick(&gone, Dim::Status, &mut f, "Bloqueado");
+        let s = choices(&cards, Dim::Status, &f);
+        assert_eq!(s.iter().map(|c| (c.label.as_str(), c.count, c.checked)).collect::<Vec<_>>(), [("A fazer", 2, false), ("Feito", 1, false), ("Bloqueado", 0, true)]);
+        let who = choices(&cards, Dim::Assignee, &f);
+        assert_eq!((&who[0].key, who[0].label.as_str(), who[0].count), (&Key::Id(String::new()), "Sem responsável", 2));
+        assert_eq!(who[1].label, "Caio Moreira");
+        pick(&cards, Dim::Status, &mut f, "A fazer");
+        assert_eq!(summary(&cards, Dim::Status, &f), "Status: A fazer, Bloqueado");
+    }
+
+    #[test]
+    fn people_and_statuses_of_one_name_are_told_apart() {
+        let mut other = card("OPS-1", ("91", "A fazer"), Some(("acc-222222", "Caio Moreira")), None);
+        other.project_key = "OPS".into();
+        let cards = [card("PAG-1", ("1", "A fazer"), Some(("acc-111111", "Caio Moreira")), None), other];
+        let who: Vec<String> = choices(&cards, Dim::Assignee, &Filters::default()).into_iter().map(|c| c.label).collect();
+        assert_eq!(who, ["…111111 · Caio Moreira", "…222222 · Caio Moreira"]);
+        let status: Vec<String> = choices(&cards, Dim::Status, &Filters::default()).into_iter().map(|c| c.label).collect();
+        assert_eq!(status, ["OPS · A fazer", "PAG · A fazer"]);
+        // Same name and same end of id: the tag grows until they differ.
+        let a = card("PAG-1", ("1", "A fazer"), Some(("x-aaaa-123456", "Caio Moreira")), None);
+        let b = card("PAG-2", ("1", "A fazer"), Some(("x-bbbb-123456", "Caio Moreira")), None);
+        let who: Vec<String> = choices(&[a, b], Dim::Assignee, &Filters::default()).into_iter().map(|c| c.label).collect();
+        assert_eq!(who, ["…-aaaa-123456 · Caio Moreira", "…-bbbb-123456 · Caio Moreira"]);
+        // A tag that reads like another's label still ends up apart.
+        let x = card("PAG-1", ("1", "A fazer"), Some(("a-123456789012", "Caio")), None);
+        let y = card("PAG-2", ("1", "A fazer"), Some(("b-123456789012", "Caio")), None);
+        let z = card("PAG-3", ("1", "A fazer"), Some(("c", "a-123456789012 · Caio")), None);
+        let labels: Vec<String> = choices(&[x, y, z], Dim::Assignee, &Filters::default()).into_iter().map(|c| c.label.to_lowercase()).collect();
+        let unique: BTreeSet<&String> = labels.iter().collect();
+        assert_eq!(unique.len(), labels.len(), "{labels:?}");
+    }
+
+    #[test]
+    fn a_card_cached_without_ids_is_listed_under_the_id_its_name_points_to() {
+        let a = card("PAG-1", ("4", "Em revisão"), None, None);
+        let mut b = card("OPS-1", ("94", "Em revisão"), None, None);
+        b.project_key = "OPS".into();
+        let old = card("PAG-9", ("", "Em revisão"), None, None);
+        // Two chosen ids of that name: the old card can't tell which; each id has its own option.
+        let mut f = Filters::default();
+        pick(&[a.clone(), b.clone()], Dim::Status, &mut f, "PAG · Em revisão");
+        pick(&[a.clone(), b], Dim::Status, &mut f, "OPS · Em revisão");
+        let all = choices(std::slice::from_ref(&old), Dim::Status, &f);
+        for id in ["4", "94"] {
+            let c = all.iter().find(|c| c.key == Key::Id(id.into())).expect("own option");
+            assert!(c.checked);
+            f.toggle(Dim::Status, c);
+        }
+        assert!(f.is_empty());
+        // One: the old card is listed (and counted) under it, and unchecking it lets the card go.
+        pick(std::slice::from_ref(&a), Dim::Status, &mut f, "Em revisão");
+        let c = choices(std::slice::from_ref(&old), Dim::Status, &f).remove(0);
+        assert_eq!((&c.key, c.count, c.checked), (&Key::Id("4".into()), 1, true));
+        f.toggle(Dim::Status, &c);
+        assert!(f.is_empty());
+    }
+
+    #[test]
+    fn unchecking_by_name_keeps_an_id_of_that_old_name() {
+        // A name chosen in one window, an id (whose status is now "QA") in another.
+        let mut f: Filters = serde_json::from_str(r#"{"Status":{"ids":{"4":{"label":"Em revisão","name":"Em revisão"}},"names":["Em revisão"]}}"#).expect("parses");
+        let cards = [card("PAG-1", ("4", "QA"), None, None), card("PAG-9", ("", "Em revisão"), None, None)];
+        let c = choices(&cards, Dim::Status, &f).into_iter().find(|c| c.key == Key::Name("Em revisão".into())).expect("by name");
+        f.toggle(Dim::Status, &c);
+        assert!(f.matches(&cards[0]), "the id stays");
+    }
+
+    #[test]
+    fn each_option_unchecks_just_what_it_stands_for() {
+        // "Em revisão" chosen by name and, separately, by an id no card of the list has.
+        let mut f: Filters = serde_json::from_str(r#"{"Status":{"ids":{"4":{"label":"Em revisão","name":"Em revisão"}},"names":["Em revisão"]}}"#).expect("parses");
+        let c = choices(&[], Dim::Status, &f).into_iter().find(|c| c.key == Key::Id("4".into())).expect("own option");
+        f.toggle(Dim::Status, &c);
+        assert!(f.matches(&card("PAG-9", ("7", "Em revisão"), None, None)), "the name stays");
+    }
+
+    #[test]
+    fn a_card_cached_without_ids_counts_under_each_chosen_id_of_its_name() {
+        // Two ids of one name chosen; a card cached without ids can't tell which: it passes, and
+        // each of them, checked, counts it.
+        let a = card("PAG-1", ("4", "Em revisão"), None, None);
+        let mut b = card("OPS-1", ("94", "Em revisão"), None, None);
+        b.project_key = "OPS".into();
+        let mut f = Filters::default();
+        pick(&[a.clone(), b.clone()], Dim::Status, &mut f, "PAG · Em revisão");
+        pick(&[a, b], Dim::Status, &mut f, "OPS · Em revisão");
+        let old = card("PAG-9", ("", "Em revisão"), None, None);
+        assert!(f.matches(&old));
+        let cs = choices(std::slice::from_ref(&old), Dim::Status, &f);
+        assert_eq!(cs.iter().map(|c| (c.checked, c.count)).collect::<Vec<_>>(), vec![(true, 1), (true, 1)], "{cs:?}");
+        assert!(cs.iter().all(|c| matches!(c.key, Key::Id(_))));
+    }
+
+    #[test]
+    fn a_card_cached_without_ids_counts_under_everything_chosen_that_lets_it_through() {
+        let f: Filters = serde_json::from_str(r#"{"Status":{"ids":{"4":{"label":"Em revisão","name":"Em revisão"},"94":{"label":"Em revisão","name":"Em revisão"}},"names":["Em revisão"]}}"#).expect("parses");
+        let cs = choices(&[card("PAG-9", ("", "Em revisão"), None, None)], Dim::Status, &f);
+        assert_eq!(cs.iter().map(|c| (c.checked, c.count)).collect::<Vec<_>>(), vec![(true, 1); 3], "{cs:?}");
+    }
+
+    #[test]
+    fn an_option_reads_as_the_cards_with_its_id_say_whatever_comes_first() {
+        let f: Filters = serde_json::from_str(r#"{"Status":{"ids":{"4":{"label":"Em revisão","name":"Em revisão"}}}}"#).expect("parses");
+        let cards = [card("PAG-9", ("", "Em revisão"), None, None), card("PAG-1", ("4", "QA"), None, None)];
+        let cs = choices(&cards, Dim::Status, &f);
+        assert_eq!(cs.iter().map(|c| (c.label.as_str(), c.count)).collect::<Vec<_>>(), vec![("QA", 2)]);
+    }
+
+    #[test]
+    fn edits_of_two_windows_both_stay() {
+        let cards = [card("PAG-1", ("1", "A fazer"), None, Some(("2", "High")))];
+        let status = choices(&cards, Dim::Status, &Filters::default()).remove(0);
+        let prio = choices(&cards, Dim::Priority, &Filters::default()).remove(0);
+        // Both windows opened on no filters; each saves its own change onto what the file has.
+        let mut file = Filters::default();
+        file.apply(&Filters::default().toggle_edit(Dim::Status, &status));
+        file.apply(&Filters::default().toggle_edit(Dim::Priority, &prio));
+        assert!(file.narrows(Dim::Status) && file.narrows(Dim::Priority));
+        file.apply(&Edit::Clear(Dim::Status));
+        assert!(!file.narrows(Dim::Status) && file.narrows(Dim::Priority));
+    }
+
+    #[test]
+    fn a_project_picked_by_id_still_matches_a_card_cached_without_it() {
+        let fresh = card("PAG-1", ("1", "A fazer"), None, None);
+        let mut f = Filters::default();
+        pick(std::slice::from_ref(&fresh), Dim::Project, &mut f, "PAG · Pagamentos");
+        let mut old = card("PAG-2", ("1", "A fazer"), None, None);
+        old.project_id.clear();
+        assert!(f.matches(&old));
+        let c = choices(&[old], Dim::Project, &f).remove(0);
+        assert!(c.checked);
+        f.toggle(Dim::Project, &c);
+        assert!(f.is_empty());
+    }
+
+    #[test]
+    fn saved_filters_round_trip_through_json() {
+        let cards = [card("PAG-1", ("1", "A fazer"), Some(("u1", "Caio Moreira")), None)];
+        let mut f = Filters::default();
+        pick(&cards, Dim::Assignee, &mut f, "Caio Moreira");
+        let saved: Saved = HashMap::from([("mine".to_owned(), f)]);
+        let json = serde_json::to_string(&saved).expect("serializes");
+        let back: Saved = serde_json::from_str(&json).expect("parses");
+        assert_eq!(back, saved);
+    }
+}

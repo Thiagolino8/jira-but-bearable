@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Jira, mas suportável
+Comment=Cliente desktop do Jira
+Exec=jbb
+Icon=jira-but-bearable
+Terminal=false
+Categories=Office;ProjectManagement;
+StartupWMClass=jira-but-bearable
+StartupNotify=true

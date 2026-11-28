@@ -1,0 +1,57 @@
+[package]
+name = "jbb-app"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "Cliente desktop do Jira para quem faz o trabalho"
+repository = "https://github.com/Thiagolino8/jira-but-bearable"
+
+[[bin]]
+name = "jbb"
+path = "src/main.rs"
+
+[dependencies]
+jbb-core.workspace = true
+rune.workspace = true
+rune-kit = { workspace = true, features = ["markdown"] }
+rune-theme-opencode.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+# Installers and packages (`cargo packager --release`, run from the workspace root). The
+# window's app id, `jira-but-bearable`, ties the window to the desktop entry on Linux.
+[package.metadata.packager]
+product-name = "Jira but bearable"
+identifier = "io.github.thiagolino8.jira-but-bearable"
+category = "Productivity"
+description = "Cliente desktop do Jira para quem faz o trabalho"
+authors = ["Thiago Lino"]
+license-file = "../../LICENSE"
+before-packaging-command = "cargo build --release --workspace"
+out-dir = "../../dist"
+binaries-dir = "../../target/release"
+binaries = [{ path = "jbb", main = true }, { path = "jbb-mcp" }]
+icons = ["../../packaging/icons/32x32.png", "../../packaging/icons/64x64.png", "../../packaging/icons/128x128.png", "../../packaging/icons/256x256.png", "../../packaging/icons/512x512.png", "../../packaging/icons/icon.icns", "../../packaging/icons/icon.ico"]
+
+[package.metadata.packager.deb]
+package-name = "jira-but-bearable"
+desktop-template = "../../packaging/linux/jbb.desktop.hbs"
+section = "utils"
+
+[package.metadata.packager.macos]
+minimum-system-version = "11.0"
+
+[package.metadata.packager.nsis]
+installer-mode = "currentUser"
+
+# `cargo generate-rpm -p crates/jbb-app`, from the workspace root.
+[package.metadata.generate-rpm]
+name = "jira-but-bearable"
+summary = "Cliente desktop do Jira para quem faz o trabalho"
+assets = [
+    { source = "target/release/jbb", dest = "/usr/bin/jbb", mode = "755" },
+    { source = "target/release/jbb-mcp", dest = "/usr/bin/jbb-mcp", mode = "755" },
+    { source = "packaging/jira-but-bearable.desktop", dest = "/usr/share/applications/jira-but-bearable.desktop", mode = "644" },
+    { source = "packaging/icons/256x256.png", dest = "/usr/share/icons/hicolor/256x256/apps/jira-but-bearable.png", mode = "644" },
+    { source = "packaging/icons/512x512.png", dest = "/usr/share/icons/hicolor/512x512/apps/jira-but-bearable.png", mode = "644" },
+]

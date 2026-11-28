@@ -1,0 +1,605 @@
+//! The reading pane: one card, typeset for reading, with the few things you do to it in reach.
+
+use jbb_core::board::Board;
+use jbb_core::model::{Card, Category, Detail, User};
+use jbb_core::time;
+use rune::{El, ScrollSpec, Tx, col, el, icon, memo, row, text};
+use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Markdown, MarkdownStyle, Menu, MenuItem, ScrollBar, Spinner, TextArea};
+
+use jbb_core::inbox::{Snooze, TriageState};
+
+use crate::state::{App, Menu as Open};
+use crate::theme::{self, Look};
+
+const MEASURE: f32 = 720.0;
+
+pub fn pane(s: &App, l: &Look, layer: &mut Vec<El>) -> El {
+    let k = &l.k;
+    let content = match s.selected.as_deref() {
+        None => placeholder(l, "Escolha um card", "Use j e k para andar pela lista, ou Ctrl K para buscar qualquer coisa."),
+        // A detail of another issue than the card now under the key (the key passed on) isn't
+        // this card's: its header only, until its own detail comes.
+        Some(key) => match (s.details.get(key).filter(|d| s.card(key).is_none_or(|c| c.same_issue(&d.card))), s.card(key)) {
+            (Some(d), _) => reading(s, d, l, layer),
+            (None, Some(c)) => {
+                // The card is known but its detail isn't here yet: show what we have, at once.
+                let busy = s.detail_loading.contains(key);
+                col().w_full().gap(18.0).child(head(s, c, None, l, layer)).child(if let Some(e) = s.detail_error.get(key) {
+                    text(e.clone()).font(k.ty.small).color(k.c.danger.fg).wrap()
+                } else if busy {
+                    row().gap(8.0).center_y().child(Spinner::new().build(k)).child(text("Lendo o card…").font(k.ty.small).color(k.c.text_faint))
+                } else {
+                    el()
+                })
+            }
+            (None, None) => match s.detail_error.get(key) {
+                Some(e) => placeholder(l, &format!("Não deu para abrir {key}"), e),
+                None => placeholder(l, key, "Abrindo…"),
+            },
+        },
+    };
+    col()
+        .key("detail-scroll")
+        .grow(1.0)
+        .h_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .fill(l.paper)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .child(col().key("detail-body").w_full().px(40.0).pt(28.0).pb(64.0).items_center().child(col().w_full().max_w(MEASURE).child(content)))
+        .scroll_bar(k)
+}
+
+/// In the inbox: why the card is there, and the triage (seen, snoozed, muted).
+fn triage_bar(s: &App, c: &Card, l: &Look, layer: &mut Vec<El>) -> Option<El> {
+    let k = &l.k;
+    let (scored, facts, _) = s.inbox_scored(c)?;
+    let mut why: Vec<String> = scored.reasons.iter().map(|r| r.text.clone()).collect();
+    if facts.comments_partial {
+        why.push("comentários lidos em parte".into());
+    }
+    let why = if why.is_empty() { "Nada urgente".to_owned() } else { why.join(" · ") };
+    let button = |label: &str| Button::new(label).variant(ButtonVariant::Outline).control_size(ControlSize::Small);
+    let seen = button("Visto").shortcut("e").on_press_tx(|s: &mut App, tx: &mut Tx| s.triage(TriageState::Seen, None, tx)).build(k).key("triage-seen");
+    let mute = button("Silenciar").shortcut("m").on_press_tx(|s: &mut App, tx: &mut Tx| s.triage(TriageState::Muted, None, tx)).build(k).key("triage-mute");
+    let snooze_trigger = button("Adiar").shortcut("z").expanded(s.menu == Some(Open::Snooze)).on_press(|s: &mut App| s.open_snooze()).build(k).key("triage-snooze");
+    let mut menu = Menu::new("snooze-menu").trigger(snooze_trigger).open(s.menu == Some(Open::Snooze)).on_close(|s: &mut App| s.menu = None).label("Adiar até");
+    for (label, choice) in [("Amanhã às 9h", Snooze::Tomorrow), ("Segunda às 9h", Snooze::Monday), ("Até ter novidade", Snooze::News)] {
+        menu = menu.item(MenuItem::new(label).key(format!("snooze-{choice:?}")).on_select_tx(move |s: &mut App, tx: &mut Tx| s.triage(TriageState::Snoozed, Some(choice), tx)));
+    }
+    let snooze = menu.build(k, layer);
+    Some(
+        col()
+            .key("triage")
+            .w_full()
+            .gap(8.0)
+            .padding(12.0)
+            .radius(k.radius.md)
+            .fill(l.accent.alpha(0.07))
+            .child(text(why).key("triage-why").font(k.ty.small_medium).color(k.c.text_base).wrap())
+            .child(row().gap(6.0).center_y().child(seen).child(snooze).child(mute)),
+    )
+}
+
+fn placeholder(l: &Look, title: &str, body: &str) -> El {
+    let k = &l.k;
+    col()
+        .key("detail-empty")
+        .w_full()
+        .pt(120.0)
+        .gap(8.0)
+        .items_center()
+        .child(text(title.to_owned()).font(k.ty.body_medium).color(k.c.text_muted))
+        .child(text(body.to_owned()).font(k.ty.small).color(k.c.text_faint).wrap().max_w(360.0))
+}
+
+fn chip(l: &Look, key: &str) -> El {
+    row().key(key.to_owned()).h(26.0).px(8.0).gap(6.0).center_y().radius(l.k.radius.md).border(1.0, l.k.c.border_weak).fill(l.k.c.layer_01)
+}
+
+fn head(s: &App, c: &Card, d: Option<&Detail>, l: &Look, layer: &mut Vec<El>) -> El {
+    let k = &l.k;
+    // Breadcrumb: project / parent / key, each a way out.
+    let mut crumbs = row().w_full().gap(6.0).center_y().child(text(c.project_name.clone()).font(k.ty.small).color(k.c.text_faint).truncate().max_w(200.0));
+    if let Some(p) = &c.parent {
+        let (pk, pid) = (p.key.clone(), p.id.clone());
+        crumbs = crumbs.child(text("/").font(k.ty.small).color(k.c.text_faint)).child(
+            row()
+                .key("crumb-parent")
+                .gap(5.0)
+                .center_y()
+                .shrink()
+                .min_w(0.0)
+                .cursor(rune::Cursor::Pointer)
+                .role("link")
+                .on_press_tx(move |s: &mut App, tx| s.open_issue(&pk, &pid, tx))
+                .child(text(p.key.clone()).font(l.mono(11.0)).color(k.c.text_muted))
+                .child(text(p.summary.clone()).font(k.ty.small).color(k.c.text_muted).truncate().shrink().min_w(0.0)),
+        );
+    }
+    let copy = IconButton::new(&theme::COPY).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Small).help("Copiar chave (Y)").on_press_tx(|s: &mut App, tx: &mut Tx| s.copy_key(false, tx)).build(k).key("copy-key");
+    let link = IconButton::new(&theme::LINK).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Small).help("Copiar link (Shift Y)").on_press_tx(|s: &mut App, tx: &mut Tx| s.copy_key(true, tx)).build(k).key("copy-link");
+    let web = IconButton::new(&theme::EXTERNAL).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Small).help("Abrir no Jira (O)").on_press_tx(|s: &mut App, tx: &mut Tx| s.open_in_browser(tx)).build(k).key("open-web");
+    crumbs = crumbs.child(text("/").font(k.ty.small).color(k.c.text_faint)).child(text(c.key.clone()).font(l.mono(11.0)).color(k.c.text_muted)).child(el().grow(1.0)).child(copy).child(link).child(web);
+
+    let mut title_font = k.ty.body_medium;
+    title_font.size = 22.0;
+    title_font.weight = 620.0;
+    title_font.line_height = 29.0;
+    title_font.tracking = -0.3;
+    let title = text(c.summary.clone()).key("title").font(title_font).color(k.c.text_strong).wrap().selectable(true).selection_color(k.selection());
+
+    // Properties: the two you change are menus; the rest are facts.
+    let status_trigger = chip(l, "status-chip")
+        .focusable(true)
+        .focus_ring(2.0, 1.0, k.c.border_focus)
+        .cursor(rune::Cursor::Pointer)
+        .hover_fill(k.c.hover)
+        .role("button")
+        .label(format!("Status: {}. Mudar (S)", c.status.name))
+        .on_press(|s: &mut App| s.open_menu(Open::Status))
+        .child(theme::status_mark(l, c.status.category, 13.0))
+        .child(text(c.status.name.clone()).font(k.ty.small_medium).color(k.c.text_base))
+        .child(icon(&theme::CHEVRON_DOWN, 12.0).color(k.c.icon_faint));
+    let mut status_menu = Menu::new("status-menu").trigger(status_trigger).open(s.menu == Some(Open::Status)).on_close(|s: &mut App| s.menu = None).label("Mover para");
+    let req = s.status_req(&c.key);
+    let mut choices = false; // anything drawn to choose (see `App::drawn_offer`)
+    match s.transitions.get(&c.key) {
+        Some(ts) if ts.is_empty() => status_menu = status_menu.item(MenuItem::new("Nenhuma transição disponível").disabled(true)),
+        Some(ts) => {
+            choices = true;
+            for t in ts {
+                let (tr, tr_key) = (t.clone(), c.key.clone());
+                let label = if t.name == t.to.name { t.name.clone() } else { format!("{} → {}", t.name, t.to.name) };
+                status_menu = status_menu.item(MenuItem::new(label).lead(theme::status_mark(l, t.to.category, 13.0)).on_select(move |s: &mut App| {
+                    // Meant for this card as it was when asked: nothing if that changed.
+                    if s.offer_holds(&tr_key, req) {
+                        s.transition(&tr);
+                    }
+                }));
+            }
+        }
+        None if s.advancing.contains(&c.key) => status_menu = status_menu.item(MenuItem::new("Aguardando o avanço terminar…").disabled(true)),
+        None if s.unconfirmed(&c.key) => status_menu = status_menu.item(MenuItem::new("Não deu para confirmar onde o card está. Feche e tecle R para tentar de novo.").disabled(true)),
+        None if s.status_waits(&c.key) => status_menu = status_menu.item(MenuItem::new("Aguardando o Jira confirmar onde o card está…").disabled(true)),
+        None => status_menu = status_menu.item(MenuItem::new("Carregando transições…").disabled(true)),
+    }
+    // Later columns of each board that shows the card: reached through as many transitions as
+    // it takes. Columns with no status can't be reached and aren't offered.
+    let boards = s.boards.get(&c.key).map(Vec::as_slice).unwrap_or_default();
+    for (b, name) in boards.iter().zip(board_labels(boards)) {
+        let later = b.later_columns(&c.status.id);
+        if later.is_empty() {
+            continue;
+        }
+        choices = true;
+        status_menu = status_menu.separator().group_label(format!("Avançar até · {name}"));
+        for (i, col) in later {
+            let (key, board, column) = (c.key.clone(), b.clone(), col.name.clone());
+            status_menu = status_menu.item(
+                MenuItem::new(col.name.clone())
+                    .key(format!("advance-{}-{i}", b.id))
+                    .a11y_label(format!("Avançar {} até {} no board {name}, passo a passo", c.key, col.name))
+                    .on_select(move |s: &mut App| {
+                        if s.offer_holds(&key, req) {
+                            s.advance(&key, board.clone(), column.clone());
+                        }
+                    }),
+            );
+        }
+    }
+    if choices && s.menu == Some(Open::Status) {
+        s.drawing_offer.set(req);
+    }
+    let status = status_menu.build(k, layer);
+
+    let who = match &c.assignee {
+        Some(u) => row().gap(6.0).center_y().child(theme::avatar(l, &u.account_id, &u.name, 18.0)).child(text(u.name.clone()).font(k.ty.small_medium).color(k.c.text_base).truncate().max_w(160.0)),
+        None => row().gap(6.0).center_y().child(theme::nobody(l, 16.0)).child(text("Sem responsável").font(k.ty.small).color(k.c.text_muted)),
+    };
+    let assignee_trigger = chip(l, "assignee-chip")
+        .focusable(true)
+        .focus_ring(2.0, 1.0, k.c.border_focus)
+        .cursor(rune::Cursor::Pointer)
+        .hover_fill(k.c.hover)
+        .role("button")
+        .label("Responsável. Mudar")
+        .on_press(|s: &mut App| s.open_menu(Open::Assignee))
+        .child(who)
+        .child(icon(&theme::CHEVRON_DOWN, 12.0).color(k.c.icon_faint));
+    let mine = s.me.as_ref().zip(c.assignee.as_ref()).is_some_and(|(me, a)| me.account_id == a.account_id);
+    let mut assignee_menu = Menu::new("assignee-menu").trigger(assignee_trigger).open(s.menu == Some(Open::Assignee)).on_close(|s: &mut App| s.menu = None);
+    if !mine {
+        assignee_menu = assignee_menu.item(MenuItem::new("Pegar para mim").shortcut("I").on_select(|s: &mut App| s.take_it()));
+    }
+    if c.assignee.is_some() {
+        assignee_menu = assignee_menu.item(MenuItem::new("Remover responsável").on_select(|s: &mut App| s.assign(None)));
+    }
+    let assignee = assignee_menu.build(k, layer);
+
+    let fact = |key: &str, label: &str, value: String| {
+        chip(l, key).child(text(label.to_owned()).font(k.ty.small).color(k.c.text_faint)).child(text(value).font(k.ty.small_medium).color(k.c.text_base).truncate().max_w(220.0))
+    };
+    let mut props = row().key("props").w_full().gap(6.0).flex_wrap().child(status).child(assignee);
+    props = props.child(chip(l, "kind-chip").child(theme::kind_mark(l, c.kind.kind(), 13.0)).child(text(c.kind.name.clone()).font(k.ty.small_medium).color(k.c.text_base)));
+    if let Some(p) = &c.priority {
+        let mut ch = chip(l, "priority-chip");
+        if let Some(m) = theme::priority_mark(l, p) {
+            ch = ch.child(m);
+        }
+        props = props.child(ch.child(text(p.clone()).font(k.ty.small_medium).color(k.c.text_base)));
+    }
+    if let Some(d) = d {
+        if let Some(sp) = &d.sprint {
+            props = props.child(fact("sprint-chip", "Sprint", sp.clone()));
+        }
+        if let Some(p) = d.points {
+            props = props.child(fact("points-chip", "Pontos", format_points(p)));
+        }
+        if let Some(due) = &d.due {
+            props = props.child(fact("due-chip", "Prazo", due_label(due)));
+        }
+    }
+    for (i, label) in c.labels.iter().enumerate() {
+        props = props.child(row().key(format!("label-{i}")).h(26.0).px(9.0).center_y().radius(13.0).fill(l.accent.alpha(0.12)).child(text(label.clone()).font(k.ty.small_medium).color(l.accent)));
+    }
+    let reporter = c.reporter.as_ref().map_or_else(String::new, |u| format!("Criado por {} {} · ", u.name, crate::ui::list::ago(c.created())));
+    let stamp = text(format!("{reporter}atualizado {}", crate::ui::list::ago(c.updated()))).font(k.ty.small).color(k.c.text_faint);
+    let triage = triage_bar(s, c, l, layer);
+    col().key("head").w_full().gap(12.0).child(crumbs).child(title).children(triage).child(props).child(stamp)
+}
+
+/// How each board reads in the status menu, never twice the same: a board whose name reads like
+/// another's gets its number up front, where a cut-off label still shows it (numbers are unique and
+/// have no space, so labels with one are too).
+fn board_labels(boards: &[Board]) -> Vec<String> {
+    let mut labels: Vec<String> = boards.iter().map(|b| b.name.clone()).collect();
+    let mut numbered = vec![false; boards.len()];
+    loop {
+        let clash: Vec<usize> = (0..labels.len())
+            .filter(|&i| !numbered[i] && labels.iter().enumerate().any(|(j, o)| j != i && o.to_lowercase() == labels[i].to_lowercase()))
+            .collect();
+        if clash.is_empty() {
+            return labels;
+        }
+        for i in clash {
+            labels[i] = format!("#{} {}", boards[i].id, boards[i].name);
+            numbered[i] = true;
+        }
+    }
+}
+
+fn format_points(p: f64) -> String {
+    if p.fract() == 0.0 { format!("{p:.0}") } else { format!("{p:.1}") }
+}
+
+fn due_label(due: &str) -> String {
+    let Some(at) = time::parse(due) else { return due.to_owned() };
+    let days = (at - time::now()).div_euclid(86_400) + 1;
+    match days {
+        0 => "hoje".into(),
+        1 => "amanhã".into(),
+        d if d < 0 => format!("{} (atrasado)", time::relative(at, time::now())),
+        d if d < 7 => format!("em {d} dias"),
+        _ => time::absolute(at, 0).split(',').next().unwrap_or(due).to_owned(),
+    }
+}
+
+fn section(l: &Look, key: &str, title: &str, count: Option<usize>) -> El {
+    let k = &l.k;
+    let mut r = row().key(key.to_owned()).w_full().pt(30.0).pb(10.0).gap(8.0).center_y().child(text(title.to_owned()).font(k.ty.small_medium).color(k.c.text_muted)).role("heading");
+    if let Some(n) = count {
+        r = r.child(text(n.to_string()).font(l.mono(11.0)).color(k.c.text_faint));
+    }
+    r.child(el().grow(1.0).h(1.0).fill(k.c.border_weak))
+}
+
+/// Markdown is parsed and laid out once per (text, theme); scrolling and re-renders reuse it.
+fn markdown(id: &str, src: &str, l: &Look) -> El {
+    memo(format!("md-{id}"), (src, l.dark), || {
+        Markdown::new(src.to_owned())
+            .style(MarkdownStyle::from_kit(&l.k).prose_width(MEASURE))
+            .selectable(true)
+            .wrap_anywhere(true)
+            .on_link_tx(|s: &mut App, url: &str, tx: &mut Tx| match issue_in(url) {
+                Some(key) => s.open_key(key, tx),
+                None => {
+                    let _ = tx.open_url(url);
+                }
+            })
+            .build(&l.k)
+    })
+}
+
+/// `https://site.atlassian.net/browse/ABC-12` (and `?focusedCommentId=…`) opens here, not in a browser.
+fn issue_in(url: &str) -> Option<&str> {
+    let rest = url.split_once("/browse/")?.1;
+    let key = rest.split(['?', '#', '/']).next()?;
+    jbb_core::model::looks_like_key(key).then_some(key)
+}
+
+/// One line for a related card: status, relation (for links), key, title and assignee.
+fn mini((key, id): (&str, &str), summary: &str, (category, status): (Category, Option<&str>), relation: Option<&str>, assignee: Option<&User>, l: &Look) -> El {
+    let k = &l.k;
+    let (open, open_id) = (key.to_owned(), id.to_owned());
+    let mut said = relation.map_or(String::new(), |r| format!("{r} "));
+    said.push_str(&format!("{key}: {summary}"));
+    for part in [status, assignee.map(|u| u.name.as_str())].into_iter().flatten() {
+        said.push_str(&format!(", {part}"));
+    }
+    let mut r = row()
+        .key(format!("mini-{}-{key}", relation.unwrap_or("child")))
+        .w_full()
+        .h(34.0)
+        .px(8.0)
+        .gap(9.0)
+        .center_y()
+        .radius(k.radius.md)
+        .hover_fill(k.c.hover)
+        .cursor(rune::Cursor::Pointer)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, k.c.border_focus)
+        .press_on_return()
+        .role("link")
+        .label(said)
+        .on_press_tx(move |s: &mut App, tx| s.open_issue(&open, &open_id, tx))
+        .child(theme::status_mark(l, category, 13.0));
+    if let Some(rel) = relation {
+        r = r.child(text(rel.to_owned()).font(k.ty.small).color(k.c.text_faint).max_w(140.0).truncate());
+    }
+    r.child(text(key.to_owned()).font(l.mono(11.0)).color(k.c.text_muted))
+        .child(text(summary.to_owned()).font(k.ty.ui).color(if category == Category::Done { k.c.text_muted } else { k.c.text_base }).truncate().shrink().min_w(0.0).grow(1.0))
+        .children(assignee.map(|u| theme::avatar(l, &u.account_id, &u.name, 18.0)))
+}
+
+fn reading(s: &App, d: &Detail, l: &Look, layer: &mut Vec<El>) -> El {
+    let k = &l.k;
+    // The header shows the newest version of the card; the body is as of `d.card`.
+    let c = s.card(&d.card.key).unwrap_or(&d.card);
+    let mut page = col().key(format!("reading-{}", c.key)).w_full().child(head(s, c, Some(d), l, layer));
+
+    page = page.child(col().key("description").w_full().pt(26.0).child(if d.description.trim().is_empty() {
+        text("Sem descrição.").font(k.ty.ui).color(k.c.text_faint)
+    } else {
+        markdown(&format!("desc-{}", c.key), &d.description, l)
+    }));
+
+    if !d.children.is_empty() || d.children_partial {
+        // Each child as the window shows it now (a newer reading, a change of ours), if the window's
+        // card under its key is still that child.
+        let children: Vec<&Card> = d.children.iter().map(|x| s.card(&x.key).filter(|c| c.same_issue(x)).unwrap_or(x)).collect();
+        let done = children.iter().filter(|x| x.status.category == Category::Done).count();
+        let total = children.len();
+        let mut body = col().w_full().gap(8.0);
+        if total > 0 {
+            body = body.child(
+                el().w_full().h(3.0).radius(1.5).fill(k.c.border_weak).role("progressbar").label(format!("{done} de {total} filhos concluídos")).range_value(done as f64, 0.0, total as f64).child(el().w_frac(done as f32 / total as f32).h(3.0).radius(1.5).fill(l.done)),
+            );
+        }
+        if d.children_partial {
+            body = body.child(text("Não deu para ler os filhos agora; a lista pode estar incompleta.").font(k.ty.small).color(k.c.text_faint).wrap());
+        }
+        page = page.child(section(l, "sec-children", "Filhos", Some(total))).child(body.child(col().w_full().children(children.iter().map(|x| mini((&x.key, &x.id), &x.summary, (x.status.category, Some(&x.status.name)), None, x.assignee.as_ref(), l)))));
+    }
+    if !d.links.is_empty() {
+        page = page.child(section(l, "sec-links", "Vínculos", Some(d.links.len())));
+        let rows = d.links.iter().map(|lk| {
+            // A link without a status (no permission to see it) shows as not started.
+            let category = lk.status.as_ref().map_or(Category::ToDo, |st| st.category);
+            mini((&lk.key, &lk.issue_id), &lk.summary, (category, lk.status.as_ref().map(|st| st.name.as_str())), Some(&lk.relation), None, l)
+        });
+        page = page.child(col().w_full().children(rows));
+    }
+    page = page.child(prs(s, c, l));
+    if !d.attachments.is_empty() {
+        page = page.child(section(l, "sec-files", "Anexos", Some(d.attachments.len())));
+        let files = d.attachments.iter().enumerate().map(|(i, a)| {
+            row()
+                .key(format!("file-{i}"))
+                .h(28.0)
+                .px(8.0)
+                .gap(8.0)
+                .center_y()
+                .child(icon(&theme::PAPERCLIP, 13.0).color(k.c.icon_muted))
+                .child(text(a.name.clone()).font(k.ty.small).color(k.c.text_base).truncate().shrink().min_w(0.0))
+                .child(text(size_label(a.size)).font(l.mono(11.0)).color(k.c.text_faint))
+        });
+        page = page.child(col().w_full().children(files));
+    }
+
+    page = page.child(section(l, "sec-comments", "Comentários", Some(d.comments.len())));
+    for cm in &d.comments {
+        let who = cm.author.as_ref();
+        let name = who.map_or("Alguém".to_owned(), |u| u.name.clone());
+        let av = who.map_or_else(|| theme::nobody(l, 26.0), |u| theme::avatar(l, &u.account_id, &u.name, 26.0));
+        let when = text(format!("{}{}", time::relative(cm.created(), time::now()), if cm.edited { " · editado" } else { "" })).font(k.ty.small).color(k.c.text_faint);
+        page = page.child(
+            row()
+                .key(format!("comment-{}", cm.id))
+                .w_full()
+                .pt(14.0)
+                .gap(12.0)
+                .child(el().self_start().child(av))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .gap(4.0)
+                        .child(row().gap(8.0).center_y().child(text(name).font(k.ty.small_medium).color(k.c.text_base)).child(when))
+                        .child(markdown(&format!("comment-{}", cm.id), &cm.body, l)),
+                ),
+        );
+    }
+    if d.missing_comments() {
+        let note = match d.comments_total.checked_sub(d.comments.len()).filter(|&n| n > 0) {
+            Some(missing) => format!("O Jira não entregou {missing} de {} comentários. Abra no navegador para ver todos.", d.comments_total),
+            None => "Não deu para confirmar que todos os comentários foram carregados. Abra no navegador para ver todos.".to_owned(),
+        };
+        page = page.child(text(note).key("comments-missing").font(k.ty.small).color(k.c.text_faint).pt(14.0));
+    }
+    page.child(composer(s, l))
+}
+
+/// The card's pull requests (see `jbb_core::github`): those bound to it, then, closed until
+/// asked for, the others the search found; or what's missing to look for them.
+fn prs(s: &App, c: &Card, l: &Look) -> El {
+    let k = &l.k;
+    let p = s.prs.get(&c.key);
+    let faint = |t: String| text(t).font(k.ty.small).color(k.c.text_faint).wrap();
+    let mut body = col().w_full();
+    let count = match p.and_then(|p| p.found.as_ref()) {
+        None => {
+            body = body.child(row().gap(8.0).center_y().child(Spinner::new().build(k)).child(text("Procurando PRs…").font(k.ty.small).color(k.c.text_faint)));
+            None
+        }
+        Some(Err(e)) => {
+            body = body.child(faint(e.clone()));
+            None
+        }
+        Some(Ok(f)) => {
+            if f.linked.is_empty() {
+                body = body.child(faint(format!("Nenhum PR ligado ao card. B copia a branch sugerida: {}", jbb_core::github::branch(&c.key, &c.summary))));
+            }
+            // The search reads titles and bodies; of branches, only the suggested one.
+            body = body.child(faint(format!("Em outra branch, um PR só aparece com {} no título ou na descrição.", c.key)));
+            body = body.children(f.linked.iter().map(|pr| pr_row(pr, l)));
+            if !f.possible.is_empty() {
+                let open = p.is_some_and(|p| p.open_possible);
+                let key = c.key.clone();
+                body = body.child(
+                    row()
+                        .key("prs-possible")
+                        .h(30.0)
+                        .px(8.0)
+                        .gap(7.0)
+                        .center_y()
+                        .radius(k.radius.md)
+                        .hover_fill(k.c.hover)
+                        .cursor(rune::Cursor::Pointer)
+                        .focusable(true)
+                        .focus_ring(2.0, 1.0, k.c.border_focus)
+                        .role("button")
+                        .expanded(open)
+                        .label(format!("Possíveis, {}. {}", f.possible.len(), if open { "Esconder" } else { "Mostrar" }))
+                        .on_press(move |s: &mut App| {
+                            if let Some(p) = s.prs.get_mut(&key) {
+                                p.open_possible = !p.open_possible;
+                            }
+                        })
+                        .child(icon(if open { &theme::CHEVRON_DOWN } else { &theme::CHEVRON_RIGHT }, 12.0).color(k.c.icon_faint))
+                        .child(text("Possíveis").font(k.ty.small).color(k.c.text_muted))
+                        .child(text(f.possible.len().to_string()).font(l.mono(11.0)).color(k.c.text_faint)),
+                );
+                if open {
+                    body = body.children(f.possible.iter().map(|pr| pr_row(pr, l)));
+                }
+            }
+            Some(f.linked.len())
+        }
+    };
+    col().w_full().child(section(l, "sec-prs", "Pull requests", count)).child(body)
+}
+
+/// One PR: its state, number and title, its review and its checks; a press opens it.
+fn pr_row(pr: &jbb_core::github::Pr, l: &Look) -> El {
+    use jbb_core::github::Checks;
+    let k = &l.k;
+    let state = pr.state_label();
+    let state_color = match pr.state.as_str() {
+        "MERGED" => l.done,
+        "CLOSED" => k.c.text_faint,
+        _ if pr.is_draft => k.c.text_muted,
+        _ => l.accent,
+    };
+    let checks = match pr.checks() {
+        Checks::None => None,
+        Checks::Passing => Some(("CI ok", k.c.text_faint)),
+        Checks::Pending => Some(("CI rodando", k.c.text_faint)),
+        Checks::Failing => Some(("CI falhou", k.c.danger.fg)),
+    };
+    let mut said = format!("PR {} {}: {state}", pr.number, pr.title);
+    for part in [pr.review_label(), checks.map(|(t, _)| t)].into_iter().flatten() {
+        said.push_str(&format!(", {part}"));
+    }
+    let url = pr.url.clone();
+    row()
+        .key(format!("pr-{}", pr.number))
+        .w_full()
+        .h(34.0)
+        .px(8.0)
+        .gap(9.0)
+        .center_y()
+        .radius(k.radius.md)
+        .hover_fill(k.c.hover)
+        .cursor(rune::Cursor::Pointer)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, k.c.border_focus)
+        .press_on_return()
+        .role("link")
+        .label(said)
+        .on_press_tx(move |_: &mut App, tx| {
+            let _ = tx.open_url(&url);
+        })
+        .child(text(state).font(k.ty.small_medium).color(state_color))
+        .child(text(format!("#{}", pr.number)).font(l.mono(11.0)).color(k.c.text_muted))
+        .child(text(pr.title.clone()).font(k.ty.ui).color(k.c.text_base).truncate().shrink().min_w(0.0).grow(1.0))
+        .children(pr.review_label().map(|r| text(r).font(k.ty.small).color(k.c.text_faint)))
+        .children(checks.map(|(t, color)| text(t).font(k.ty.small).color(color)))
+}
+
+fn size_label(b: u64) -> String {
+    match b {
+        b if b >= 1 << 20 => format!("{:.1} MB", b as f64 / (1 << 20) as f64),
+        b if b >= 1 << 10 => format!("{} KB", b >> 10),
+        b => format!("{b} B"),
+    }
+}
+
+fn composer(s: &App, l: &Look) -> El {
+    let k = &l.k;
+    let sending = s.selected.as_ref().is_some_and(|key| s.is_sending(key));
+    let area = TextArea::new(&s.composer)
+        .label("Novo comentário")
+        .placeholder("Escreva um comentário… Markdown funciona. Ctrl Enter envia.")
+        .width(None)
+        .auto_grow(3, 14)
+        .disabled(sending)
+        .on_edit(|s: &mut App| &mut s.composer)
+        .on_key(|s: &mut App, ev: &rune::KeyEvent, tx: &mut Tx| {
+            if ev.key == rune::Key::Enter && (ev.mods.cmd || ev.mods.ctrl) {
+                s.send_comment(tx);
+                return true;
+            }
+            if ev.key == rune::Key::Escape {
+                tx.blur();
+                return true;
+            }
+            false
+        })
+        .build(k)
+        .key("composer");
+    let send = Button::new(if sending { "Enviando…" } else { "Comentar" })
+        .variant(ButtonVariant::Submit)
+        .control_size(ControlSize::Regular)
+        .disabled(sending || s.composer.text.trim().is_empty())
+        .shortcut("ctrl+enter")
+        .on_press_tx(|s: &mut App, tx: &mut Tx| s.send_comment(tx))
+        .build(k)
+        .key("send-comment");
+    col().key("composer-box").w_full().pt(20.0).gap(10.0).child(area).child(row().w_full().child(el().grow(1.0)).child(send))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn boards_never_read_the_same() {
+        let b = |id: u64, name: &str| Board { id, name: name.into(), columns: Vec::new(), ..Default::default() };
+        let labels = board_labels(&[b(42, "Pagamentos"), b(7, "Pagamentos"), b(77, "Pagamentos #42"), b(3, "Outro")]);
+        assert_eq!(labels, ["#42 Pagamentos", "#7 Pagamentos", "Pagamentos #42", "Outro"]);
+        let labels = board_labels(&[b(42, "Pagamentos"), b(7, "Pagamentos"), b(77, "#42 Pagamentos")]);
+        assert_eq!(labels, ["#42 Pagamentos", "#7 Pagamentos", "#77 #42 Pagamentos"]);
+    }
+}

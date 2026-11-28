@@ -1,0 +1,157 @@
+//! The window: sign-in, or the three panes (lists, cards, the open card) with the palette, help
+//! and toasts above them.
+
+mod capture;
+mod detail;
+mod list;
+mod overlays;
+mod signin;
+
+use rune::{Cx, El, col, row, text};
+use rune_kit::shell::{PaneMotion, SidebarRow, SidebarSection, SidebarToggle, SplitView, TOOLBAR_HEIGHT, Toolbar, Sidebar};
+use rune_kit::{ControlSize, Keybind};
+
+use crate::state::{App, ViewKind};
+use crate::theme::{self, Look};
+
+pub fn dark(s: &App, cx: &Cx<App>) -> bool {
+    s.dark.unwrap_or_else(|| cx.system_dark())
+}
+
+pub fn view(s: &App, cx: &mut Cx<App>) -> El {
+    s.drawing_offer.set(None); // set again below if the status menu offers a choice
+    let l = theme::look(dark(s, cx));
+    let k = &l.k;
+    // The app draws the titlebar (`main`): the window's buttons over it take the theme's ink.
+    cx.caption_color(k.c.text_base);
+    // Without the toolbar, a band of its height at the top moves the window.
+    let framed = |content: El| col().key("framed").w_full().h_full().fill(k.c.bg_base).child(rune::el().key("drag-band").w_full().h(TOOLBAR_HEIGHT).window_drag()).child(content.grow(1.0));
+    if let Some(form) = &s.signin {
+        // Toasts too: a filters write of the account just left can still fail, and say so.
+        let mut layer = Vec::new();
+        overlays::toast(s, l, &mut layer);
+        return rune_kit::root(framed(signin::view(form, l)).on_key_preview(|s: &mut App, _, tx| s.drops_keys(tx.clock())), layer);
+    }
+    if s.cfg.is_none() {
+        // The saved credentials are still being read (a few milliseconds): an empty canvas.
+        return rune_kit::root(framed(col().key("starting").w_full()), Vec::new());
+    }
+    let mut layer: Vec<El> = Vec::new();
+    let main = row()
+        .key("panes")
+        .w_full()
+        .h_full()
+        .child(list::pane(s, l, &mut layer))
+        .child(detail::pane(s, l, &mut layer));
+    let search = row()
+        .key("open-search")
+        .h(28.0)
+        .px(10.0)
+        .gap(8.0)
+        .center_y()
+        .radius(k.radius.md)
+        .border(1.0, k.c.border_weak)
+        .fill(k.c.layer_01)
+        .hover_fill(k.c.hover)
+        .cursor(rune::Cursor::Pointer)
+        .role("button")
+        .label("Buscar cards")
+        .on_press(|s: &mut App| s.open_palette(""))
+        .child(rune::icon(&theme::SEARCH, 14.0).color(k.c.icon_muted))
+        .child(text("Buscar cards, listas, ações").font(k.ty.small).color(k.c.text_faint))
+        .child(Keybind::new(&["ctrl", "k"]).build(k));
+    // The window's own buttons (minimize, maximize, close) over the toolbar's band: kept clear of.
+    let insets = cx.chrome_insets();
+    let toolbar = Toolbar::new().trailing(search).trailing(rune::el().key("window-controls").w(insets.trailing));
+    let body = SplitView::new(main)
+        .sidebar(&s.sidebar, |s: &mut App| &mut s.sidebar, sidebar(s, l))
+        .toolbar(toolbar)
+        .titlebar_inset(cx.titlebar_inset().max(insets.leading))
+        .flat_main(true)
+        .sidebar_padding(10.0, 8.0)
+        .sidebar_toggle(SidebarToggle::new().size(ControlSize::Regular).in_header())
+        .pane_motion(PaneMotion::new().spring(rune::Spring::new(0.28, 0.0)))
+        .reduced_motion(cx.is_reduced_motion())
+        .build(k);
+    overlays::palette(s, l, &mut layer);
+    overlays::help(s, l, &mut layer);
+    // The form's fields scroll within what the window has room for (as last laid out).
+    let room = cx.layout_size("panes").map_or(840.0, |[_, h]| h);
+    capture::view(s, l, room, &mut layer);
+    overlays::toast(s, l, &mut layer);
+    // Keys already on their way when an event closed a menu act as nothing, before Rune's own
+    // handling (Space on the trigger focus went back to, Tab) gets them.
+    rune_kit::root(body.fill(k.c.bg_base).on_key_preview(|s: &mut App, _, tx| s.drops_keys(tx.clock())), layer)
+}
+
+fn sidebar(s: &App, l: &Look) -> El {
+    let k = &l.k;
+    let entry = |id: &str, icon: &'static rune::Icon, title: &str, count: Option<usize>| {
+        let id_owned = id.to_owned();
+        let mut r = SidebarRow::new(title.to_owned()).icon(icon).height(30.0).selected(s.current == id).on_select(move |s: &mut App, tx| s.open_view(&id_owned, tx));
+        if let Some(n) = count.filter(|n| *n > 0) {
+            r = r.detail(n.to_string());
+        }
+        r.build(k).key(format!("nav-{id}"))
+    };
+    let count = |id: &str| s.lists.get(id).map(|l| l.cards.len());
+    let icon_for = |id: &str| -> &'static rune::Icon {
+        match id {
+            "inbox" => &theme::INBOX,
+            "mine" => &theme::USER,
+            "sprint" => &theme::SPRINT,
+            "up-for-grabs" => &theme::HAND,
+            "recent" => &theme::CLOCK,
+            "watching" => &theme::EYE,
+            "reported" => &theme::PEN,
+            "done" => &theme::CHECKS,
+            "seen" => &theme::CLOCK,
+            _ => &theme::FUNNEL,
+        }
+    };
+    let builtin: Vec<El> = s
+        .views
+        .iter()
+        .filter(|v| matches!(v.kind, ViewKind::Inbox | ViewKind::Builtin | ViewKind::Seen))
+        .map(|v| {
+            // The inbox counts what asks for attention ("Agora" and "Em seguida").
+            let n = match v.id.as_str() {
+                "inbox" => Some(s.inbox.bands.now.len() + s.inbox.bands.next.len()),
+                "mine" | "up-for-grabs" => count(&v.id),
+                _ => None,
+            };
+            entry(&v.id, icon_for(&v.id), &v.title, n)
+        })
+        .collect();
+    let filters: Vec<El> = s.views.iter().filter(|v| v.kind == ViewKind::Filter).map(|v| entry(&v.id, &theme::FUNNEL, &v.title, None)).collect();
+    let searches: Vec<El> = s.views.iter().filter(|v| v.kind == ViewKind::Search).map(|v| entry(&v.id, &theme::SEARCH, &v.title, count(&v.id))).collect();
+    let me = s.me.as_ref().map(|u| {
+        row()
+            .key("me")
+            .w_full()
+            .h(40.0)
+            .px(8.0)
+            .gap(8.0)
+            .center_y()
+            .child(theme::avatar(l, &u.account_id, &u.name, 22.0))
+            .child(
+                col()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .child(text(u.name.clone()).font(k.ty.small_medium).color(k.c.text_base).truncate())
+                    .child(text(s.cfg.as_ref().map(|c| c.base_url().trim_start_matches("https://").to_owned()).unwrap_or_default()).font(k.ty.small).color(k.c.text_faint).truncate()),
+            )
+    });
+    let mut sb = Sidebar::new().label("Listas").inset(0.0).row_gap(1.0).header_padding(4.0, 8.0).section(SidebarSection::new("Para mim").key("sec-mine").rows(builtin));
+    if !filters.is_empty() {
+        sb = sb.section(SidebarSection::new("Filtros favoritos").key("sec-filters").count(filters.len()).rows(filters));
+    }
+    if !searches.is_empty() {
+        sb = sb.section(SidebarSection::new("Busca").key("sec-search").rows(searches));
+    }
+    if let Some(me) = me {
+        sb = sb.footer(me);
+    }
+    sb.build(k)
+}

@@ -1,0 +1,24 @@
+//! Jira for the people doing the work: the REST client, ADF ⇄ Markdown, the local cache and the
+//! everyday lists. Shared by the desktop app (`jbb`) and the MCP server (`jbb-mcp`).
+
+pub mod adf;
+pub mod board;
+pub mod capture;
+pub mod config;
+pub mod corrections;
+pub mod github;
+pub mod inbox;
+pub mod ipc;
+pub mod jira;
+pub mod model;
+pub mod settings;
+pub mod state_db;
+pub mod store;
+pub mod time;
+pub mod views;
+
+pub use config::Config;
+pub use jira::{Client, Error, FieldIds};
+pub use model::*;
+pub use state_db::StateDb;
+pub use store::Store;

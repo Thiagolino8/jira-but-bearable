@@ -1,0 +1,357 @@
+//! The list pane: the open list's cards, grouped by status where that helps, built only where
+//! the viewport is.
+
+use std::borrow::Cow;
+
+use jbb_core::inbox::{Band, Signal};
+use jbb_core::model::Card;
+use jbb_core::time;
+use rune::{El, GrowthSpec, ScrollSpec, col, el, icon, memo, row, text};
+use rune_kit::{ControlSize, IconButton, IconButtonVariant, Menu, MenuItem, ScrollBar, Spinner};
+
+use crate::filters::{self, Dim};
+use crate::state::{App, Menu as Open, Row};
+use crate::theme::{self, Look};
+
+pub const WIDTH: f32 = 392.0;
+const CARD_H: f32 = 62.0;
+/// A card of "Agora": its reasons on a line of their own.
+const NOW_H: f32 = 88.0;
+const GROUP_H: f32 = 32.0;
+
+pub fn pane(s: &App, l: &'static Look, layer: &mut Vec<El>) -> El {
+    let k = &l.k;
+    let list = s.list();
+    let view = s.view(&s.current);
+    let total = s.cards().len();
+    // A band closed still counts its cards.
+    let shown = s.rows.iter().map(|r| match r {
+        Row::Card(_) if !s.in_inbox() => 1,
+        Row::Band(_, n) => *n,
+        _ => 0,
+    }).sum::<usize>();
+    let count = if s.filter().is_some() { format!("{shown} de {total}") } else { total.to_string() };
+    let loading = list.is_some_and(|x| x.loading);
+    let status = match list {
+        Some(x) if x.error.is_some() => text("Falhou ao atualizar").font(k.ty.small).color(k.c.danger.fg),
+        Some(x) if x.fetched_ms > 0 => text(format!("atualizado {}", ago(x.fetched_ms.div_euclid(1000)))).font(k.ty.small).color(k.c.text_faint),
+        _ => text("").font(k.ty.small),
+    };
+    let header = col()
+        .key("list-header")
+        .w_full()
+        .px(16.0)
+        .pt(14.0)
+        .pb(10.0)
+        .gap(2.0)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(text(view.map_or(String::new(), |v| v.title.clone())).font(k.ty.body_medium).color(k.c.text_strong).truncate().shrink())
+                .child(text(count).font(l.mono(11.0)).color(k.c.text_faint))
+                .child(el().grow(1.0))
+                .child(if loading { Spinner::new().build(k).key("list-spinner") } else { status.key("list-status") })
+                .child(filter_menu(s, l, layer)),
+        )
+        .child(text(view.map_or(String::new(), |v| v.hint.clone())).font(k.ty.small).color(k.c.text_faint).truncate())
+        .children(active_filters(s, l));
+
+    let body = if s.rows.is_empty() {
+        empty(s, l)
+    } else {
+        col()
+            .key("list-scroll")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(
+                col()
+                    .key("list-rows")
+                    .w_full()
+                    .pb(24.0)
+                    .growth(GrowthSpec::default())
+                    .virtual_rows(s.rows.len(), CARD_H, row_key, move |s: &App, i| build_row(s, i, l))
+                    .virtual_rows_version(s.rows_version),
+            )
+            .scroll_bar(k)
+    };
+    col()
+        .key("list-pane")
+        .w(WIDTH)
+        .h_full()
+        .min_h(0.0)
+        .fill(k.c.bg_base)
+        .border_sides([0.0, 1.0, 0.0, 0.0], k.c.border_weak)
+        .child(header)
+        .child(body)
+}
+
+/// The funnel next to the list's title: a menu of every value the list's cards have, by
+/// dimension, each a checkbox.
+fn filter_menu(s: &App, l: &Look, layer: &mut Vec<El>) -> El {
+    let k = &l.k;
+    let f = s.filter().cloned().unwrap_or_default();
+    let active = !f.is_empty();
+    let trigger = IconButton::new(&theme::FUNNEL)
+        .variant(if active { IconButtonVariant::Ghost } else { IconButtonVariant::GhostMuted })
+        .control_size(ControlSize::Small)
+        .help("Filtrar lista (F)")
+        .on_press(|s: &mut App| s.open_menu(Open::Filter))
+        .build(k)
+        .key("filter-button");
+    // The dot that says filters are on: inside the button (the menu's trigger keeps its role).
+    let trigger = if active { trigger.child(el().absolute(18.0, 3.0).w(6.0).h(6.0).radius(3.0).fill(l.accent).a11y_hidden()) } else { trigger };
+    let mut menu = Menu::new("filter-menu").trigger(trigger).open(s.menu == Some(Open::Filter)).on_close(|s: &mut App| s.menu = None).label("Filtrar lista").min_width(240.0);
+    let cards = s.cards();
+    let at = s.filter_at();
+    let mut any = false;
+    for d in Dim::ALL {
+        let choices = filters::choices(cards, d, &f);
+        // A dimension every card shares narrows nothing, unless it's already chosen.
+        if choices.len() < 2 && !f.narrows(d) {
+            continue;
+        }
+        any = true;
+        menu = menu.group_label(d.label());
+        for c in choices {
+            let at = at.clone();
+            menu = menu.item(
+                MenuItem::new(c.label.clone())
+                    .key(format!("filter-{d:?}-{}", c.key))
+                    .a11y_label(format!("{}: {}, {} {}", d.label(), c.label, c.count, if c.count == 1 { "card" } else { "cards" }))
+                    .checked(c.checked)
+                    .badge(c.count.to_string())
+                    .on_select(move |s: &mut App| s.toggle_filter(&at, d, &c)),
+            );
+        }
+    }
+    if !any {
+        menu = menu.item(MenuItem::new("Nada para filtrar nesta lista").disabled(true));
+    }
+    if active {
+        menu = menu.separator().item(MenuItem::new("Limpar filtros").key("filter-clear").on_select(move |s: &mut App| {
+            s.edit_filter(&at, filters::Edit::ClearAll);
+            s.menu = None;
+        }));
+    }
+    menu.build(k, layer)
+}
+
+/// One chip per filtered dimension under the title; its × drops that dimension.
+fn active_filters(s: &App, l: &Look) -> Option<El> {
+    let k = &l.k;
+    let f = s.filter()?;
+    let cards = s.cards();
+    let at = s.filter_at();
+    let chips = f.dims().map(|d| {
+        let at = at.clone();
+        row()
+            .key(format!("filter-chip-{d:?}"))
+            .h(24.0)
+            .pl(8.0)
+            .pr(4.0)
+            .gap(4.0)
+            .center_y()
+            .radius(k.radius.md)
+            .border(1.0, k.c.border_weak)
+            .fill(k.c.layer_01)
+            .max_w(WIDTH - 32.0)
+            .child(text(filters::summary(cards, d, f)).font(k.ty.small).color(k.c.text_base).truncate().shrink().min_w(0.0))
+            .child(
+                IconButton::new(&theme::CLOSE)
+                    .variant(IconButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Mini)
+                    .label(format!("Remover filtro de {}", d.label()))
+                    .on_press(move |s: &mut App| {
+                        s.edit_filter(&at, filters::Edit::Clear(d));
+                    })
+                    .build(k)
+                    .key(format!("filter-chip-x-{d:?}")),
+            )
+    });
+    Some(row().key("filter-chips").w_full().pt(6.0).gap(6.0).flex_wrap().children(chips))
+}
+
+fn row_key(s: &App, i: usize) -> Cow<'_, str> {
+    match s.rows.get(i) {
+        Some(Row::Group(cat, _)) => Cow::Owned(format!("group-{cat:?}")),
+        Some(Row::Band(b, _)) => Cow::Owned(format!("band-{b:?}")),
+        Some(Row::Note(_)) => Cow::Owned(format!("note-{i}")),
+        Some(Row::Card(c)) => Cow::Owned(format!("row-{}", s.cards().get(*c).map_or("", |c| c.key.as_str()))),
+        None => Cow::Borrowed("row-none"),
+    }
+}
+
+fn build_row(s: &App, i: usize, l: &Look) -> El {
+    match s.rows.get(i) {
+        Some(Row::Group(cat, n)) => group(l, cat.label(), *n, theme::status_mark(l, *cat, 12.0)),
+        Some(Row::Band(Band::Later, n)) => later(l, *n, s.inbox.later_open),
+        Some(Row::Band(b, n)) => group(l, b.title(), *n, el()),
+        Some(Row::Note(t)) => note(l, t),
+        Some(Row::Card(c)) => {
+            let Some(card) = s.cards().get(*c) else { return el() };
+            let selected = s.selected.as_deref() == Some(card.key.as_str());
+            let me = s.me.as_ref().map(|u| u.account_id.as_str());
+            let (why, tall) = reasons(s, card);
+            memo(&card.key, (card, selected, l.dark, me, &why, tall), || card_row(card, selected, me, &why, tall, l))
+        }
+        None => el(),
+    }
+}
+
+fn group(l: &Look, label: &str, n: usize, mark: El) -> El {
+    let k = &l.k;
+    row()
+        .w_full()
+        .h(GROUP_H)
+        .px(16.0)
+        .pt(8.0)
+        .gap(7.0)
+        .center_y()
+        .child(mark)
+        .child(text(label.to_owned()).font(k.ty.small_medium).color(k.c.text_muted))
+        .child(text(n.to_string()).font(l.mono(11.0)).color(k.c.text_faint))
+        .role("heading")
+}
+
+/// "Pode esperar": closed, only its count; a press (or Tab) opens it.
+fn later(l: &Look, n: usize, open: bool) -> El {
+    let k = &l.k;
+    let title = Band::Later.title();
+    row()
+        .w_full()
+        .h(GROUP_H)
+        .px(16.0)
+        .pt(8.0)
+        .gap(7.0)
+        .center_y()
+        .focusable(true)
+        .focus_ring(2.0, 1.0, k.c.border_focus)
+        .cursor(rune::Cursor::Pointer)
+        .hover_fill(k.c.hover)
+        .role("button")
+        .expanded(open)
+        .label(format!("{title}, {n} {}. {} (Tab)", if n == 1 { "card" } else { "cards" }, if open { "Esconder" } else { "Mostrar" }))
+        .on_press(|s: &mut App| s.toggle_later())
+        .child(icon(if open { &theme::CHEVRON_DOWN } else { &theme::CHEVRON_RIGHT }, 12.0).color(k.c.icon_faint))
+        .child(text(title).font(k.ty.small_medium).color(k.c.text_muted))
+        .child(text(n.to_string()).font(l.mono(11.0)).color(k.c.text_faint))
+}
+
+fn note(l: &Look, t: &str) -> El {
+    let k = &l.k;
+    row().w_full().px(16.0).py(6.0).child(text(t.to_owned()).font(k.ty.small).color(k.c.text_faint).wrap())
+}
+
+/// The inbox's reasons for a card, as chips: two in "Agora" (on a line of their own), one in
+/// "Em seguida"; in "Aguardando resposta", who it waits for; and whether its comments weren't
+/// all read.
+fn reasons(s: &App, c: &Card) -> (Vec<String>, bool) {
+    let Some((scored, facts, band)) = s.inbox_scored(c) else { return (Vec::new(), false) };
+    let n = match band {
+        Some(Band::Now) => 2,
+        Some(Band::Next) => 1,
+        Some(Band::Waiting) => return (scored.reasons.iter().filter(|r| r.signal == Signal::Waiting).map(|r| r.text.clone()).collect(), false),
+        _ => 0,
+    };
+    // "leitura parcial" takes one of the band's places: it's what the comment reason can't say.
+    let partial = facts.comments_partial && n > 0;
+    let mut why: Vec<String> = scored.reasons.iter().take(n - usize::from(partial)).map(|r| r.text.clone()).collect();
+    if partial {
+        why.push("leitura parcial".into());
+    }
+    (why, band == Some(Band::Now))
+}
+
+/// "agora", "há 5 min", "ontem", "em 12 mar": `time::relative` read as a past moment.
+pub fn ago(at: i64) -> String {
+    let r = time::relative(at, time::now());
+    if r == "agora" || r == "ontem" {
+        r
+    } else if r.ends_with(" min") || r.ends_with(" h") || r.ends_with(" d") {
+        format!("há {r}")
+    } else {
+        format!("em {r}")
+    }
+}
+
+fn reason_chip(l: &Look, t: &str) -> El {
+    let k = &l.k;
+    row().h(20.0).px(7.0).center_y().radius(k.radius.md).fill(l.accent.alpha(0.12)).child(text(t.to_owned()).font(k.ty.small_medium).color(l.accent).truncate().max_w(220.0))
+}
+
+/// `me`: the signed-in account, whose avatar would only repeat on every row of "Meu trabalho".
+/// `why`: the inbox's reasons; `tall`: on a line of their own (else the first stands in for the
+/// parent).
+pub fn card_row(c: &Card, selected: bool, me: Option<&str>, why: &[String], tall: bool, l: &Look) -> El {
+    let k = &l.k;
+    let key = c.key.clone();
+    let summary = text(c.summary.clone()).font(k.ty.ui_medium).color(if c.status.category == jbb_core::Category::Done { k.c.text_muted } else { k.c.text_base }).truncate().shrink().min_w(0.0);
+    let mut meta = row()
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(theme::kind_mark(l, c.kind.kind(), 12.0))
+        .child(text(c.key.clone()).font(l.mono(11.0)).color(k.c.text_muted))
+        .child(text(c.status.name.clone()).font(k.ty.small).color(l.category(c.status.category)).truncate().max_w(140.0));
+    if let (false, Some(w)) = (tall, why.first()) {
+        meta = meta.child(reason_chip(l, w));
+    } else if let Some(p) = &c.parent {
+        meta = meta.child(text("·").font(k.ty.small).color(k.c.text_faint)).child(text(p.summary.clone()).font(k.ty.small).color(k.c.text_faint).truncate().shrink().min_w(0.0));
+    }
+    let who = match &c.assignee {
+        Some(u) if me == Some(u.account_id.as_str()) => None,
+        Some(u) => Some(theme::avatar(l, &u.account_id, &u.name, 20.0)),
+        None => Some(theme::nobody(l, 18.0)),
+    };
+    let trailing = col()
+        .gap(5.0)
+        .items_end()
+        .child(text(time::relative(c.updated(), time::now())).font(k.ty.small).color(k.c.text_faint))
+        .child(row().gap(6.0).center_y().children(c.priority.as_deref().and_then(|p| theme::priority_mark(l, p))).children(who));
+    let h = if tall { NOW_H } else { CARD_H };
+    let bar = el().absolute(0.0, 10.0).w(2.5).h(h - 20.0).radius(1.25).fill(if selected { l.accent } else { l.accent.alpha(0.0) });
+    row()
+        .key(format!("card-{}", c.key))
+        .w_full()
+        .h(h)
+        .pl(14.0)
+        .pr(14.0)
+        .gap(10.0)
+        .center_y()
+        .fill(if selected { k.c.layer_02 } else { k.c.layer_02.alpha(0.0) })
+        .hover_fill(k.c.hover)
+        .cursor(rune::Cursor::Pointer)
+        .role("option")
+        .checked(selected)
+        .label(if why.is_empty() { format!("{} {}", c.key, c.summary) } else { format!("{} {}. {}", c.key, c.summary, why.join(", ")) })
+        .on_press_tx(move |s: &mut App, tx| s.select(&key, false, tx))
+        .child(bar)
+        .child(el().pt(13.0).self_start().child(theme::status_mark(l, c.status.category, 15.0)))
+        .child(col().grow(1.0).shrink().min_w(0.0).gap(5.0).child(summary).child(meta).children(tall.then(|| row().gap(6.0).children(why.iter().map(|w| reason_chip(l, w))))))
+        .child(trailing)
+}
+
+fn empty(s: &App, l: &Look) -> El {
+    let k = &l.k;
+    let list = s.list();
+    let (title, body) = match list {
+        Some(x) if x.error.is_some() => ("Não deu para carregar", x.error.clone().unwrap_or_default()),
+        Some(x) if x.loading => ("Carregando…", String::new()),
+        None => ("Carregando…", String::new()),
+        _ if s.filter().is_some() && !s.cards().is_empty() => ("Nenhum card com estes filtros", "Mude os filtros (F) ou limpe-os para ver a lista toda.".to_owned()),
+        _ if s.in_inbox() => ("Nada pede sua atenção agora", "Cards com correção, comentário novo, prazo perto ou parados há tempo demais aparecem aqui.".to_owned()),
+        _ => ("Nada por aqui", "Quando aparecer algo nesta lista, ele surge aqui.".to_owned()),
+    };
+    col()
+        .key("list-empty")
+        .w_full()
+        .grow(1.0)
+        .padding(28.0)
+        .gap(6.0)
+        .child(text(title).font(k.ty.ui_medium).color(k.c.text_muted))
+        .child(text(body).font(k.ty.small).color(k.c.text_faint).wrap())
+}

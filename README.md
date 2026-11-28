@@ -1,0 +1,146 @@
+# jira-but-bearable
+
+Cliente desktop do Jira Cloud para quem pega card, lê história e move status. Não tem dashboards, relatórios nem gestão de board. O foco é achar o card, ler o card e mudar o card.
+
+O app é escrito em Rust com [Rune](https://github.com/anomalyco/rune), que desenha a interface na GPU. Ele fala direto com a API REST v3 do Jira e guarda tudo num SQLite local. Por isso abrir um card que já passou pela lista é instantâneo, e a busca local responde a cada tecla.
+
+O repositório tem três crates:
+
+| Crate | O que é |
+| --- | --- |
+| `jbb-core` | Cliente da API do Jira, conversão ADF ↔ Markdown, cache SQLite com FTS5, config e IPC |
+| `jbb-app` | O app desktop (`jbb`) |
+| `jbb-mcp` | Servidor MCP por stdio (`jbb-mcp`) para agentes de IA usarem o Jira pelo mesmo cache |
+
+## O que dá para fazer
+
+- Ver as listas do dia a dia: meus cards abertos, sprint atual, livres na sprint, vistos recentemente no Jira, observando, criados por mim, entregues e abertos neste app. Os filtros favoritos do Jira aparecem na barra lateral.
+- Buscar qualquer card com `Ctrl K`. O texto é buscado primeiro no cache local e, quando você para de digitar, no Jira. Uma chave como `PAG-123` abre direto. Texto começando com `:` roda como JQL.
+- Ler descrição e comentários renderizados em Markdown, com filhos, vínculos e anexos. Links para `/browse/CHAVE` abrem dentro do app.
+- Mudar status, pegar para si, trocar responsável e comentar em Markdown. A mudança aparece na hora e o app confirma com o Jira em seguida.
+- Fazer tudo pelo teclado. `?` mostra todos os atalhos.
+
+| Tecla | Ação |
+| --- | --- |
+| `j` / `k` | Próximo / anterior card |
+| `1`–`9`, `[`, `]` | Trocar de lista |
+| `Ctrl K` ou `/` | Buscar |
+| `s` | Mudar status |
+| `i` | Pegar para mim |
+| `a` | Mudar responsável |
+| `c`, depois `Ctrl Enter` | Comentar |
+| `y` / `Shift Y` | Copiar chave / link |
+| `o` | Abrir no navegador |
+| `r` | Recarregar lista |
+| `t` | Tema claro/escuro |
+
+## Desempenho
+
+- Nenhuma chamada de rede ou de disco roda na thread da interface, nem a leitura das credenciais na abertura. Cinco workers atendem as filas: o que você pediu agora vem antes de qualquer prefetch, e um worker nunca pega prefetch.
+- Ao carregar uma lista, o app busca em segundo plano o detalhe dos 25 primeiros cards. Ao selecionar um card, busca os vizinhos. Andar com `j`/`k` normalmente não espera rede.
+- A lista é virtualizada e só monta as linhas visíveis. Linhas e Markdown são memoizados pelo conteúdo, então um frame sem mudança não refaz layout de texto.
+- O cache sobrevive entre sessões. O app abre mostrando as listas da última vez e atualiza por cima.
+- A busca local do `Ctrl K` tem um worker só dela, que nunca espera rede. Um detalhe já sendo baixado não é pedido de novo.
+- O primeiro frame da cena de demonstração leva cerca de 7 ms de CPU num build de debug.
+
+## Baixar
+
+A página de [Releases](https://github.com/Thiagolino8/jira-but-bearable/releases) tem os pacotes de cada versão, gerados pelo CI:
+
+| Sistema | Arquivos |
+| --- | --- |
+| Linux x86_64 | `.deb` (Debian, Ubuntu), `.rpm` (Fedora, openSUSE), `.AppImage` (qualquer distro) e `.tar.gz` com os binários |
+| Windows x64 | instalador `-setup.exe`, `.msi` e `.zip` com os binários |
+| macOS Apple Silicon | `.dmg`, `.app.zip` e `.tar.gz` com os binários |
+
+O `SHA256SUMS.txt` traz o hash de cada arquivo.
+
+Os pacotes não têm assinatura de desenvolvedor. No Windows, o SmartScreen pode avisar na primeira execução: clique em "Mais informações" e depois em "Executar assim mesmo". No macOS, o app tem só assinatura ad-hoc, então o Gatekeeper bloqueia a primeira abertura. Para liberar, rode `xattr -dr com.apple.quarantine "/Applications/Jira but bearable.app"` ou abra o app com o botão direito e escolha "Abrir".
+
+Para publicar uma versão, suba a versão em `Cargo.toml` e envie a tag correspondente (`git tag v0.2.0 && git push origin v0.2.0`). O workflow `Release` falha se a tag não bater com a versão.
+
+## Compilar
+
+Requisitos: Rust 1.99.1, instalado automaticamente pelo `rust-toolchain.toml` via rustup. No Linux também são necessários os headers de Wayland/X11:
+
+```sh
+sudo apt install pkg-config libxkbcommon-dev libwayland-dev
+```
+
+```sh
+cargo build --release
+```
+
+Os binários ficam em `target/release/jbb` e `target/release/jbb-mcp`.
+
+## Entrar
+
+1. Crie um token de API em <https://id.atlassian.com/manage-profile/security/api-tokens>.
+2. Abra `jbb` e informe o site (`empresa` ou `empresa.atlassian.net`), o e-mail da conta Atlassian e o token.
+
+O app valida as credenciais com `GET /rest/api/3/myself` e grava em `~/.config/jira-but-bearable/config.json`, com permissão `0600` numa pasta `0700`, junto com o `accountId` confirmado. "Sair desta conta" na busca apaga esse arquivo. O cache fica em `~/.cache/jira-but-bearable/`, um banco SQLite por site e `accountId`, também só legível pelo dono. Se o token passar a responder por outra conta, o app encerra a sessão e pede login de novo.
+
+As variáveis `JIRA_SITE`, `JIRA_EMAIL` e `JIRA_API_TOKEN`, quando definidas, têm precedência sobre o arquivo.
+
+O token só é enviado para domínios do Jira Cloud (`*.atlassian.net`, `*.jira.com`, `*.jira-dev.com`). Para usar outro host, defina `JBB_CUSTOM_SITE` com esse host exato, por exemplo `JBB_CUSTOM_SITE=jira.empresa.com`.
+
+## Abrir um card pela linha de comando
+
+```sh
+jbb PAG-123
+```
+
+Se o app já estiver aberto, a chave vai para a janela existente por um socket Unix em `$XDG_RUNTIME_DIR/jira-but-bearable.sock` e o comando termina. Caso contrário, o app abre já com o card selecionado.
+
+## MCP
+
+`jbb-mcp` usa as mesmas credenciais e o mesmo cache do app. Entre uma vez pelo app, ou defina as variáveis de ambiente acima. O servidor relê as credenciais a cada chamada, então entrar com outra conta ou sair pelo app vale já para a próxima ferramenta. Se o token salvo passar a responder por outra conta, o servidor fecha o cache e recusa as ferramentas até as credenciais mudarem.
+
+Ferramentas expostas:
+
+| Ferramenta | O que faz |
+| --- | --- |
+| `jira_whoami` | Conta autenticada |
+| `jira_list` | Uma das listas do app (`mine`, `sprint`, `up-for-grabs`, `recent`, `watching`, `reported`, `done`) |
+| `jira_search` | Busca por texto ou JQL |
+| `jira_local_search` | Busca só no cache local, sem rede |
+| `jira_get_issue` | Card completo em Markdown, com comentários opcionais |
+| `jira_transitions` / `jira_transition` | Lista e aplica transições, por id, nome ou status de destino |
+| `jira_comment` | Comenta em Markdown |
+| `jira_assign` | Atribui a mim, a ninguém, a um `accountId` ou a um nome |
+| `jira_update_issue` | Edita título e descrição. A descrição é substituída inteira, e a ferramenta recusa a troca quando a descrição atual tem conteúdo que o Markdown não representa (menções, imagens, painéis, cores) ou uma estrutura que voltaria diferente, como uma tabela sem linha de cabeçalho |
+| `jira_create_issue` | Cria card |
+| `jbb_open` | Abre o card na janela do app. Com o app fechado, inicia o `jbb` que está na mesma pasta do `jbb-mcp` |
+
+### T3 Code / Claude Code
+
+```sh
+claude mcp add --scope user jira -- /caminho/para/jira-but-bearable/target/release/jbb-mcp
+```
+
+Ou, num `.mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "jira": {
+      "command": "/caminho/para/jira-but-bearable/target/release/jbb-mcp"
+    }
+  }
+}
+```
+
+## Desenvolvimento
+
+```sh
+cargo test --workspace
+cargo clippy --workspace --all-targets
+```
+
+Builds de debug renderizam cenas com dados fictícios sem precisar de conta no Jira:
+
+```sh
+cargo run -p jbb-app -- --snap /tmp/demo.png --scene demo --size 1320x840 --theme dark
+```
+
+Cenas disponíveis: `demo`, `light`, `palette`, `menu`, `help` e `signin`.
