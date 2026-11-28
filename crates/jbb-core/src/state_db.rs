@@ -550,7 +550,7 @@ mod tests {
     #[test]
     fn two_handles_share_budget_and_reject_an_obsolete_triage_update() {
         let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("state.sqlite3");
+        let path = temp.path().join("acct").join("state.sqlite3");
         let mut a = StateDb::open(&path, None).unwrap();
         let mut b = StateDb::open(&path, None).unwrap();
         for db in [&mut a, &mut b] {
@@ -676,7 +676,7 @@ mod tests {
     #[test]
     fn a_future_state_schema_is_refused_with_its_visits_intact() {
         let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("state.sqlite3");
+        let path = temp.path().join("acct").join("state.sqlite3");
         let mut db = StateDb::open(&path, None).unwrap();
         db.visit(Some("9"), "PAG-9", 1).unwrap();
         let future = STEPS.len() as i64 + 1;
@@ -691,7 +691,8 @@ mod tests {
     #[test]
     fn opens_v1_state_and_preserves_visits_and_the_revision_counter() {
         let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("state.sqlite3");
+        let path = temp.path().join("acct").join("state.sqlite3");
+        std::fs::create_dir(path.parent().unwrap()).unwrap();
         let v1 = Connection::open(&path).unwrap();
         v1.execute_batch("
             CREATE TABLE visit (
