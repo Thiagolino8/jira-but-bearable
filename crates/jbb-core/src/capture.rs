@@ -219,31 +219,56 @@ mod tests {
     }
 
     #[test]
-    fn fields_take_the_inputs_the_form_has() {
-        let input = |v: Value| field(&v).map(|f| f.input);
-        assert_eq!(input(meta("summary", json!({ "type": "string", "system": "summary" }), true)), Some(Input::Text));
-        assert_eq!(input(meta("description", json!({ "type": "string", "system": "description" }), false)), Some(Input::LongText));
-        assert_eq!(input(meta("parent", json!({ "type": "issuelink", "system": "parent" }), true)), Some(Input::Parent));
-        assert_eq!(input(meta("assignee", json!({ "type": "user", "system": "assignee" }), false)), Some(Input::User));
-        assert_eq!(input(meta("duedate", json!({ "type": "date", "system": "duedate" }), false)), Some(Input::Date));
-        let tf = "com.atlassian.jira.plugin.system.customfieldtypes:textfield";
-        assert_eq!(input(meta("customfield_1", json!({ "type": "string", "custom": tf }), true)), Some(Input::Text));
-        let ta = "com.atlassian.jira.plugin.system.customfieldtypes:textarea";
-        assert_eq!(input(meta("customfield_2", json!({ "type": "string", "custom": ta }), true)), Some(Input::LongText));
-        let mut select = meta("customfield_3", json!({ "type": "option", "custom": "x:select" }), true);
-        select["allowedValues"] = json!([{ "id": "1", "value": "Alta" }, { "id": "2", "value": "Velha", "disabled": true }]);
-        assert_eq!(input(select), Some(Input::Choice(vec![("1".into(), "Alta".into())])));
-        let mut priority = meta("priority", json!({ "type": "priority", "system": "priority" }), false);
-        priority["allowedValues"] = json!([{ "id": "3", "name": "Média" }]);
-        assert_eq!(input(priority), Some(Input::Choice(vec![("3".into(), "Média".into())])));
-        assert_eq!(input(meta("components", json!({ "type": "array", "items": "component" }), true)), Some(Input::Unsupported));
-        assert_eq!(input(meta("customfield_4", json!({ "type": "option" }), true)), Some(Input::Unsupported), "no option to choose");
-        assert_eq!(input(meta("project", json!({ "type": "project", "system": "project" }), true)), None);
-        // A default makes a required field one Jira fills itself.
-        let mut defaulted = meta("reporter", json!({ "type": "user", "system": "reporter" }), true);
-        defaulted["hasDefaultValue"] = json!(true);
-        let defaulted = field(&defaulted).expect("a field");
-        assert!(defaulted.required && defaulted.default && !defaulted.needed());
+    fn field_metadata_selects_form_inputs() {
+        for (name, id, schema, required, input) in [
+            ("summary", "summary", json!({ "type": "string", "system": "summary" }), true, Input::Text),
+            ("description", "description", json!({ "type": "string", "system": "description" }), false, Input::LongText),
+            ("environment", "environment", json!({ "type": "string", "system": "environment" }), false, Input::LongText),
+            ("parent", "parent", json!({ "type": "issuelink", "system": "parent" }), true, Input::Parent),
+            ("assignee", "assignee", json!({ "type": "user", "system": "assignee" }), false, Input::User),
+            ("due date", "duedate", json!({ "type": "date", "system": "duedate" }), false, Input::Date),
+            ("custom text", "customfield_1", json!({ "type": "string", "custom": "com.atlassian.jira.plugin.system.customfieldtypes:textfield" }), true, Input::Text),
+            ("custom Markdown", "customfield_2", json!({ "type": "string", "custom": "x:textarea" }), true, Input::LongText),
+            ("custom URL", "customfield_3", json!({ "type": "string", "custom": "x:url" }), false, Input::Text),
+            ("unsupported array", "components", json!({ "type": "array", "items": "component" }), true, Input::Unsupported),
+        ] {
+            assert_eq!(field(&meta(id, schema, required)), Some(f(id, input, required)), "{name}");
+        }
+    }
+
+    #[test]
+    fn field_metadata_keeps_only_usable_choices() {
+        for (name, kind, allowed, expected) in [
+            ("enabled choices keep Jira order", "option", Some(json!([
+                { "id": "3", "value": "Alta" }, { "id": "2", "value": "Velha", "disabled": true },
+                { "id": "1", "value": "Média", "disabled": false }, { "value": "Sem ID" }, { "id": "4" },
+            ])), Input::Choice(vec![("3".into(), "Alta".into()), ("1".into(), "Média".into())])),
+            ("priority uses name", "priority", Some(json!([{ "id": "3", "name": "Média" }])), Input::Choice(vec![("3".into(), "Média".into())])),
+            ("options null", "option", Some(Value::Null), Input::Unsupported),
+            ("options absent", "option", None, Input::Unsupported),
+            ("all options disabled", "option", Some(json!([{ "id": "2", "value": "Velha", "disabled": true }])), Input::Unsupported),
+        ] {
+            let mut v = meta("choice", json!({ "type": kind }), true);
+            if let Some(allowed) = allowed {
+                v["allowedValues"] = allowed;
+            }
+            assert_eq!(field(&v), Some(f("choice", expected, true)), "{name}");
+        }
+    }
+
+    #[test]
+    fn field_metadata_resolves_ids_and_jira_defaults() {
+        for (name, value, expected) in [
+            ("project is set by capture", json!({ "fieldId": "project" }), None),
+            ("issue type is set by capture", json!({ "key": "issuetype" }), None),
+            ("missing identifier", json!({ "name": "Unknown" }), None),
+            ("fieldId takes precedence", json!({ "fieldId": "assignee", "key": "old", "name": "Pessoa", "required": true, "hasDefaultValue": true, "schema": { "type": "user" } }),
+                Some(Field { id: "assignee".into(), name: "Pessoa".into(), input: Input::User, required: true, default: true })),
+            ("key and name fallback", json!({ "key": "duedate", "schema": { "type": "date" } }),
+                Some(Field { id: "duedate".into(), name: "duedate".into(), input: Input::Date, required: false, default: false })),
+        ] {
+            assert_eq!(field(&value), expected, "{name}");
+        }
     }
 
     fn f(id: &str, input: Input, required: bool) -> Field {
@@ -252,16 +277,15 @@ mod tests {
 
     #[test]
     fn the_form_leads_with_what_a_card_needs_then_what_jira_requires() {
-        let all = vec![
-            f("labels", Input::Unsupported, false),
-            f("customfield_9", Input::Date, true),
-            f("assignee", Input::User, false),
-            f("description", Input::LongText, false),
-            f("summary", Input::Text, true),
-            f("customfield_8", Input::Text, true),
-        ];
-        let ids: Vec<_> = form(all).into_iter().map(|f| f.id).collect();
-        assert_eq!(ids, ["summary", "description", "assignee", "customfield_9", "customfield_8"]);
+        let summary = f("summary", Input::Text, true);
+        let description = f("description", Input::LongText, false);
+        let parent = f("parent", Input::Parent, false);
+        let assignee = f("assignee", Input::User, false);
+        let date = f("customfield_9", Input::Date, true);
+        let text = f("customfield_8", Input::Text, true);
+        let defaulted = Field { default: true, ..f("reporter", Input::User, true) };
+        let all = vec![f("labels", Input::Unsupported, false), date.clone(), assignee.clone(), defaulted, parent.clone(), description.clone(), summary.clone(), text.clone()];
+        assert_eq!(form(all), [summary, description, parent, assignee, date, text]);
     }
 
     #[test]
@@ -277,59 +301,90 @@ mod tests {
         let values: BTreeMap<String, String> =
             [("summary", " Pix falha "), ("description", ""), ("parent", "pag-12"), ("assignee", ME), ("customfield_3", "1"), ("duedate", "2028-02-29")].map(|(k, v)| (k.to_owned(), v.to_owned())).into();
         let b = body("100", "10001", &fields, &values, "acc-1", "d-1").expect("a body");
-        assert_eq!(b["fields"]["project"], json!({ "id": "100" }));
-        assert_eq!(b["fields"]["issuetype"], json!({ "id": "10001" }));
-        assert_eq!(b["fields"]["summary"], json!("Pix falha"));
-        assert!(b["fields"].get("description").is_none(), "an empty optional field isn't sent");
-        assert_eq!(b["fields"]["parent"], json!({ "key": "PAG-12" }));
-        assert_eq!(b["fields"]["assignee"], json!({ "accountId": "acc-1" }));
-        assert_eq!(b["fields"]["customfield_3"], json!({ "id": "1" }));
-        assert_eq!(b["fields"]["duedate"], json!("2028-02-29"));
-        assert_eq!(b["properties"], json!([{ "key": PROPERTY, "value": "d-1" }]));
+        assert_eq!(b, json!({
+            "fields": {
+                "project": { "id": "100" }, "issuetype": { "id": "10001" }, "summary": "Pix falha",
+                "parent": { "key": "PAG-12" }, "assignee": { "accountId": "acc-1" },
+                "customfield_3": { "id": "1" }, "duedate": "2028-02-29",
+            },
+            "properties": [{ "key": PROPERTY, "value": "d-1" }],
+        }));
+    }
 
-        let with = |id: &str, v: &str| {
-            let mut values = values.clone();
-            values.insert(id.into(), v.into());
-            body("100", "10001", &fields, &values, "acc-1", "d-1")
-        };
-        assert_eq!(with("summary", "  "), Err("Preencha SUMMARY.".into()));
-        let nobody = with("assignee", "").expect("a body");
-        assert_eq!(nobody["fields"]["assignee"], Value::Null, "nobody, not a lead Jira puts there");
-        // With a default: left empty, Jira's; nobody only when chosen, and never when required.
-        let mut defaulted = fields.clone();
-        defaulted[3].default = true;
-        let pick = |fields: &[Field], v: &str| {
-            let mut values = values.clone();
-            values.insert("assignee".into(), v.into());
-            body("100", "10001", fields, &values, "acc-1", "d-1")
-        };
-        assert!(pick(&defaulted, "").expect("a body")["fields"].get("assignee").is_none(), "the default");
-        assert_eq!(pick(&defaulted, NOBODY).expect("a body")["fields"]["assignee"], Value::Null);
-        defaulted[3].required = true;
-        assert!(pick(&defaulted, NOBODY).is_err(), "Jira requires someone");
-        assert!(pick(&defaulted, "").expect("a body")["fields"].get("assignee").is_none());
-        assert!(with("parent", "pix").is_err());
-        assert!(with("duedate", "2027-02-29").is_err(), "not a leap year");
-        assert!(with("duedate", "29/02/2028").is_err());
-        assert!(with("customfield_3", "9").is_err(), "an option the type doesn't have");
-        let blocked = [fields.clone(), vec![f("components", Input::Unsupported, true)]].concat();
-        assert_eq!(body("100", "10001", &blocked, &values, "acc-1", "d-1"), Err("Este tipo pede COMPONENTS; crie no Jira.".into()));
+    #[test]
+    fn the_body_distinguishes_assignee_defaults_from_explicit_choices() {
+        for (name, required, default, value, expected) in [
+            ("empty without a default clears assignee", false, false, "", Ok(Some(Value::Null))),
+            ("empty with a default omits assignee", false, true, "", Ok(None)),
+            ("nobody overrides a default", false, true, NOBODY, Ok(Some(Value::Null))),
+            ("me overrides a default", true, true, ME, Ok(Some(json!({ "accountId": "acc-1" })))),
+            ("required field can use its default", true, true, "", Ok(None)),
+            ("required field cannot choose nobody", true, true, NOBODY, Err("Escolha alguém em ASSIGNEE.")),
+            ("required field without a default cannot be blank", true, false, " ", Err("Escolha alguém em ASSIGNEE.")),
+            ("unrecognized user requires a new choice", false, false, "ana", Err("Escolha ASSIGNEE de novo.")),
+        ] {
+            let fields = [Field { default, ..f("assignee", Input::User, required) }];
+            let values = BTreeMap::from([("assignee".into(), value.into())]);
+            let result = body("100", "101", &fields, &values, "acc-1", "draft");
+            assert_eq!(result.as_ref().map(|b| b["fields"].get("assignee").cloned()).map_err(String::as_str), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn invalid_form_values_identify_the_field() {
+        for (name, field, value, error) in [
+            ("blank required text", f("summary", Input::Text, true), "  ", "Preencha SUMMARY."),
+            ("invalid issue key", f("parent", Input::Parent, false), "pix", "PARENT: “pix” não é uma chave de card (ex.: ABC-123)."),
+            ("invalid leap day", f("duedate", Input::Date, false), "2027-02-29", "DUEDATE: escreva a data como AAAA-MM-DD."),
+            ("invalid date format", f("duedate", Input::Date, false), "29/02/2028", "DUEDATE: escreva a data como AAAA-MM-DD."),
+            ("invalid choice", f("customfield_3", Input::Choice(vec![("1".into(), "Alta".into())]), true), "9", "Escolha CUSTOMFIELD_3 de novo."),
+        ] {
+            let values = BTreeMap::from([(field.id.clone(), value.into())]);
+            assert_eq!(body("100", "101", &[field], &values, "acc-1", "draft"), Err(error.into()), "{name}");
+        }
+    }
+
+    #[test]
+    fn capture_serializes_markdown_and_lets_jira_fill_a_required_unsupported_field() {
+        let description = field(&meta("description", json!({ "type": "string", "system": "description" }), false)).unwrap();
+        let mut components = meta("components", json!({ "type": "array", "items": "component" }), true);
+        let values = BTreeMap::from([("description".into(), "O **Pix** falha".into())]);
+        let submit = |components: &Value| body("100", "101", &[description.clone(), field(components).unwrap()], &values, "me", "draft");
+        assert_eq!(submit(&components), Err("Este tipo pede COMPONENTS; crie no Jira.".into()));
+        components["hasDefaultValue"] = json!(true);
+        assert_eq!(submit(&components).unwrap(), json!({
+            "fields": {
+                "project": { "id": "100" }, "issuetype": { "id": "101" },
+                "description": { "version": 1, "type": "doc", "content": [{ "type": "paragraph", "content": [
+                    { "type": "text", "text": "O " },
+                    { "type": "text", "text": "Pix", "marks": [{ "type": "strong" }] },
+                    { "type": "text", "text": " falha" },
+                ] }] },
+            },
+            "properties": [{ "key": PROPERTY, "value": "draft" }],
+        }));
     }
 
     #[test]
     fn only_an_answer_lost_or_failed_on_jiras_side_leaves_the_card_unsure() {
-        assert!(unsure(&jira::Error::Network("timeout".into())));
-        assert!(unsure(&jira::Error::Http(502, String::new())));
-        assert!(unsure(&jira::Error::Parse("sem key".into())));
-        assert!(!unsure(&jira::Error::Http(400, "summary: obrigatório".into())));
-        assert!(!unsure(&jira::Error::RateLimited { status: 429, retry_after: None }));
-        assert!(!unsure(&jira::Error::Budget { retry_after: 3 }));
+        for (error, expected) in [
+            (jira::Error::Network("timeout".into()), true),
+            (jira::Error::Http(500, String::new()), true),
+            (jira::Error::Parse("sem key".into()), true),
+            (jira::Error::Http(499, String::new()), false),
+            (jira::Error::Http(429, String::new()), false),
+            (jira::Error::RateLimited { status: 429, retry_after: None }, false),
+            (jira::Error::Budget { retry_after: 3 }, false),
+            (jira::Error::Ended, false),
+        ] {
+            assert_eq!(unsure(&error), expected, "{error:?}");
+        }
     }
 
     #[test]
     fn the_search_for_a_lost_answer_starts_a_minute_before_the_sending() {
         let q = recent("PAG", 1_000_000, 1_000_000 + 61_000);
         assert_eq!(q, "project = \"PAG\" AND reporter = currentUser() AND created >= \"-3m\" ORDER BY created DESC");
-        assert!(recent("PAG", 5, 5).contains("\"-1m\""));
+        assert_eq!(recent("PAG", 5, 5), "project = \"PAG\" AND reporter = currentUser() AND created >= \"-1m\" ORDER BY created DESC");
     }
 }

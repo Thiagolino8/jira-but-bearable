@@ -244,7 +244,7 @@ impl App {
                 let project = c.project_key();
                 c.sending = true;
                 c.problem = None;
-                c.sent = Some((project.clone(), time::now_ms()));
+                c.sent = Some((project.clone(), (self.clock)()));
                 self.engine.send(Cmd::Capture { draft: c.id.clone(), project, body });
             }
             Err(e) => {

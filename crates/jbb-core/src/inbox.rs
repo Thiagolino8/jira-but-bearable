@@ -1243,7 +1243,8 @@ pub fn median(mut samples: Vec<i64>) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{IssueType, Status, User};
+    use crate::model::{Status, User};
+    use crate::test_support;
 
     const NOW: i64 = 1_705_325_400_000; // 2024-01-15 (a Monday) 13:30 UTC
     /// São Paulo's offset.
@@ -1259,12 +1260,11 @@ mod tests {
     }
 
     #[test]
-    fn a_known_priority_name_counts_over_the_default_id() {
-        let mut c = card("Low", Category::ToDo);
-        c.priority_id = "1".into();
-        assert_eq!(priority_rank(&c), 3);
-        c.priority = Some("P0".into());
-        assert_eq!(priority_rank(&c), 0, "an unknown name: by the id");
+    fn priority_rank_uses_the_known_name_then_the_id() {
+        for (name, id, rank) in [("Low", "1", 3), ("P0", "1", 0), ("Low", "", 3), ("Lowest", "", 4), ("Qualquer", "", 5)] {
+            let c = Card { priority_id: id.into(), ..card(name, Category::ToDo) };
+            assert_eq!(priority_rank(&c), rank, "{name} ({id})");
+        }
     }
 
     #[test]
@@ -1286,6 +1286,30 @@ mod tests {
     }
 
     #[test]
+    fn a_question_uses_custom_workdays_and_the_dst_offset_at_its_deadline() {
+        let ny = Zone(jiff::tz::TimeZone::posix("EST5EDT,M3.2.0,M11.1.0").unwrap());
+        let ms = |s: &str| s.parse::<jiff::Timestamp>().unwrap().as_millisecond();
+        let w = Weights {
+            work_days: WorkDays([true, false, false, false, false, true, false]),
+            work_hours: WorkHours { start_min: 8 * 60 + 15, end_min: 17 * 60 },
+            ..Weights::default()
+        };
+        let asked_at = ms("2026-03-07T20:30:00Z"); // Saturday 15:30 EST
+        let deadline = ms("2026-03-09T14:45:00Z"); // Monday 10:45 EDT, after Sunday off
+        assert_eq!(w.work_after(asked_at, WAIT_MS, &ny), Some(deadline));
+
+        let c = card("", Category::InProgress);
+        let f = Facts { asked: Some(Asked { at_ms: asked_at, to: Some("Ana Lima".into()) }), ..Facts::default() };
+        assert_eq!(score(&c, &f, &w, deadline - 1, &ny), Scored::default());
+        assert_eq!(score(&c, &f, &w, deadline, &ny), Scored {
+            points: 0, reasons: vec![Reason { signal: Signal::Waiting, points: 0, text: "Aguardando Ana ontem".into() }],
+        });
+        let actual: HashSet<_> = turns(&c, &f, &w, deadline - 1, &ny).into_iter().collect();
+        assert_eq!(actual, HashSet::from([deadline, ms("2026-03-10T04:00:00Z")]));
+        assert_eq!(turns(&c, &f, &w, deadline, &ny), [ms("2026-03-10T04:00:00Z")]);
+    }
+
+    #[test]
     fn a_card_waiting_for_an_answer_has_its_band_unless_worth_now() {
         let e = |key: &str, points, waiting| Entry { key: key.into(), points, priority: 3, updated_ms: 0, waiting };
         let b = arrange(vec![e("1", 20, true), e("2", 45, true), e("3", 0, true), e("4", 20, false)], &Weights::default(), None);
@@ -1295,89 +1319,71 @@ mod tests {
     #[test]
     fn my_newest_comment_asks_with_a_question_or_a_mention() {
         let mut c = comment("1", NOW, "me", &[]);
-        c.body = "O log está em https://x.io/a?b=1".into();
-        assert_eq!(asked(&c, "me"), None, "a link's question mark asks nothing");
-        c.body = "Pode ver [o log](https://x.io/a?b=1) e [está resolvido?](https://x.io/b)".into();
-        assert!(asked(&c, "me").is_some(), "a link's words do ask");
-        c.body = "Veja [o log](https://x.io/a?b=1).".into();
-        assert_eq!(asked(&c, "me"), None);
-        c.body = "Você viu [o log](https://x.io/a)?".into();
-        assert!(asked(&c, "me").is_some(), "asked right after a link");
-        c.body = "Log: [https://x.io/a?b=1](https://x.io/a?b=1)".into();
-        assert_eq!(asked(&c, "me"), None, "a pasted URL, as Jira writes it");
-        c.body = "Você viu [https://x.io/pix](https://x.io/pix)?".into();
-        assert!(asked(&c, "me").is_some(), "asked right after a pasted URL");
-        c.body = "Você viu <https://x.io/pix>?".into();
-        assert!(asked(&c, "me").is_some(), "asked right after an autolink");
-        c.body = "[Guia](https://wiki.x.io/Guia_(Pix)?oldid=42)".into();
-        assert_eq!(asked(&c, "me"), None, "a destination with parentheses goes whole");
-        c.body = "[Guia](https://wiki.x.io/Guia_(Pix)) ajuda?".into();
-        assert!(asked(&c, "me").is_some());
-        let code = serde_json::json!({"type": "doc", "version": 1, "content": [{"type": "paragraph", "content": [
-            {"type": "text", "text": "https://wiki.x.io/Guia_(Pix)?oldid=42", "marks": [{"type": "code"}]}
-        ]}]});
-        c.body = crate::adf::to_markdown(&code);
-        assert_eq!(asked(&c, "me"), None, "a URL in inline code goes whole");
-        c.body = "Veja https://wiki.x.io/Guia_(Pix)?oldid=42".into();
-        assert_eq!(asked(&c, "me"), None, "a bare URL with parentheses goes whole");
-        c.body = "Viu o guia (https://wiki.x.io/Guia_(Pix)?oldid=42)?".into();
-        assert!(asked(&c, "me").is_some(), "asked right after a URL in parentheses");
-        let quoted = serde_json::json!({"type": "doc", "version": 1, "content": [{"type": "paragraph", "content": [
-            {"type": "text", "text": "Está em “https://x.io/pix?a=1” agora."}
-        ]}]});
-        c.body = crate::adf::to_markdown(&quoted);
-        assert_eq!(asked(&c, "me"), None, "a URL in typographic quotes, cut on a char boundary");
-        c.body = "Viu “https://x.io/pix”?".into();
-        assert!(asked(&c, "me").is_some());
-        c.body = "Viu 'https://x.io/pix'?".into();
-        assert!(asked(&c, "me").is_some(), "closed by the single quote that opened it");
-        c.body = "Em https://x.io/it's?".into();
-        assert_eq!(asked(&c, "me"), None, "a single quote not opening it is the URL's");
-        c.body = "Isso ainda acontece?".into();
-        assert_eq!(asked(&c, "me"), Some(Asked { at_ms: NOW, to: None }));
+        let question = Some(Asked { at_ms: NOW, to: None });
+        for (name, body, asks) in [
+            ("query string", "O log está em https://x.io/a?b=1", false),
+            ("question as link text", "Pode ver [o log](https://x.io/a?b=1) e [está resolvido?](https://x.io/b)", true),
+            ("question in link destination", "Veja [o log](https://x.io/a?b=1).", false),
+            ("after a link", "Você viu [o log](https://x.io/a)?", true),
+            ("pasted URL", "Log: [https://x.io/a?b=1](https://x.io/a?b=1)", false),
+            ("after a pasted URL", "Você viu [https://x.io/pix](https://x.io/pix)?", true),
+            ("after an autolink", "Você viu <https://x.io/pix>?", true),
+            ("parentheses inside a link", "[Guia](https://wiki.x.io/Guia_(Pix)?oldid=42)", false),
+            ("after a link with parentheses", "[Guia](https://wiki.x.io/Guia_(Pix)) ajuda?", true),
+            ("parentheses inside bare URL", "Veja https://wiki.x.io/Guia_(Pix)?oldid=42", false),
+            ("after a URL in parentheses", "Viu o guia (https://wiki.x.io/Guia_(Pix)?oldid=42)?", true),
+            ("typographic quotes", "Viu “https://x.io/pix”?", true),
+            ("single quotes", "Viu 'https://x.io/pix'?", true),
+            ("apostrophe in a URL", "Em https://x.io/it's?", false),
+            ("plain question", "Isso ainda acontece?", true),
+        ] {
+            c.body = body.into();
+            assert_eq!(asked(&c, "me"), if asks { question.clone() } else { None }, "{name}");
+        }
+        assert_eq!(asked(&c, "ana"), None, "someone else's question");
+
         c.body = "@Caio e @Ana Lima, podem ver.".into();
         c.mentions = vec!["me".into(), "ana".into()];
         c.mention_names = vec!["Caio".into(), "Ana Lima".into()];
         assert_eq!(asked(&c, "me"), Some(Asked { at_ms: NOW, to: Some("Ana Lima".into()) }), "the first one not me");
-        assert_eq!(asked(&c, "ana"), None, "someone else's");
     }
 
     #[test]
-    fn the_sprint_end_signal_is_gone_at_its_end() {
-        let f = Facts { sprint_end_ms: Some(NOW), ..Facts::default() };
-        assert!(!score(&card("", Category::ToDo), &f, &Weights::default(), NOW, &tz()).has(Signal::SprintEnd));
+    fn a_url_with_a_question_mark_in_jira_code_or_quotes_does_not_ask() {
+        let mut c = comment("1", NOW, "me", &[]);
+        let code = serde_json::json!({"type": "doc", "version": 1, "content": [{"type": "paragraph", "content": [
+            {"type": "text", "text": "https://wiki.x.io/Guia_(Pix)?oldid=42", "marks": [{"type": "code"}]}
+        ]}]});
+        let quoted = serde_json::json!({"type": "doc", "version": 1, "content": [{"type": "paragraph", "content": [
+            {"type": "text", "text": "Está em “https://x.io/pix?a=1” agora."}
+        ]}]});
+        for (name, doc) in [("inline code", code), ("typographic quotes", quoted)] {
+            c.body = crate::adf::to_markdown(&doc);
+            assert_eq!(asked(&c, "me"), None, "{name}");
+        }
     }
 
     fn card(priority: &str, category: Category) -> Card {
         Card {
-            key: "PAG-1".into(),
             id: "1".into(),
             summary: "Algo".into(),
             status: Status { id: "3".into(), name: "Em andamento".into(), category },
-            kind: IssueType { id: "1".into(), name: "Bug".into(), subtask: false, level: 0 },
+            kind: test_support::issue_type("1", "Bug"),
             priority: (!priority.is_empty()).then(|| priority.to_owned()),
-            priority_id: String::new(),
-            assignee: None,
-            reporter: None,
             project_key: "PAG".into(),
             project_id: "10".into(),
             project_name: "Pagamentos".into(),
-            parent: None,
-            labels: vec![],
             created_ms: NOW - 30 * DAY_MS,
             updated_ms: NOW - HOUR_MS,
+            ..test_support::card("PAG-1")
         }
     }
 
     fn comment(id: &str, ms: i64, by: &str, mentions: &[&str]) -> Comment {
         Comment {
-            id: id.into(),
             author: Some(User { account_id: by.into(), name: format!("{by} Silva") }),
-            created_ms: ms,
-            edited: false,
-            body: String::new(),
             mentions: mentions.iter().map(|m| (*m).to_owned()).collect(),
-            mention_names: Vec::new(),
+            ..test_support::comment(id, ms)
         }
     }
 
@@ -1386,47 +1392,52 @@ mod tests {
         let w = Weights::default();
         let col = |since_days: i64| ColumnTime { column: "Code Review".into(), since_ms: NOW - since_days * DAY_MS, median_ms: DAY_MS, limit: false, statuses: Vec::new(), board: false };
         let today = tz().day(NOW);
-        let cases: Vec<(&str, Card, Facts, i32, &str)> = vec![
-            ("correção Highest", card("Highest", Category::InProgress), Facts { corrects: vec!["PAG-1180".into()], ..Facts::default() }, 60, "Correção de PAG-1180 · Highest"),
-            ("correção Medium", card("Medium", Category::InProgress), Facts { corrects: vec!["PAG-1180".into()], ..Facts::default() }, 40, "Correção de PAG-1180 · Medium"),
-            ("correção Low", card("Low", Category::InProgress), Facts { corrects: vec!["PAG-1180".into(), "PAG-2".into()], ..Facts::default() }, 30, "Correção de PAG-1180 e mais 1"),
+        let why = |signal, points, text: &str| Reason { signal, points, text: text.into() };
+        let cases = [
+            ("correção Highest", card("Highest", Category::InProgress), Facts { corrects: vec!["PAG-1180".into()], ..Facts::default() }, 60, vec![why(Signal::Correction, 60, "Correção de PAG-1180 · Highest")]),
+            ("correção Medium", card("Medium", Category::InProgress), Facts { corrects: vec!["PAG-1180".into()], ..Facts::default() }, 40, vec![why(Signal::Correction, 40, "Correção de PAG-1180 · Medium")]),
+            ("correção Low", card("Low", Category::InProgress), Facts { corrects: vec!["PAG-1180".into(), "PAG-2".into()], ..Facts::default() }, 30, vec![why(Signal::Correction, 30, "Correção de PAG-1180 e mais 1")]),
             (
                 "comentário",
                 card("", Category::InProgress),
                 Facts { comment: Some(NewComment { author: "Ana Lima".into(), at_ms: NOW - 2 * HOUR_MS, mention: None }), ..Facts::default() },
-                25,
-                "Ana comentou há 2 h",
+                25, vec![why(Signal::Comment, 25, "Ana comentou há 2 h")],
             ),
-            ("menção", card("", Category::InProgress), Facts { comment: Some(NewComment { author: "Ana Lima".into(), at_ms: NOW - 2 * HOUR_MS, mention: Some(Mention { author: "Ana Lima".into(), at_ms: NOW - 2 * HOUR_MS }) }), ..Facts::default() }, 45, "Ana comentou há 2 h"),
-            ("coluna 1×", card("", Category::InProgress), Facts { column: Some(col(1)), ..Facts::default() }, 0, ""),
-            ("coluna 2×", card("", Category::InProgress), Facts { column: Some(col(2)), ..Facts::default() }, 10, "2 d em Code Review (2× a mediana)"),
-            ("coluna 14×", card("", Category::InProgress), Facts { column: Some(col(14)), ..Facts::default() }, 30, "14 d em Code Review (14× a mediana)"),
-            ("bloqueia", card("", Category::InProgress), Facts { blocks: vec!["PAG-1180".into()], ..Facts::default() }, 15, "Bloqueia PAG-1180"),
-            ("flag", card("", Category::InProgress), Facts { flagged: true, ..Facts::default() }, 15, "Com impedimento"),
-            ("reaberto", card("", Category::InProgress), Facts { reopened_ms: Some(NOW - DAY_MS - HOUR_MS), ..Facts::default() }, 20, "Reaberto ontem"),
-            ("reaberto há 8 d", card("", Category::InProgress), Facts { reopened_ms: Some(NOW - 8 * DAY_MS), ..Facts::default() }, 0, ""),
-            ("vence em 2 d", card("", Category::InProgress), Facts { due_day: Some(today + 2), ..Facts::default() }, 15, "Vence em 2 d"),
-            ("vence amanhã", card("", Category::InProgress), Facts { due_day: Some(today + 1), ..Facts::default() }, 20, "Vence amanhã"),
-            ("vence hoje", card("", Category::InProgress), Facts { due_day: Some(today), ..Facts::default() }, 25, "Vence hoje"),
-            ("venceu", card("", Category::InProgress), Facts { due_day: Some(today - 3), ..Facts::default() }, 30, "Venceu há 3 d"),
-            ("vence em 3 d", card("", Category::InProgress), Facts { due_day: Some(today + 3), ..Facts::default() }, 0, ""),
-            ("sprint a fazer", card("", Category::ToDo), Facts { sprint_end_ms: Some(NOW + DAY_MS), ..Facts::default() }, 10, "Sprint acaba amanhã"),
-            ("sprint em andamento", card("", Category::InProgress), Facts { sprint_end_ms: Some(NOW + DAY_MS), ..Facts::default() }, 0, ""),
-            ("atualizado", card("", Category::InProgress), Facts { updated_after_read: true, ..Facts::default() }, 5, "Atualizado depois da sua leitura"),
+            ("menção", card("", Category::InProgress), Facts { comment: Some(NewComment { author: "Ana Lima".into(), at_ms: NOW - 2 * HOUR_MS, mention: Some(Mention { author: "Ana Lima".into(), at_ms: NOW - 2 * HOUR_MS }) }), ..Facts::default() }, 45, vec![why(Signal::Comment, 25, "Ana comentou há 2 h"), why(Signal::Mention, 20, "Ana te mencionou")]),
+            ("coluna 1×", card("", Category::InProgress), Facts { column: Some(col(1)), ..Facts::default() }, 0, vec![]),
+            ("coluna 2×", card("", Category::InProgress), Facts { column: Some(col(2)), ..Facts::default() }, 10, vec![why(Signal::Column, 10, "2 d em Code Review (2× a mediana)")]),
+            ("coluna 14×", card("", Category::InProgress), Facts { column: Some(col(14)), ..Facts::default() }, 30, vec![why(Signal::Column, 30, "14 d em Code Review (14× a mediana)")]),
+            ("bloqueia", card("", Category::InProgress), Facts { blocks: vec!["PAG-1180".into()], ..Facts::default() }, 15, vec![why(Signal::Blocks, 15, "Bloqueia PAG-1180")]),
+            ("flag", card("", Category::InProgress), Facts { flagged: true, ..Facts::default() }, 15, vec![why(Signal::Flag, 15, "Com impedimento")]),
+            ("reaberto", card("", Category::InProgress), Facts { reopened_ms: Some(NOW - DAY_MS - HOUR_MS), ..Facts::default() }, 20, vec![why(Signal::Reopened, 20, "Reaberto ontem")]),
+            ("reaberto há 8 d", card("", Category::InProgress), Facts { reopened_ms: Some(NOW - 8 * DAY_MS), ..Facts::default() }, 0, vec![]),
+            ("vence em 2 d", card("", Category::InProgress), Facts { due_day: Some(today + 2), ..Facts::default() }, 15, vec![why(Signal::Due, 15, "Vence em 2 d")]),
+            ("vence amanhã", card("", Category::InProgress), Facts { due_day: Some(today + 1), ..Facts::default() }, 20, vec![why(Signal::Due, 20, "Vence amanhã")]),
+            ("vence hoje", card("", Category::InProgress), Facts { due_day: Some(today), ..Facts::default() }, 25, vec![why(Signal::Due, 25, "Vence hoje")]),
+            ("venceu", card("", Category::InProgress), Facts { due_day: Some(today - 3), ..Facts::default() }, 30, vec![why(Signal::Due, 30, "Venceu há 3 d")]),
+            ("vence em 3 d", card("", Category::InProgress), Facts { due_day: Some(today + 3), ..Facts::default() }, 0, vec![]),
+            ("sprint a fazer", card("", Category::ToDo), Facts { sprint_end_ms: Some(NOW + DAY_MS), ..Facts::default() }, 10, vec![why(Signal::SprintEnd, 10, "Sprint acaba amanhã")]),
+            ("sprint em andamento", card("", Category::InProgress), Facts { sprint_end_ms: Some(NOW + DAY_MS), ..Facts::default() }, 0, vec![]),
+            ("atualizado", card("", Category::InProgress), Facts { updated_after_read: true, ..Facts::default() }, 5, vec![why(Signal::Updated, 5, "Atualizado depois da sua leitura")]),
         ];
-        for (name, c, f, points, why) in cases {
-            let s = score(&c, &f, &w, NOW, &tz());
-            assert_eq!(s.points, points, "{name}");
-            assert_eq!(s.reasons.first().map_or("", |r| r.text.as_str()), why, "{name}");
+        for (name, c, f, points, reasons) in cases {
+            assert_eq!(score(&c, &f, &w, NOW, &tz()), Scored { points, reasons }, "{name}");
         }
+        let todo = card("", Category::ToDo);
+        let ending = Facts { sprint_end_ms: Some(NOW), ..Facts::default() };
+        assert_eq!(score(&todo, &ending, &w, NOW - 1, &tz()), Scored { points: 10, reasons: vec![why(Signal::SprintEnd, 10, "Sprint acaba hoje")] });
+        assert_eq!(score(&todo, &ending, &w, NOW, &tz()), Scored::default());
     }
 
     #[test]
     fn a_new_comment_adds_to_the_update_signal() {
         let f = Facts { updated_after_read: true, comment: Some(NewComment { author: "Ana".into(), at_ms: NOW, mention: None }), ..Facts::default() };
-        let s = score(&card("", Category::InProgress), &f, &Weights::default(), NOW, &tz());
-        assert!(s.has(Signal::Updated) && s.has(Signal::Comment));
-        assert_eq!(s.points, Weights::default().comment + Weights::default().updated);
+        let w = Weights { comment: 17, updated: 3, ..Weights::default() };
+        let s = score(&card("", Category::InProgress), &f, &w, NOW, &tz());
+        assert_eq!(s, Scored { points: 20, reasons: vec![
+            Reason { signal: Signal::Comment, points: 17, text: "Ana comentou agora".into() },
+            Reason { signal: Signal::Updated, points: 3, text: "Atualizado depois da sua leitura".into() },
+        ] });
     }
 
     #[test]
@@ -1434,102 +1445,125 @@ mod tests {
         let w = Weights::default();
         let e = |key: &str, points, priority, updated_ms| Entry { key: key.into(), points, priority, updated_ms, waiting: false };
         let mut entries: Vec<Entry> = (0..9).map(|i| e(&format!("N-{i}"), 40 + i, 3, 0)).collect();
-        entries.extend([e("M-1", 20, 1, 5), e("M-2", 20, 0, 1), e("M-3", 20, 0, 9), e("L-1", 5, 0, 0)]);
+        entries.extend([e("M-1", 20, 1, 5), e("M-2", 20, 0, 1), e("M-4", 20, 0, 9), e("M-3", 20, 0, 9), e("M-5", 10, 0, 0), e("L-1", 9, 0, 0)]);
         let b = arrange(entries, &w, None);
         assert_eq!(b.now, ["N-8", "N-7", "N-6", "N-5", "N-4", "N-3", "N-2"]);
-        assert_eq!(b.next, ["N-1", "N-0", "M-3", "M-2", "M-1"], "spilled first; then priority, then the latest change");
-        assert_eq!(b.spilled.len(), 2);
+        assert_eq!(b.next, ["N-1", "N-0", "M-3", "M-4", "M-2", "M-1", "M-5"], "points, priority, latest change, then key");
+        assert_eq!(b.spilled, ["N-1", "N-0"]);
+        assert!(b.waiting.is_empty());
         assert_eq!(b.later, ["L-1"]);
     }
 
     #[test]
-    fn a_pinned_row_stays_in_its_band() {
+    fn a_pinned_row_stays_in_its_band_with_or_without_room() {
         let w = Weights::default();
         let e = |key: &str, points| Entry { key: key.into(), points, priority: 3, updated_ms: 0, waiting: false };
-        let b = arrange(vec![e("A-1", 50), e("A-2", 5)], &w, Some(("A-2", Band::Now)));
-        assert_eq!(b.now, ["A-1", "A-2"], "in its place by points");
-        assert!(b.later.is_empty());
-        // Kept in "Em seguida", it doesn't jump ahead of the cards worth more there.
-        let b = arrange(vec![e("B-1", 25), e("B-2", 50), e("B-3", 20)], &w, Some(("B-2", Band::Next)));
-        assert!(b.now.is_empty());
-        assert_eq!(b.next, ["B-2", "B-1", "B-3"]);
-        // Nor behind one that didn't fit "Agora" and is worth less.
-        let all: Vec<Entry> = (0..9).map(|i| e(&format!("N-{i}"), 50 + i)).collect();
-        let b = arrange(all, &w, Some(("N-8", Band::Next)));
-        assert_eq!(b.next, ["N-8", "N-0"]);
-        assert_eq!(b.spilled.len(), 1);
-        let b = arrange(vec![e("C-1", 25), e("C-2", 2), e("C-3", 20)], &w, Some(("C-2", Band::Next)));
-        assert_eq!(b.next, ["C-1", "C-3", "C-2"]);
-        assert!(b.later.is_empty());
+        let full = || (0..8).map(|i| e(&format!("N-{i}"), 50 + i)).chain([e("X-1", 20)]).collect::<Vec<_>>();
+        let more = (0..9).map(|i| e(&format!("N-{i}"), 50 + i)).collect::<Vec<_>>();
+        let cases: [(_, _, _, &[_], &[_], &[_]); 6] = [
+            ("unused Now seat", vec![e("A-1", 50), e("A-2", 5)], ("A-2", Band::Now), &["A-1", "A-2"], &[], &[]),
+            ("high points in Next", vec![e("B-1", 25), e("B-2", 50), e("B-3", 20)], ("B-2", Band::Next), &[], &["B-2", "B-1", "B-3"], &[]),
+            ("low points in Next", vec![e("C-1", 25), e("C-2", 2), e("C-3", 20)], ("C-2", Band::Next), &[], &["C-1", "C-3", "C-2"], &[]),
+            ("still spills", more, ("N-8", Band::Next), &["N-7", "N-6", "N-5", "N-4", "N-3", "N-2", "N-1"], &["N-8", "N-0"], &["N-0"]),
+            ("reserves the last Now seat", full(), ("X-1", Band::Now), &["N-7", "N-6", "N-5", "N-4", "N-3", "N-2", "X-1"], &["N-1", "N-0"], &["N-1", "N-0"]),
+            ("frees a Now seat", full(), ("N-7", Band::Next), &["N-6", "N-5", "N-4", "N-3", "N-2", "N-1", "N-0"], &["N-7", "X-1"], &[]),
+        ];
+        for (name, entries, pin, now, next, spilled) in cases {
+            let b = arrange(entries, &w, Some(pin));
+            assert_eq!(b.now, now, "{name}");
+            assert_eq!(b.next, next, "{name}");
+            assert_eq!(b.spilled, spilled, "{name}");
+            assert!(b.waiting.is_empty(), "{name}");
+            assert!(b.later.is_empty(), "{name}");
+        }
     }
 
     #[test]
-    fn a_pinned_row_keeps_agora_within_its_limit() {
-        let w = Weights::default();
-        let e = |key: &str, points| Entry { key: key.into(), points, priority: 3, updated_ms: 0, waiting: false };
-        let all = || (0..8).map(|i| e(&format!("N-{i}"), 50 + i)).chain([e("X-1", 20)]).collect::<Vec<_>>();
-        // The selected card lost its points while in "Agora": it stays, last, and one goes down.
-        let b = arrange(all(), &w, Some(("X-1", Band::Now)));
-        assert_eq!(b.now.len(), 7);
-        assert_eq!(b.now[6], "X-1");
-        assert_eq!(b.next, ["N-1", "N-0"]);
-        assert_eq!(b.spilled.len(), 2);
-        // One kept in "Em seguida" frees a place in "Agora" for the first that didn't fit.
-        let b = arrange(all(), &w, Some(("N-7", Band::Next)));
-        assert_eq!(b.now.len(), 7);
-        assert!(b.now.contains(&"N-0".to_owned()));
-        assert_eq!(b.next, ["N-7", "X-1"]);
-        assert_eq!(b.spilled.len(), 0);
-    }
-
-    #[test]
-    fn low_and_lowest_rank_apart() {
-        let with = |p: &str| Card { priority: Some(p.into()), priority_id: String::new(), ..card("", Category::ToDo) };
-        assert!(priority_rank(&with("Low")) < priority_rank(&with("Lowest")));
-        assert!(priority_rank(&with("Lowest")) < priority_rank(&with("Qualquer")));
-    }
-
-    #[test]
-    fn triage_brings_cards_back_by_its_own_rule() {
+    fn a_seen_card_returns_for_an_update_or_a_new_signal() {
         let w = Weights::default();
         let c = card("Highest", Category::InProgress);
+        let changed = Card { updated_ms: c.updated_ms + 1, ..c.clone() };
         let plain = Facts::default();
-        let s0 = score(&c, &plain, &w, NOW, &tz());
-        let seen = Triage::new(TriageState::Seen, None, &c, &s0, NOW);
-        assert!(seen.hides(&c, &plain, &s0, NOW));
-        let mut changed = c.clone();
-        changed.updated_ms += 1;
-        assert!(!seen.hides(&changed, &plain, &s0, NOW), "a change brings it back");
         let due = Facts { due_day: Some(tz().day(NOW)), ..Facts::default() };
-        let s1 = score(&c, &due, &w, NOW, &tz());
-        assert!(!seen.hides(&c, &due, &s1, NOW), "a due date coming in brings it back");
-        let seen_due = Triage::new(TriageState::Seen, None, &c, &s1, NOW);
-        assert!(seen_due.hides(&c, &due, &s1, NOW + HOUR_MS), "one it already had doesn't");
+        let correction = Facts { corrects: vec!["PAG-9".into()], ..Facts::default() };
+        let base = score(&c, &plain, &w, NOW, &tz());
+        let seen = Triage::new(TriageState::Seen, None, &c, &base, NOW);
+        let seen_due = Triage::new(TriageState::Seen, None, &c, &score(&c, &due, &w, NOW, &tz()), NOW);
+        for (name, triage, card, facts, expected) in [
+            ("unchanged", &seen, &c, &plain, true),
+            ("new version", &seen, &changed, &plain, false),
+            ("new due signal", &seen, &c, &due, false),
+            ("new correction", &seen, &c, &correction, false),
+            ("already due when seen", &seen_due, &c, &due, true),
+        ] {
+            let now = NOW + HOUR_MS;
+            assert_eq!(triage.hides(card, facts, &score(card, facts, &w, now, &tz()), now), expected, "{name}");
+        }
+    }
 
-        let snoozed = Triage::new(TriageState::Snoozed, Some(NOW + HOUR_MS), &c, &s0, NOW);
-        assert!(snoozed.hides(&c, &plain, &s0, NOW + HOUR_MS - 1));
-        assert!(!snoozed.hides(&c, &plain, &s0, NOW + HOUR_MS));
-        let news = Triage::new(TriageState::Snoozed, None, &c, &s0, NOW);
-        assert!(news.hides(&c, &plain, &s0, NOW + 30 * DAY_MS) && !news.hides(&changed, &plain, &s0, NOW));
+    #[test]
+    fn a_snoozed_card_returns_at_its_deadline_or_after_an_update() {
+        let c = card("", Category::InProgress);
+        let changed = Card { updated_ms: c.updated_ms + 1, ..c.clone() };
+        let plain = Facts::default();
+        let scored = Scored::default();
+        let deadline = NOW + HOUR_MS;
+        let timed = Triage::new(TriageState::Snoozed, Some(deadline), &c, &scored, NOW);
+        let news = Triage::new(TriageState::Snoozed, None, &c, &scored, NOW);
+        for (name, triage, card, now, expected) in [
+            ("a millisecond before deadline", &timed, &c, deadline - 1, true),
+            ("at the deadline", &timed, &c, deadline, false),
+            ("updated before the deadline", &timed, &changed, NOW + 1, false),
+            ("no deadline", &news, &c, NOW + 30 * DAY_MS, true),
+            ("updated while waiting for news", &news, &changed, NOW + 30 * DAY_MS, false),
+        ] {
+            assert_eq!(triage.hides(card, &plain, &scored, now), expected, "{name}");
+        }
+    }
 
-        let muted = Triage::new(TriageState::Muted, None, &c, &s0, NOW);
-        assert!(muted.hides(&changed, &plain, &s0, NOW), "a change alone doesn't");
-        let mention = Facts { comment: Some(NewComment { author: "Ana".into(), at_ms: NOW + 1, mention: Some(Mention { author: "Ana".into(), at_ms: NOW + 1 }) }), ..Facts::default() };
-        assert!(!muted.hides(&changed, &mention, &s0, NOW + 2));
-        let fix = Facts { corrects: vec!["PAG-9".into()], ..Facts::default() };
-        let s2 = score(&c, &fix, &w, NOW, &tz());
-        assert!(!muted.hides(&c, &fix, &s2, NOW), "turning into a Highest correction");
+    #[test]
+    fn a_muted_card_returns_only_for_a_new_mention_or_highest_correction() {
+        let w = Weights::default();
+        let high = card("Highest", Category::InProgress);
         let low = card("Low", Category::InProgress);
-        let s3 = score(&low, &fix, &w, NOW, &tz());
-        assert!(Triage::new(TriageState::Muted, None, &low, &s0, NOW).hides(&low, &fix, &s3, NOW), "a lower one doesn't");
-        // Muted as a Highest correction, lowered, then raised again: back.
-        let at_highest = Triage::new(TriageState::Muted, None, &c, &s2, NOW);
-        assert!(at_highest.hides(&c, &fix, &s2, NOW) && at_highest.narrowed(&c, &s2).is_none());
-        let older = Card { updated_ms: c.updated_ms - 1, ..low.clone() };
-        assert!(at_highest.narrowed(&older, &s3).is_none(), "a copy from before the triage says nothing");
-        let lowered = at_highest.narrowed(&low, &s3).expect("lost Highest");
-        assert!(lowered.hides(&low, &fix, &s3, NOW));
-        assert!(!lowered.hides(&c, &fix, &s2, NOW));
+        let changed = Card { updated_ms: high.updated_ms + 1, ..high.clone() };
+        let plain = Facts::default();
+        let mentioned = |at_ms| Facts { comment: Some(NewComment { author: "Ana".into(), at_ms, mention: Some(Mention { author: "Ana".into(), at_ms }) }), ..Facts::default() };
+        let before_mute = mentioned(NOW);
+        let after_mute = mentioned(NOW + 1);
+        let fix = Facts { corrects: vec!["PAG-9".into()], ..Facts::default() };
+        let mute = |c| Triage::new(TriageState::Muted, None, c, &score(c, &plain, &w, NOW, &tz()), NOW);
+        let muted_high = mute(&high);
+        let muted_low = mute(&low);
+        let now = NOW + 2;
+        for (name, triage, card, facts, expected) in [
+            ("updated card", &muted_high, &changed, &plain, true),
+            ("mention at the instant of muting", &muted_high, &changed, &before_mute, true),
+            ("mention after muting", &muted_high, &changed, &after_mute, false),
+            ("new Highest correction", &muted_high, &high, &fix, false),
+            ("new Low correction", &muted_low, &low, &fix, true),
+        ] {
+            assert_eq!(triage.hides(card, facts, &score(card, facts, &w, now, &tz()), now), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_muted_correction_can_return_to_highest_after_losing_it() {
+        let w = Weights::default();
+        let high = card("Highest", Category::InProgress);
+        let low = card("Low", Category::InProgress);
+        let fix = Facts { corrects: vec!["PAG-9".into()], ..Facts::default() };
+        let s_high = score(&high, &fix, &w, NOW, &tz());
+        let s_low = score(&low, &fix, &w, NOW, &tz());
+        let muted = Triage::new(TriageState::Muted, None, &high, &s_high, NOW);
+        assert!(muted.hides(&high, &fix, &s_high, NOW));
+        assert_eq!(muted.narrowed(&high, &s_high), None);
+        let older = Card { updated_ms: high.updated_ms - 1, ..low.clone() };
+        assert_eq!(muted.narrowed(&older, &s_low), None, "a copy from before the triage cannot narrow it");
+        let lowered = muted.narrowed(&low, &s_low).expect("lost Highest");
+        assert_eq!(lowered, Triage { had: HAD_CORRECTION, ..muted });
+        assert!(lowered.hides(&low, &fix, &s_low, NOW));
+        assert!(!lowered.hides(&high, &fix, &s_high, NOW));
     }
 
     #[test]
@@ -1542,8 +1576,7 @@ mod tests {
 
     #[test]
     fn nine_o_clock_counts_by_the_offset_of_that_day() {
-        // Where the system has the zone: New York goes to summer time on 2026-03-08.
-        let Some(ny) = Zone::named("America/New_York") else { return };
+        let ny = Zone(jiff::tz::TimeZone::posix("EST5EDT,M3.2.0,M11.1.0").unwrap());
         let ms = |s: &str| s.parse::<jiff::Timestamp>().expect("timestamp").as_millisecond();
         let now = ms("2026-03-07T17:00:00Z"); // 12h, standard time
         assert_eq!(snooze_until(Snooze::Tomorrow, now, &ny), Some(ms("2026-03-08T13:00:00Z")), "9h in summer time");
@@ -1556,8 +1589,9 @@ mod tests {
         assert!(f.before(1000, "51") && !f.before(1000, "50") && !f.before(1000, "49") && f.before(1001, "1"));
         assert!(f.before(1000, "100"), "ids compare as numbers");
         let comments = [comment("51", 1000, "ana", &["me"]), comment("52", 2000, "me", &[]), comment("49", 1000, "bia", &[])];
-        let n = new_comment(&comments, &f, "me").unwrap();
-        assert_eq!((n.author.as_str(), n.at_ms, n.mention.is_some()), ("ana Silva", 1000, true), "my own comment doesn't count");
+        assert_eq!(new_comment(&comments, &f, "me"), Some(NewComment {
+            author: "ana Silva".into(), at_ms: 1000, mention: Some(Mention { author: "ana Silva".into(), at_ms: 1000 }),
+        }));
     }
 
     #[test]
@@ -1614,32 +1648,44 @@ mod tests {
     }
 
     #[test]
-    fn a_page_of_only_the_overlap_counts_as_a_list_that_moved() {
+    fn a_list_that_changes_under_the_scan_starts_it_over() {
         let front = Frontier { ms: 0, id: "0".into() };
-        let mut s = Scan::new(1, front.clone());
-        assert_eq!(s.take(0, &[comment("5", 10, "a", &[]), comment("4", 9, "a", &[])], 4, &front), ScanStep::Fetch(1));
-        assert_eq!(s.take(1, &[comment("4", 9, "a", &[])], 4, &front), ScanStep::Fetch(0));
-        assert_eq!(s.restarts, 1);
+        let c = |id: &str| comment(id, 10, "a", &[]);
+        let first = [c("6"), c("5")];
+        // Each one alone sends the scan back to the first page: two items on the second page, so
+        // only the rule under test can fire.
+        for (name, page, total) in [
+            ("an empty first page with a positive total", &[][..], 6),
+            ("an overlap that doesn't open on the last one read", &[c("9"), c("4")][..], 6),
+            ("an overlap telling another total", &[c("5"), c("4")][..], 7),
+            ("only the overlap while more is told", &[c("5")][..], 6),
+            ("a repeated id", &[c("5"), c("6")][..], 6),
+        ] {
+            let mut s = Scan::new(1, front.clone());
+            let start = if page.is_empty() { 0 } else {
+                assert_eq!(s.take(0, &first, 6, &front), ScanStep::Fetch(1), "{name}");
+                1
+            };
+            assert_eq!(s.take(start, page, total, &front), ScanStep::Fetch(0), "{name}");
+            assert_eq!((s.restarts, s.found.len(), s.last_id.as_deref()), (1, 0, None), "{name}");
+            assert!(s.reads(1, &front) && !s.reads(1, &Frontier::default()), "{name}");
+        }
     }
 
     #[test]
-    fn a_list_that_changes_under_the_scan_starts_it_over_then_gives_up_for_the_cycle() {
+    fn a_scan_that_keeps_starting_over_gives_up_until_the_next_cycle() {
         let front = Frontier { ms: 0, id: "0".into() };
         let page = [comment("5", 10, "a", &[]), comment("4", 9, "a", &[])];
         let mut s = Scan::new(1, front.clone());
-        s.take(0, &page, 4, &front);
-        // A comment came in: the overlap no longer opens on the last one read.
-        assert_eq!(s.take(1, &[comment("9", 9, "a", &[])], 5, &front), ScanStep::Fetch(0));
-        assert!(s.found.is_empty() && s.restarts == 1);
-        s.restarts = MAX_RESTARTS - 1;
-        s.take(0, &page, 4, &front);
-        assert_eq!(s.take(1, &[comment("4", 9, "a", &[]), comment("4", 9, "a", &[])], 4, &front), ScanStep::Unstable, "a repeated id");
+        for restart in 1..=MAX_RESTARTS {
+            let expected = if restart < MAX_RESTARTS { ScanStep::Fetch(0) } else { ScanStep::Unstable };
+            assert_eq!(s.take(0, &[], 4, &front), expected, "restart {restart}");
+        }
+        assert_eq!(s.next(), ScanStep::Unstable);
         s.resume();
         assert_eq!(s.next(), ScanStep::Fetch(0));
-        // An empty first page of a list that says it has comments isn't the end.
-        let mut s = Scan::new(1, front.clone());
-        assert_eq!(s.take(0, &[], 3, &front), ScanStep::Fetch(0));
-        assert!(!s.done && s.restarts == 1 && s.reads(1, &front) && !s.reads(1, &Frontier::default()));
+        assert_eq!(s.take(0, &page, 2, &front), ScanStep::Done);
+        assert_eq!(s.found, page);
     }
 
     #[test]
@@ -1660,75 +1706,180 @@ mod tests {
     }
 
     #[test]
-    fn reopening_and_median() {
+    fn reopening_is_the_latest_exit_from_done_to_a_known_open_status() {
         let ch = |at, from: &str, to: &str| StatusChange { at_ms: at, from: from.into(), to: to.into() };
-        let category = |s: &str| Some(if s == "d" { Category::Done } else { Category::InProgress });
-        assert_eq!(reopened(&[ch(1, "a", "d"), ch(2, "d", "a"), ch(3, "a", "d"), ch(4, "d", "b")], category), Some(4));
-        assert_eq!(reopened(&[ch(1, "a", "d")], category), None);
-        assert_eq!(median(vec![5, 1, 4, 2]), None);
-        assert_eq!(median(vec![5, 1, 4, 2, 3]), Some(3));
-        assert_eq!(median(vec![6, 5, 1, 4, 2, 3]), Some(3));
+        let category = |s: &str| match s {
+            "d" | "done-again" => Some(Category::Done),
+            "a" | "b" => Some(Category::InProgress),
+            _ => None,
+        };
+        for (name, changes, expected) in [
+            ("latest exit, in order", vec![ch(1, "a", "d"), ch(2, "d", "a"), ch(3, "a", "d"), ch(4, "d", "b")], Some(4)),
+            ("latest exit even if out of order", vec![ch(4, "d", "b"), ch(1, "a", "d"), ch(2, "d", "a"), ch(3, "a", "d")], Some(4)),
+            ("arrival in Done", vec![ch(1, "a", "d")], None),
+            ("move within Done", vec![ch(5, "d", "done-again")], None),
+            ("unknown destination", vec![ch(5, "d", "?")], None),
+        ] {
+            assert_eq!(reopened(&changes, category), expected, "{name}");
+        }
     }
 
     #[test]
-    fn assembled_facts_read_bonds_blocks_columns_and_reopenings() {
-        use crate::board::Column;
-        use crate::settings::LinkRule;
-        let link = |id: &str, type_id: &str, side: Side, key: &str, done: bool| Link {
-            id: id.into(),
+    fn median_needs_five_samples_and_truncates_the_even_average() {
+        for (name, samples, expected) in [
+            ("fewer than five", vec![5, 1, 4, 2], None),
+            ("odd middle", vec![5, 1, 4, 2, 3], Some(3)),
+            ("even average rounds down", vec![6, 5, 1, 4, 2, 3], Some(3)),
+        ] {
+            assert_eq!(median(samples), expected, "{name}");
+        }
+    }
+
+    /// A link to PAG-`id` (issue `id + 100`) of type `type_id`, its target in `category`.
+    fn link(id: u32, type_id: &str, other_side: Side, category: Option<Category>) -> Link {
+        Link {
+            id: id.to_string(),
             type_id: type_id.into(),
-            other_side: side,
+            other_side,
             relation: String::new(),
-            issue_id: format!("9{id}"),
-            key: key.into(),
+            issue_id: (id + 100).to_string(),
+            key: format!("PAG-{id}"),
             summary: String::new(),
-            status: Some(Status { id: "d".into(), name: "x".into(), category: if done { Category::Done } else { Category::InProgress } }),
+            status: category.map(|category| Status { id: "x".into(), name: "x".into(), category }),
             kind: None,
             priority: None,
+        }
+    }
+
+    /// Corrections by links of type "fix", the parent on the inward side.
+    fn fix_links() -> Corrections {
+        Corrections { types: None, links: vec![crate::settings::LinkRule { type_id: "fix".into(), parent_side: Side::Inward }] }
+    }
+
+    #[test]
+    fn assembled_link_facts_follow_the_bond_and_blocking_directions() {
+        let open = Some(Category::InProgress);
+        let done = Some(Category::Done);
+        let corrections = fix_links();
+        let ctx = Context {
+            corrections: &corrections, weights: &Weights::default(), blocks_type: Some("blk"), boards: &HashMap::new(),
+            undecided: &HashSet::new(), changes: &HashMap::new(), categories: &HashMap::new(), now_ms: NOW,
         };
-        let row = |id: &str, status: &str, links: Vec<Link>| {
+        for (name, links, facts) in [
+            ("corrections still count for a done parent",
+                vec![link(100, "fix", Side::Inward, open), link(101, "fix", Side::Inward, done), link(102, "fix", Side::Outward, open)],
+                Facts { corrects: vec!["PAG-100".into(), "PAG-101".into()], ..Facts::default() }),
+            ("only outward blocks with a known open target",
+                vec![link(200, "blk", Side::Outward, open), link(201, "blk", Side::Inward, open), link(202, "blk", Side::Outward, None), link(203, "blk", Side::Outward, done)],
+                Facts { blocks: vec!["PAG-200".into()], ..Facts::default() }),
+        ] {
+            let row = Gathered { card: card("High", Category::InProgress), links, subtasks: vec![], due_day: None, flagged: false, sprint_end_ms: None, changes: None };
+            assert_eq!(assemble(&[row], &ctx, &mut Samples::new()), [facts], "{name}");
+        }
+    }
+
+    #[test]
+    fn assembled_facts_use_the_card_history_and_search_fields() {
+        let row = Gathered {
+            card: card("", Category::InProgress), links: vec![], subtasks: vec![], due_day: Some(3),
+            flagged: true, sprint_end_ms: Some(NOW + DAY_MS), changes: None,
+        };
+        let changes = HashMap::from([("1".into(), vec![StatusChange { at_ms: NOW - 10 * DAY_MS, from: "d".into(), to: "3".into() }])]);
+        let categories = HashMap::from([("d".into(), Category::Done), ("3".into(), Category::InProgress)]);
+        let ctx = Context {
+            corrections: &Corrections::default(), weights: &Weights::default(), blocks_type: None, boards: &HashMap::new(),
+            undecided: &HashSet::from(["1".into()]), changes: &changes, categories: &categories, now_ms: NOW,
+        };
+        assert_eq!(assemble(&[row], &ctx, &mut Samples::new()), [Facts {
+            flagged: true, due_day: Some(3), sprint_end_ms: Some(NOW + DAY_MS), reopened_ms: Some(NOW - 10 * DAY_MS), ..Facts::default()
+        }]);
+    }
+
+    #[test]
+    fn a_card_on_a_board_holds_its_column_reopening_correction_and_block_together() {
+        use crate::board::Column;
+        let board = Board { id: 7, name: "B".into(), filter_id: None, sub_query: String::new(), columns: vec![Column { name: "Fazendo".into(), statuses: vec!["r1".into()], max: None }] };
+        let mut c = card("High", Category::InProgress);
+        c.status.id = "r1".into();
+        let reopened_at = NOW - 10 * DAY_MS;
+        let changes = HashMap::from([(c.id.clone(), vec![StatusChange { at_ms: reopened_at, from: "d".into(), to: "r1".into() }])]);
+        let categories = HashMap::from([("d".into(), Category::Done), ("r1".into(), Category::InProgress)]);
+        let boards = HashMap::from([(c.id.clone(), board)]);
+        let corrections = fix_links();
+        let ctx = Context {
+            corrections: &corrections, weights: &Weights::default(), blocks_type: Some("blk"), boards: &boards,
+            undecided: &HashSet::new(), changes: &changes, categories: &categories, now_ms: NOW,
+        };
+        let links = vec![link(100, "fix", Side::Inward, Some(Category::InProgress)), link(200, "blk", Side::Outward, Some(Category::InProgress))];
+        let row = Gathered { card: c, links, subtasks: vec![], due_day: None, flagged: false, sprint_end_ms: None, changes: None };
+        let [f] = <[Facts; 1]>::try_from(assemble(&[row], &ctx, &mut Samples::new())).unwrap();
+        let column = f.column.as_ref().map(|c| (c.column.as_str(), c.since_ms, c.limit, c.board));
+        assert_eq!(column, Some(("Fazendo", reopened_at, true, true)));
+        assert_eq!((f.reopened_ms, f.corrects, f.blocks), (Some(reopened_at), vec!["PAG-100".to_owned()], vec!["PAG-200".to_owned()]));
+    }
+
+    #[test]
+    fn a_board_column_keeps_its_sample_median_after_reordering() {
+        use crate::board::Column;
+        let board = Board {
+            id: 7, name: "B".into(), filter_id: None, sub_query: String::new(),
+            columns: vec![Column { name: "Code Review".into(), statuses: vec!["r2".into(), "r1".into()], max: None }, Column { name: "Feito".into(), statuses: vec!["d".into()], max: None }],
+        };
+        let mut rows = Vec::new();
+        let mut boards = HashMap::new();
+        let mut changes = HashMap::new();
+        let mut expected = Vec::new();
+        for (id, days) in [("1", 10), ("2", 1), ("3", 2), ("4", 3), ("5", 4)] {
             let mut c = card("High", Category::InProgress);
             c.id = id.into();
             c.key = format!("PAG-{id}");
-            c.status.id = status.into();
-            Gathered { card: c, links, subtasks: vec![], due_day: Some(3), flagged: id == "1", sprint_end_ms: None, changes: None }
-        };
-        let rows: Vec<Gathered> = vec![
-            row("1", "r", vec![link("1", "fix", Side::Inward, "PAG-100", false), link("2", "fix", Side::Inward, "PAG-101", true), link("3", "blk", Side::Outward, "PAG-200", false), link("4", "blk", Side::Inward, "PAG-201", false), Link { status: None, ..link("5", "blk", Side::Outward, "PAG-202", false) }]),
-            row("2", "r", vec![]),
-            row("3", "r", vec![]),
-            row("4", "r", vec![]),
-            row("5", "r", vec![]),
-            row("6", "q", vec![]),
-        ];
-        let corrections = Corrections { types: None, links: vec![LinkRule { type_id: "fix".into(), parent_side: Side::Inward }] };
-        let w = Weights::default();
-        let board = Board { id: 7, name: "B".into(), columns: vec![Column { name: "Code Review".into(), statuses: vec!["r".into()] }, Column { name: "Feito".into(), statuses: vec!["d".into()] }], filter_id: None, sub_query: String::new() };
-        let boards: HashMap<String, Board> = ["1", "2", "3", "4", "5"].iter().map(|i| ((*i).to_owned(), board.clone())).collect();
-        let ch = |at, from: &str, to: &str| StatusChange { at_ms: at, from: from.into(), to: to.into() };
-        let mut changes: HashMap<String, Vec<StatusChange>> = HashMap::new();
-        for (i, days) in [("1", 10), ("2", 1), ("3", 2), ("4", 3), ("5", 4)] {
-            changes.insert(i.into(), vec![ch(NOW - 20 * DAY_MS, "r", "d"), ch(NOW - days * DAY_MS, "d", "r")]);
+            c.status.id = "r1".into();
+            // The first card also corrects one, blocks another, is flagged and due: all of it beside
+            // its column.
+            let first = id == "1";
+            let links = if first { vec![link(100, "fix", Side::Inward, Some(Category::InProgress)), link(200, "blk", Side::Outward, Some(Category::InProgress))] } else { vec![] };
+            let (flagged, due_day) = if first { (true, Some(3)) } else { (false, None) };
+            rows.push(Gathered { card: c, links, subtasks: vec![], due_day, flagged, sprint_end_ms: None, changes: None });
+            boards.insert(id.into(), board.clone());
+            // Each came back from done: reopened when it entered the column.
+            let since_ms = NOW - days * DAY_MS;
+            changes.insert(id.into(), vec![StatusChange { at_ms: since_ms, from: "d".into(), to: "r1".into() }]);
+            expected.push(Facts {
+                column: Some(ColumnTime { column: "Code Review".into(), since_ms, median_ms: 3 * DAY_MS, limit: false, statuses: vec!["r1".into(), "r2".into()], board: true }),
+                reopened_ms: Some(since_ms),
+                corrects: if first { vec!["PAG-100".into()] } else { vec![] },
+                blocks: if first { vec!["PAG-200".into()] } else { vec![] },
+                flagged,
+                due_day,
+                ..Facts::default()
+            });
         }
-        changes.insert("6".into(), vec![]);
-        let categories: HashMap<String, Category> = [("d".to_owned(), Category::Done), ("r".to_owned(), Category::InProgress)].into();
-        let ctx = Context { corrections: &corrections, weights: &w, blocks_type: Some("blk"), boards: &boards, undecided: &HashSet::new(), changes: &changes, categories: &categories, now_ms: NOW };
-        let f = assemble(&rows, &ctx, &mut Samples::new());
-        assert_eq!(f[0].corrects, ["PAG-100", "PAG-101"], "a done parent's correction is still one");
-        assert_eq!(f[0].blocks, ["PAG-200"], "only the blocking end, with its status known open");
-        assert!(f[0].flagged && f[0].due_day == Some(3));
-        assert_eq!(f[0].column, Some(ColumnTime { column: "Code Review".into(), since_ms: NOW - 10 * DAY_MS, median_ms: 3 * DAY_MS, limit: false, statuses: vec!["r".into()], board: true }), "the median of five");
-        assert_eq!(f[0].reopened_ms, Some(NOW - 10 * DAY_MS));
-        // Off the board, alone in its status, in progress: the fixed 5 d; created there.
-        assert_eq!(f[5].column, Some(ColumnTime { column: "Em andamento".into(), since_ms: NOW - 30 * DAY_MS, median_ms: 5 * DAY_MS, limit: true, statuses: vec!["q".into()], board: false }));
-        // The columns reordered: what was seen in "Code Review" still counts for it.
+        let corrections = fix_links();
+        let categories = HashMap::from([("d".into(), Category::Done), ("r1".into(), Category::InProgress)]);
+        let ctx = Context {
+            corrections: &corrections, weights: &Weights::default(), blocks_type: Some("blk"), boards: &boards,
+            undecided: &HashSet::new(), changes: &changes, categories: &categories, now_ms: NOW,
+        };
         let mut samples = Samples::new();
-        assemble(&rows, &ctx, &mut samples);
-        let mut moved = board.clone();
+        assert_eq!(assemble(&rows, &ctx, &mut samples), expected);
+
+        let mut moved = board;
         moved.columns.reverse();
-        let boards: HashMap<String, Board> = [("1".to_owned(), moved)].into();
-        let f = assemble(&rows[..1], &Context { boards: &boards, ..ctx }, &mut samples);
-        assert_eq!(f[0].column.as_ref().map(|c| (c.median_ms, c.limit)), Some((3 * DAY_MS, false)));
+        let boards = HashMap::from([("1".into(), moved)]);
+        assert_eq!(assemble(&rows[..1], &Context { boards: &boards, ..ctx }, &mut samples), expected[..1]);
+    }
+
+    #[test]
+    fn a_known_status_without_a_board_falls_back_to_the_fixed_limit() {
+        let c = card("", Category::InProgress);
+        let changes = HashMap::from([(c.id.clone(), vec![])]);
+        let column = ColumnTime { column: "Em andamento".into(), since_ms: c.created_ms, median_ms: 5 * DAY_MS, limit: true, statuses: vec!["3".into()], board: false };
+        let row = Gathered { card: c, links: vec![], subtasks: vec![], due_day: None, flagged: false, sprint_end_ms: None, changes: None };
+        let ctx = Context {
+            corrections: &Corrections::default(), weights: &Weights::default(), blocks_type: None, boards: &HashMap::new(),
+            undecided: &HashSet::new(), changes: &changes, categories: &HashMap::new(), now_ms: NOW,
+        };
+        assert_eq!(assemble(&[row], &ctx, &mut Samples::new()), [Facts { column: Some(column), ..Facts::default() }]);
     }
 
     #[test]
@@ -1739,20 +1890,22 @@ mod tests {
         let changes: HashMap<String, Vec<StatusChange>> = [("1".to_owned(), vec![StatusChange { at_ms: NOW - 10 * DAY_MS, from: "x".into(), to: "s".into() }])].into();
         let (corrections, w, boards, categories) = (Corrections::default(), Weights::default(), HashMap::new(), HashMap::new());
         let ctx = Context { corrections: &corrections, weights: &w, blocks_type: None, boards: &boards, undecided: &HashSet::new(), changes: &changes, categories: &categories, now_ms: NOW };
-        // Five cards seen in the column before, two days each; one seen too long ago.
+        // Four previous readings plus this card make five. The expired sample would change the median.
         let mut samples = Samples::new();
         let place = samples.entry("status:PAG:s".into()).or_default();
-        for i in 0..5 {
-            place.insert(format!("o{i}"), Sample { since_ms: NOW - 5 * DAY_MS, seen_ms: NOW - 3 * DAY_MS, version_ms: 0 });
+        for days in 1..=4 {
+            place.insert(format!("o{days}"), Sample { since_ms: NOW - (3 + days) * DAY_MS, seen_ms: NOW - 3 * DAY_MS, version_ms: 0 });
         }
-        place.insert("old".into(), Sample { since_ms: NOW - 90 * DAY_MS, seen_ms: NOW - 40 * DAY_MS, version_ms: 0 });
-        let f = assemble(&rows, &ctx, &mut samples);
-        assert_eq!(f[0].column.as_ref().map(|c| (c.median_ms, c.limit)), Some((2 * DAY_MS, false)));
-        assert!(samples["status:PAG:s"].contains_key("1") && !samples["status:PAG:s"].contains_key("old"));
+        place.insert("old".into(), Sample { since_ms: NOW - 90 * DAY_MS, seen_ms: NOW - 30 * DAY_MS, version_ms: 0 });
+        assert_eq!(assemble(&rows, &ctx, &mut samples), [Facts {
+            column: Some(ColumnTime { column: "Em andamento".into(), since_ms: NOW - 10 * DAY_MS, median_ms: 3 * DAY_MS, limit: false, statuses: vec!["s".into()], board: false }),
+            ..Facts::default()
+        }]);
+        assert_eq!(samples["status:PAG:s"].get("1"), Some(&Sample { since_ms: NOW - 10 * DAY_MS, seen_ms: NOW, version_ms: rows[0].card.updated_ms }));
+        assert!(!samples["status:PAG:s"].contains_key("old"));
         // Its board unknown: no time in column at all (not its status's).
         let undecided: HashSet<String> = ["1".to_owned()].into();
-        let f = assemble(&rows, &Context { undecided: &undecided, ..ctx }, &mut samples);
-        assert_eq!(f[0].column, None);
+        assert_eq!(assemble(&rows, &Context { undecided: &undecided, ..ctx }, &mut samples), [Facts::default()]);
     }
 
     #[test]
@@ -1765,20 +1918,81 @@ mod tests {
         let f = row.facts(Some(&before), "me");
         assert_eq!(f.comment, Some(NewComment { author: "bia Silva".into(), at_ms: 200, mention: Some(Mention { author: "ana Silva".into(), at_ms: 100 }) }));
         let mid = Read { version_ms: c.updated_ms - 1, frontier: Frontier { ms: 100, id: "5".into() } };
-        assert!(row.facts(Some(&mid), "me").comment.unwrap().mention.is_none(), "the mention was read");
+        assert_eq!(row.facts(Some(&mid), "me"), Facts {
+            comment: Some(NewComment { author: "bia Silva".into(), at_ms: 200, mention: None }),
+            updated_after_read: true,
+            ..Facts::default()
+        });
         let after = Read { version_ms: c.updated_ms, frontier: Frontier { ms: 100, id: "5".into() } };
         assert_eq!(row.facts(Some(&after), "me"), Facts::default(), "read since");
         let partial = Row { partial: true, found: vec![], ..row };
         let f = partial.facts(Some(&before), "me");
-        assert!(f.comments_partial && f.comment.is_some_and(|c| c.author.is_empty()));
+        assert_eq!(f, Facts {
+            comments_partial: true,
+            comment: Some(NewComment { author: String::new(), at_ms: c.updated_ms, mention: None }),
+            updated_after_read: true,
+            ..Facts::default()
+        });
     }
 
     #[test]
-    fn turns_are_the_moments_the_score_moves_alone() {
-        let c = card("", Category::ToDo);
-        let f = Facts { column: Some(ColumnTime { column: "X".into(), since_ms: NOW - 3 * DAY_MS, median_ms: DAY_MS, limit: false, statuses: Vec::new(), board: false }), reopened_ms: Some(NOW - DAY_MS), sprint_end_ms: Some(NOW + 3 * DAY_MS), ..Facts::default() };
-        let t = turns(&c, &f, &Weights::default(), NOW, &tz());
-        let midnight = tz().at(tz().day(NOW) + 1, 0);
-        assert_eq!(t, [midnight, NOW + DAY_MS, NOW + 6 * DAY_MS, NOW + DAY_MS, NOW + 3 * DAY_MS]);
+    fn a_muted_unread_card_hears_only_mentions_after_its_triage() {
+        use crate::state_db::Read;
+        let w = Weights::default();
+        let c = card("", Category::InProgress);
+        let mute = Triage::new(TriageState::Muted, None, &c, &Scored::default(), NOW);
+        let row = Row {
+            card: Card { updated_ms: NOW + 2, ..c },
+            facts: Facts::default(),
+            found: vec![comment("1", NOW - 1, "ana", &["me"]), comment("2", NOW + 1, "bia", &[])],
+            partial: false,
+        };
+        let at_mute = reading(None, Some(&mute)).unwrap();
+        assert_eq!(at_mute, Read { version_ms: mute.at_version_ms, frontier: Frontier { ms: NOW, id: String::new() } });
+        let evaluate = |row: &Row, read: &Read| {
+            let f = row.facts(Some(read), "me");
+            let s = score(&row.card, &f, &w, NOW + 3, &tz());
+            let hidden = mute.hides(&row.card, &f, &s, NOW + 3);
+            (f.comment, hidden)
+        };
+        assert_eq!(evaluate(&row, &at_mute), (
+            Some(NewComment { author: "bia Silva".into(), at_ms: NOW + 1, mention: None }),
+            true,
+        ));
+
+        let mut row = row;
+        row.found.push(comment("3", NOW + 2, "caio", &["me"]));
+        assert_eq!(evaluate(&row, &at_mute), (
+            Some(NewComment { author: "caio Silva".into(), at_ms: NOW + 2, mention: Some(Mention { author: "caio Silva".into(), at_ms: NOW + 2 }) }),
+            false,
+        ));
+        let read = Read { version_ms: row.card.updated_ms, frontier: Frontier { ms: NOW + 2, id: "3".into() } };
+        let active = reading(Some(&read), Some(&mute)).unwrap();
+        assert_eq!(active, read);
+        assert_eq!(evaluate(&row, &active), (None, true));
+    }
+
+    #[test]
+    fn turns_include_only_future_score_changes() {
+        let midnight = NOW + 13 * HOUR_MS + HOUR_MS / 2;
+        let column = ColumnTime { column: "Fila".into(), since_ms: NOW - 3 * DAY_MS, median_ms: DAY_MS, limit: false, statuses: vec![], board: false };
+        let sprint = Facts { sprint_end_ms: Some(NOW + 3 * DAY_MS), ..Facts::default() };
+        for (name, category, facts, other_turns) in [
+            ("local midnight alone", Category::ToDo, Facts::default(), vec![]),
+            ("column steps before or at now have passed", Category::ToDo, Facts { column: Some(column.clone()), ..Facts::default() }, vec![NOW + DAY_MS]),
+            ("column, reopening and sprint end together", Category::ToDo, Facts {
+                column: Some(column.clone()), reopened_ms: Some(NOW - DAY_MS), sprint_end_ms: Some(NOW + 4 * DAY_MS), ..Facts::default()
+            }, vec![NOW + DAY_MS, NOW + 6 * DAY_MS, NOW + 2 * DAY_MS, NOW + 4 * DAY_MS]),
+            ("fixed limit is the first column step", Category::ToDo, Facts {
+                column: Some(ColumnTime { since_ms: NOW, limit: true, ..column }), ..Facts::default()
+            }, vec![NOW + DAY_MS, NOW + DAY_MS + DAY_MS / 2, NOW + 2 * DAY_MS]),
+            ("reopening expires after seven days", Category::ToDo, Facts { reopened_ms: Some(NOW - DAY_MS), ..Facts::default() }, vec![NOW + 6 * DAY_MS]),
+            ("sprint end becomes urgent two days before it ends", Category::ToDo, sprint.clone(), vec![NOW + DAY_MS, NOW + 3 * DAY_MS]),
+            ("a started card ignores sprint end", Category::InProgress, sprint, vec![]),
+        ] {
+            let expected: HashSet<_> = std::iter::once(midnight).chain(other_turns).collect();
+            let actual: HashSet<_> = turns(&card("", category), &facts, &Weights::default(), NOW, &tz()).into_iter().collect();
+            assert_eq!(actual, expected, "{name}");
+        }
     }
 }

@@ -3,11 +3,14 @@
 //! Markdown, and the handful of changes people make all day (move, comment, assign, edit, create).
 //! It shares the app's credentials and cache, and can bring a card up in the running app.
 
-use std::io::{BufRead, Write};
+use std::borrow::Cow;
+use std::io::{BufRead, BufWriter, Write};
+use std::sync::LazyLock;
 
-use jbb_core::model::{Card, Detail, looks_like_key};
+use jbb_core::model::{Card, Detail, Transition, looks_like_key};
 use jbb_core::{Client, Config, FieldIds, Store, User, ipc, jira, time, views};
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::{Value, json, value::RawValue};
 
 const PROTOCOL: &str = "2025-06-18";
 
@@ -21,6 +24,7 @@ struct Ctx {
     cfg: Option<Config>,
     client: Option<Client>,
     store: Option<Store>,
+    fields: Option<FieldIds>,
     /// Why `store` is missing; it's opened again on the next call.
     store_error: Option<String>,
     /// Why `client` is missing although credentials exist (a site that isn't Jira Cloud, …).
@@ -34,73 +38,138 @@ struct Ctx {
 
 type ToolResult = Result<String, String>;
 
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Reply<'a> {
+    Error {
+        error: RpcError<'a>,
+        id: &'a Value,
+        jsonrpc: &'static str,
+    },
+    Success {
+        id: &'a Value,
+        jsonrpc: &'static str,
+        result: Payload<'a>,
+    },
+}
+
+#[derive(Serialize)]
+struct RpcError<'a> {
+    code: i32,
+    message: Cow<'a, str>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged, rename_all_fields = "camelCase")]
+enum Payload<'a> {
+    Initialize {
+        capabilities: Capabilities,
+        instructions: &'static str,
+        protocol_version: &'a str,
+        server_info: ServerInfo,
+    },
+    Ping {},
+    Tools(&'static RawValue),
+    Call {
+        content: [Text; 1],
+        is_error: bool,
+    },
+}
+
+#[derive(Serialize)]
+struct Capabilities {
+    tools: Empty,
+}
+
+#[derive(Serialize)]
+struct Empty {}
+
+#[derive(Serialize)]
+struct ServerInfo {
+    name: &'static str,
+    version: &'static str,
+}
+
+#[derive(Serialize)]
+struct Text {
+    text: String,
+    r#type: &'static str,
+}
+
 fn main() {
     let mut cx = Ctx::default();
     let stdin = std::io::stdin();
-    let mut out = std::io::stdout().lock();
+    let mut out = BufWriter::new(std::io::stdout().lock());
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
         if line.trim().is_empty() {
             continue;
         }
-        let reply = match serde_json::from_str::<Value>(&line) {
-            Ok(msg) => handle(&mut cx, &msg),
-            Err(e) => Some(rpc_error(Value::Null, -32700, &e.to_string())),
+        let msg = serde_json::from_str::<Value>(&line);
+        let reply = match &msg {
+            Ok(msg) => handle(&mut cx, msg),
+            Err(e) => Some(rpc_error(&Value::Null, -32700, e.to_string())),
         };
         if let Some(r) = reply {
-            let _ = writeln!(out, "{r}");
+            if serde_json::to_writer(&mut out, &r).is_ok() {
+                let _ = out.write_all(b"\n");
+            }
             let _ = out.flush();
         }
     }
 }
 
-fn rpc_error(id: Value, code: i32, message: &str) -> Value {
-    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+fn rpc_error<'a>(id: &'a Value, code: i32, message: impl Into<Cow<'a, str>>) -> Reply<'a> {
+    Reply::Error { error: RpcError { code, message: message.into() }, id, jsonrpc: "2.0" }
 }
 
-fn handle(cx: &mut Ctx, msg: &Value) -> Option<Value> {
+fn handle<'a>(cx: &mut Ctx, msg: &'a Value) -> Option<Reply<'a>> {
     if msg.get("jsonrpc").and_then(Value::as_str) != Some("2.0") || !msg.get("method").is_some_and(Value::is_string) {
         // Answers to requests we never send, batches and malformed messages.
-        let id = msg.get("id").filter(|i| i.is_string() || i.is_number()).cloned().unwrap_or(Value::Null);
+        let id = msg.get("id").filter(|i| i.is_string() || i.is_number()).unwrap_or(&Value::Null);
         return (msg.get("result").is_none() && msg.get("error").is_none()).then(|| rpc_error(id, -32600, "requisição JSON-RPC 2.0 inválida"));
     }
     let method = msg["method"].as_str().unwrap_or_default();
     // Notifications (no id) never get an answer and never run a tool.
     let id = match msg.get("id") {
         None => return None,
-        Some(id) if id.is_string() || id.is_number() => id.clone(),
-        Some(_) => return Some(rpc_error(Value::Null, -32600, "`id` precisa ser texto ou número")),
+        Some(id) if id.is_string() || id.is_number() => id,
+        Some(_) => return Some(rpc_error(&Value::Null, -32600, "`id` precisa ser texto ou número")),
     };
     let result = match method {
         "initialize" => {
             let asked = msg["params"]["protocolVersion"].as_str().unwrap_or(PROTOCOL);
             let version = if ["2024-11-05", "2025-03-26", "2025-06-18"].contains(&asked) { asked } else { PROTOCOL };
-            Ok(json!({
-                "protocolVersion": version,
-                "capabilities": { "tools": {} },
-                "serverInfo": { "name": "jira-but-bearable", "version": env!("CARGO_PKG_VERSION") },
-                "instructions": INSTRUCTIONS,
-            }))
+            Payload::Initialize {
+                capabilities: Capabilities { tools: Empty {} },
+                instructions: INSTRUCTIONS,
+                protocol_version: version,
+                server_info: ServerInfo { name: "jira-but-bearable", version: env!("CARGO_PKG_VERSION") },
+            }
         }
-        "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({ "tools": tools() })),
+        "ping" => Payload::Ping {},
+        "tools/list" => {
+            // The schemas and views are fixed for the lifetime of this binary.
+            static TOOLS: LazyLock<Box<RawValue>> = LazyLock::new(|| {
+                serde_json::value::to_raw_value(&json!({ "tools": tools() })).expect("tool schemas are valid JSON")
+            });
+            Payload::Tools(&TOOLS)
+        }
         "tools/call" => match msg["params"]["name"].as_str() {
             Some(name) => {
-                let args = msg["params"].get("arguments").cloned().unwrap_or_else(|| json!({}));
-                let (text, is_error) = match call(cx, name, &args) {
+                let empty_args = json!({});
+                let args = msg["params"].get("arguments").unwrap_or(&empty_args);
+                let (text, is_error) = match call(cx, name, args) {
                     Ok(t) => (t, false),
                     Err(e) => (e, true),
                 };
-                Ok(json!({ "content": [{ "type": "text", "text": text }], "isError": is_error }))
+                Payload::Call { content: [Text { text, r#type: "text" }], is_error }
             }
-            None => Err(json!({ "code": -32602, "message": "falta `params.name`" })),
+            None => return Some(rpc_error(id, -32602, "falta `params.name`")),
         },
-        _ => Err(json!({ "code": -32601, "message": format!("método desconhecido: {method}") })),
+        _ => return Some(rpc_error(id, -32601, format!("método desconhecido: {method}"))),
     };
-    Some(match result {
-        Ok(r) => json!({ "jsonrpc": "2.0", "id": id, "result": r }),
-        Err(e) => json!({ "jsonrpc": "2.0", "id": id, "error": e }),
-    })
+    Some(Reply::Success { id, jsonrpc: "2.0", result })
 }
 
 const INSTRUCTIONS: &str = "Jira para quem faz o trabalho. Comece por jira_list (lista \"mine\") ou jira_search; \
@@ -161,6 +230,30 @@ fn looks_like_account_id(s: &str) -> bool {
     (s.len() == 24 && s.chars().all(|c| c.is_ascii_hexdigit())) || s.split_once(':').is_some_and(|(a, b)| !a.is_empty() && !b.is_empty() && !s.contains(char::is_whitespace))
 }
 
+fn pick<'a>(transitions: &'a [Transition], to: &str) -> Option<&'a Transition> {
+    let to = to.to_lowercase();
+    transitions.iter().find(|t| t.id == to)
+        .or_else(|| transitions.iter().find(|t| t.name.to_lowercase() == to))
+        .or_else(|| transitions.iter().find(|t| t.to.name.to_lowercase() == to))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Who<'a> {
+    Me,
+    Nobody,
+    Account(&'a str),
+    Name(&'a str),
+}
+
+fn assignee(who: &str) -> Who<'_> {
+    match who.to_lowercase().as_str() {
+        "me" | "eu" => Who::Me,
+        "none" | "ninguém" | "ninguem" => Who::Nobody,
+        _ if looks_like_account_id(who) => Who::Account(who),
+        _ => Who::Name(who),
+    }
+}
+
 const NO_CONFIG: &str = "Sem credenciais do Jira. Entre pelo app (jbb) uma vez, ou defina JIRA_SITE, JIRA_EMAIL e JIRA_API_TOKEN \
 (token em https://id.atlassian.com/manage-profile/security/api-tokens).";
 
@@ -210,6 +303,7 @@ impl Ctx {
                     self.problem = Some("As credenciais salvas agora pertencem a outra conta do Jira. Entre de novo pelo app.".into());
                     self.client = None;
                     self.store = None;
+                    self.fields = None;
                     self.cfg = None;
                 }
                 Ok(me) => {
@@ -254,14 +348,19 @@ impl Ctx {
     /// The site's custom field ids: from the cache, else Jira. A pause Jira asked for fails it
     /// (nothing else may go out); any other failure reads as none.
     fn field_ids(&mut self) -> Result<FieldIds, String> {
-        if let Some(ids) = self.store.as_ref().and_then(|s| s.get::<FieldIds>("fields")) {
+        if let Some(ids) = &self.fields {
+            return Ok(ids.clone());
+        }
+        if let Some(ids) = self.store.as_ref().and_then(|s| s.get::<FieldIds>("fields.v2")) {
+            self.fields = Some(ids.clone());
             return Ok(ids);
         }
         match self.client()?.field_ids() {
             Ok(ids) => {
                 if let Some(s) = &self.store {
-                    let _ = s.set("fields", &ids);
+                    let _ = s.set("fields.v2", &ids);
                 }
+                self.fields = Some(ids.clone());
                 Ok(ids)
             }
             Err(e @ jira::Error::RateLimited { .. }) => Err(e.to_string()),
@@ -297,8 +396,11 @@ fn call(cx: &mut Ctx, name: &str, args: &Value) -> ToolResult {
         }
         "jira_list" => {
             let view = views::find(arg(args, "view")?).ok_or("Lista desconhecida.")?;
-            let projects = project_keys(cx)?;
-            let jql = views::jql_for(view, &projects);
+            let jql = if view.jql.contains("{projects}") {
+                views::jql_for(view, &project_keys(cx)?)
+            } else {
+                view.jql.to_owned()
+            };
             let cards = cx.client()?.search(&jql, limit(args)).map_err(|e| e.to_string())?;
             cx.remember(&cards); // the app's lists stay the app's: only the cards are shared
             Ok(list_text(&format!("{} — {}", view.title, view.hint), &cards))
@@ -344,18 +446,13 @@ fn call(cx: &mut Ctx, name: &str, args: &Value) -> ToolResult {
         }
         "jira_transition" => {
             let key = key_arg(args, "key")?;
-            let to = arg(args, "to")?.to_lowercase();
+            let to = arg(args, "to")?;
             let client = cx.client()?.clone();
             let ts = client.transitions(&key).map_err(|e| e.to_string())?;
-            let t = ts
-                .iter()
-                .find(|t| t.id == to)
-                .or_else(|| ts.iter().find(|t| t.name.to_lowercase() == to))
-                .or_else(|| ts.iter().find(|t| t.to.name.to_lowercase() == to))
-                .ok_or_else(|| {
-                    let names: Vec<String> = ts.iter().map(|t| format!("{} → {}", t.name, t.to.name)).collect();
-                    format!("Nenhuma transição \"{to}\" em {key}. Disponíveis: {}", names.join("; "))
-                })?;
+            let t = pick(&ts, to).ok_or_else(|| {
+                let names: Vec<String> = ts.iter().map(|t| format!("{} → {}", t.name, t.to.name)).collect();
+                format!("Nenhuma transição \"{}\" em {key}. Disponíveis: {}", to.to_lowercase(), names.join("; "))
+            })?;
             client.transition(&key, &t.id).map_err(|e| e.to_string())?;
             let _ = cx.detail(&key, true);
             Ok(format!("{key} movido para {}.", t.to.name))
@@ -374,15 +471,15 @@ fn call(cx: &mut Ctx, name: &str, args: &Value) -> ToolResult {
                 return Ok(format!("{key} atribuído a accountId {account}."));
             }
             let who = arg(args, "assignee").map_err(|_| "Informe `assignee` ou `account_id`.".to_owned())?;
-            let (account, label) = match who.to_lowercase().as_str() {
-                "me" | "eu" => {
+            let (account, label) = match assignee(who) {
+                Who::Me => {
                     let me = cx.me()?;
                     (Some(me.account_id), me.name)
                 }
-                "none" | "ninguém" | "ninguem" => (None, "ninguém".to_owned()),
+                Who::Nobody => (None, "ninguém".to_owned()),
                 // An account id goes straight to Jira: the people search matches names, not ids.
-                _ if looks_like_account_id(who) => (Some(who.to_owned()), format!("accountId {who}")),
-                _ => {
+                Who::Account(who) => (Some(who.to_owned()), format!("accountId {who}")),
+                Who::Name(who) => {
                     let people = cx.client()?.assignable(&key, who).map_err(|e| e.to_string())?;
                     match people.as_slice() {
                         [u] => (Some(u.account_id.clone()), u.name.clone()),
@@ -493,9 +590,13 @@ fn list_text(title: &str, cards: &[Card]) -> String {
 
 fn issue_text(cx: &mut Ctx, key: &str, comments: bool) -> ToolResult {
     let d = cx.detail(key, comments)?;
-    let c = &d.card;
     let now = time::now();
     let url = cx.cfg.as_ref().map(|x| x.browse_url(key)).unwrap_or_default();
+    Ok(render(&d, url, comments, now))
+}
+
+fn render(d: &Detail, url: String, comments: bool, now: i64) -> String {
+    let c = &d.card;
     let mut s = format!("# {} {}\n\n", c.key, c.summary);
     let mut field = |k: &str, v: String| s.push_str(&format!("- **{k}:** {v}\n"));
     field("Status", format!("{} ({})", c.status.name, c.status.category.label()));
@@ -566,5 +667,8 @@ fn issue_text(cx: &mut Ctx, key: &str, comments: bool) -> ToolResult {
             s.push_str(&format!("\n### {who} · {}\n\n{}\n", time::relative(cm.created(), now), cm.body));
         }
     }
-    Ok(s)
+    s
 }
+
+#[cfg(test)]
+mod tests;

@@ -17,6 +17,10 @@ pub mod store;
 pub mod time;
 pub mod views;
 
+/// Fixtures for tests, here and in the crates on top (feature `test-support`).
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
+
 pub use config::Config;
 pub use jira::{Client, Error, FieldIds};
 pub use model::*;

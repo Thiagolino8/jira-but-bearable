@@ -1,0 +1,408 @@
+//! The window's shell around [`App`]: what each frame polls, what keys do before the views
+//! see them, when the window may close, and the scenes of headless renders.
+
+use jbb_core::inbox::TriageState;
+use rune::{Key, KeyEvent, Tx};
+
+use crate::demo;
+use crate::engine::{Engine, Lost};
+use crate::{filters, kanban};
+use crate::state::{self, Action, App, Menu};
+
+/// What a close that finds `lost` (every write lost since the start) warns of, past what `told`
+/// (the last such warning) already said; none when nothing new was lost.
+pub fn lost_warning(lost: Lost, told: Lost) -> Option<String> {
+    let (filters, visits, marks) = (lost.filters - told.filters, lost.visits - told.visits, lost.marks - told.marks);
+    let mut what = Vec::new();
+    if filters > 0 {
+        what.push("guardar os filtros".to_owned());
+    }
+    if visits > 0 {
+        what.push(format!("registrar {} em “Abertos aqui”", if visits == 1 { "1 card aberto".to_owned() } else { format!("{visits} cards abertos") }));
+    }
+    if lost.board > told.board {
+        what.push("guardar as preferências do quadro".to_owned());
+    }
+    if marks > 0 {
+        what.push(format!("guardar {} da caixa de entrada", if marks == 1 { "1 leitura ou triagem".to_owned() } else { format!("{marks} leituras ou triagens") }));
+    }
+    (!what.is_empty()).then(|| format!("Não deu para {}. Feche de novo para sair assim.", what.join(" nem ")))
+}
+
+/// Whether the window may close: `None` while a sign-out or a filters write is still going,
+/// `Some(false)` when a write failed (shown here, and the close called off: closing again leaves
+/// without it), `Some(true)` once everything is done.
+pub fn may_close(s: &mut App) -> Option<bool> {
+    // A reading the last frame showed goes to the disk queue first, so the wait covers it.
+    s.mark_drawn_read();
+    if s.signing_out > 0 {
+        return None;
+    }
+    // A warning of losses not on screen yet (it shows with the next frame): this close was asked
+    // before the person could read it, so it's called off.
+    if s.toast.as_ref().is_some_and(|t| t.keep && !t.said) {
+        s.closing = false;
+        return Some(false);
+    }
+    let lost = s.engine.disk_settled()?;
+    // Everything lost since the last such warning (whatever other warnings said or still wait to
+    // say), in one shown at once: a second close leaves knowing it all.
+    let warning = lost_warning(lost, s.lost_told);
+    s.lost_told = lost;
+    let Some(text) = warning else { return Some(true) };
+    s.closing = false;
+    s.warn_lost(&text, true);
+    Some(false)
+}
+
+pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
+    s.now = now;
+    let open = s.menu.is_some();
+    let mut changed = s.absorb(tx);
+    changed |= s.mark_drawn_read();
+    changed |= s.inbox_tick(tx);
+    if let Some(at) = s.prs_tick() {
+        tx.wake_at(at); // the open card's pull requests, looked at again
+    }
+    s.capture_tick();
+    s.recheck_status_menu();
+    // Said with any toast announced in this frame (Rune keeps one announcement per frame).
+    let notice = s.take_unconfirmed_notice();
+    // Keys typed for a menu an event just closed (still on their way, or typed before the
+    // frame without it shows) act as nothing, whatever wakes or polls come in between.
+    if open && s.menu.is_none() {
+        s.keys_dropped_until = now + KEYS_DROPPED_FOR;
+    }
+    if s.closing {
+        match may_close(s) {
+            None => {}
+            Some(true) => tx.close_window(),
+            Some(false) => changed = true,
+        }
+    }
+    s.palette_tick(now, tx);
+    s.boards_tick(now, tx);
+    // Its time counts from the frame that shows it, however late that comes.
+    if s.toast.as_ref().is_none_or(|t| !t.live(now)) && s.toast_done() {
+        changed = true;
+    }
+    let mut toast = None;
+    if let Some(t) = s.toast.as_mut() {
+        if !t.said {
+            t.said = true;
+            t.until = now + t.lasts();
+            toast = Some(state::Spoken { text: t.text.clone(), error: t.error, keep: t.keep });
+        }
+        tx.wake_at(t.until);
+    }
+    if let Some((text, assertive)) = s.say(now, toast, notice) {
+        tx.announce(text, if assertive { rune::LiveRegion::Assertive } else { rune::LiveRegion::Polite });
+    } else if let Some(c) = s.capture.as_mut().filter(|c| c.open && !c.said) {
+        // The form's problem, once nothing else is said this frame (the last one said wins); one
+        // that came with the form closed is said when it opens again.
+        c.said = true;
+        if let Some(e) = c.problem.clone() {
+            tx.announce(e, rune::LiveRegion::Assertive);
+        }
+    }
+    changed
+}
+
+/// How long, in seconds, keys after an event closed a menu are taken as typed for that menu:
+/// under the time anyone takes to see it close and react.
+pub const KEYS_DROPPED_FOR: f64 = 0.25;
+
+/// Where letters are text, not shortcuts (the sign-in form returns before any shortcut).
+const TEXT_FIELDS: [&str; 2] = ["palette-input", "composer"];
+
+pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    // Before the sign-in form's own return: a sign-in an event brought up gets no key typed
+    // for the menu it closed.
+    if s.drops_keys(tx.clock()) {
+        return true;
+    }
+    if s.signin.is_some() {
+        return false;
+    }
+    if ev.is_command('k') || ev.is_command('p') {
+        s.open_palette("");
+        return true;
+    }
+    if ev.is_command('n') && s.palette.is_none() && s.menu.is_none() {
+        s.help = false;
+        s.open_capture();
+        return true;
+    }
+    if rune_kit::shell::is_sidebar_toggle(ev) {
+        s.sidebar.toggle();
+        return true;
+    }
+    // Which transition takes a dropped card into its column: by number, or Escape to leave it.
+    if s.board_choice.is_some() {
+        match &ev.key {
+            Key::Escape => s.board_unchoose(),
+            Key::Text(d) if d.len() == 1 && d.as_bytes()[0].is_ascii_digit() && d != "0" => {
+                if !tx.key_repeat()
+                    && let Some(key) = s.board_choice.as_ref().map(|c| c.key.clone())
+                {
+                    s.board_pick(&key, usize::from(d.as_bytes()[0] - b'1'));
+                }
+            }
+            _ => return false,
+        }
+        return true;
+    }
+    if ev.key == Key::Escape {
+        // A select of the form open: just it closes.
+        if let Some(c) = s.capture.as_mut().filter(|c| c.open) {
+            if c.menu.take().is_none() {
+                s.close_capture();
+            }
+            return true;
+        }
+        if s.palette.take().is_some() || s.menu.take().is_some() || std::mem::take(&mut s.help) {
+            return true;
+        }
+        if s.on_board() && s.board_escape(tx) {
+            tx.animated();
+            return true;
+        }
+        tx.blur();
+        return false;
+    }
+    // Ctrl Enter sends the form from any of its controls, the selects included (the editors
+    // take it first); never an unsure one again (`submit_capture(false)`).
+    if ev.key == Key::Enter && (ev.mods.ctrl || ev.mods.cmd) && s.capture.as_ref().is_some_and(|c| c.open && c.menu.is_none()) {
+        if !tx.key_repeat() {
+            s.submit_capture(false);
+        }
+        return true;
+    }
+    // Single-key shortcuts only while nothing is being typed into and no overlay is up. A button
+    // keeping focus (the funnel after its menu closes) doesn't count.
+    let typing = tx.focused().is_some_and(|k| TEXT_FIELDS.contains(&k));
+    if typing || s.menu.is_some() || s.palette.is_some() || s.help || s.capture_open() || ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
+        return false;
+    }
+    // "Pode esperar" opens and closes with Tab until something has focus (Shift Tab moves it).
+    if ev.key == Key::Tab && !ev.mods.shift && tx.focused().is_none() && s.rows.iter().any(|r| matches!(r, state::Row::Band(jbb_core::inbox::Band::Later, _))) {
+        s.toggle_later();
+        return true;
+    }
+    // The board under the open card's panel (a narrow window) takes no keys till it shows.
+    if s.on_board() && !s.board_covered.get() && on_board_key(s, ev, tx) {
+        return true;
+    }
+    let text = match &ev.key {
+        Key::Down => "j",
+        Key::Up => "k",
+        Key::Text(t) => t.as_str(),
+        _ => return false,
+    };
+    match text {
+        // The list's order, not the board's: not under a board (even one the panel covers).
+        "j" if !s.on_board() => s.step(1, tx),
+        "k" if !s.on_board() => s.step(-1, tx),
+        "]" => s.step_view(1, tx),
+        "[" => s.step_view(-1, tx),
+        "/" => s.open_palette(""),
+        ":" => s.open_palette(":"),
+        "c" if s.selected.is_some() => s.composer.focused = true,
+        "s" => s.open_menu(Menu::Status),
+        "a" if s.selected.is_some() => s.menu = Some(Menu::Assignee),
+        "f" => s.menu = Some(Menu::Filter),
+        "v" => s.toggle_board(tx),
+        // A write: only a fresh press (a key held as a menu closed repeats into here).
+        "i" if !tx.key_repeat() => s.take_it(),
+        // The inbox's triage: writes too.
+        "e" if s.can_triage() && !tx.key_repeat() => s.triage(TriageState::Seen, None, tx),
+        "z" if s.can_triage() => s.open_snooze(),
+        "m" if s.can_triage() && !tx.key_repeat() => s.triage(TriageState::Muted, None, tx),
+        "u" if s.in_inbox() && !tx.key_repeat() => s.undo_triage(tx),
+        "b" => s.copy_branch(tx),
+        "y" => s.copy_key(false, tx),
+        "Y" => s.copy_key(true, tx),
+        "o" => s.open_in_browser(tx),
+        "r" => s.act(Action::Refresh, tx),
+        "?" => s.act(Action::Help, tx),
+        "t" => s.act(Action::ToggleTheme, tx),
+        d if d.len() == 1 && d.as_bytes()[0].is_ascii_digit() && d != "0" => {
+            let i = usize::from(d.as_bytes()[0] - b'1');
+            if let Some(id) = s.views.get(i).map(|v| v.id.clone()) {
+                s.open_view(&id, tx);
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// The board's own keys: arrows (or h j k l) go across and along the columns, Shift with them
+/// (or H and L) carries the selected card to the next column; the card's menus open its panel.
+fn on_board_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let fresh = !tx.key_repeat();
+    let text = match &ev.key {
+        Key::Left if ev.mods.shift => "H",
+        Key::Right if ev.mods.shift => "L",
+        Key::Left => "h",
+        Key::Right => "l",
+        Key::Down => "j",
+        Key::Up => "k",
+        Key::Enter if tx.focused().is_none() => " ",
+        Key::Text(t) => t.as_str(),
+        _ => return false,
+    };
+    match text {
+        "h" => s.board_step(-1, 0, tx),
+        "l" => s.board_step(1, 0, tx),
+        "j" => s.board_step(0, 1, tx),
+        "k" => s.board_step(0, -1, tx),
+        // A write: only a fresh press.
+        "H" if fresh => s.board_shift(-1, tx),
+        "L" if fresh => s.board_shift(1, tx),
+        "H" | "L" => {}
+        " " => match s.selected.clone() {
+            Some(key) => {
+                tx.animated();
+                s.open_board_detail(&key, tx);
+            }
+            None => s.board_step(0, 0, tx),
+        },
+        "x" => {
+            tx.animated();
+            s.fold_current(tx);
+        }
+        "g" => s.cycle_columns(),
+        "w" => s.cycle_lanes(),
+        "d" => s.toggle_compact(),
+        "s" => s.board_menu(Menu::Status),
+        "a" if s.selected.is_some() => s.board_menu(Menu::Assignee),
+        "c" if s.selected.is_some() => {
+            s.board_detail = true;
+            s.composer.focused = true;
+        }
+        _ => return false,
+    }
+    true
+}
+
+pub fn scene_demo(s: &mut App) {
+    s.engine = Engine::idle();
+    s.filters_ready = true; // nothing saved to wait for
+    demo::load(s);
+}
+
+pub fn scene_inbox(s: &mut App) {
+    scene_demo(s);
+    demo::load_inbox(s);
+    s.current = state::INBOX.into();
+    s.rebuild_rows();
+}
+
+pub fn scene_light(s: &mut App) {
+    scene_demo(s);
+    s.dark = Some(false);
+}
+
+pub fn scene_palette(s: &mut App) {
+    scene_demo(s);
+    s.open_palette("pix");
+    let cards = s.lists.get("mine").map(|l| l.cards.iter().filter(|c| c.summary.to_lowercase().contains("pix")).cloned().collect()).unwrap_or_default();
+    if let Some(p) = s.palette.as_mut() {
+        p.local = cards;
+        p.remote_pending = false;
+    }
+}
+
+pub fn scene_menu(s: &mut App) {
+    scene_demo(s);
+    s.open_status_menu(); // as a person opens it; the answers below stand in for Jira's
+    let to = |id: &str, name: &str, cat| jbb_core::model::Transition { id: id.into(), name: name.into(), to: jbb_core::model::Status { id: name.into(), name: name.into(), category: cat } };
+    use jbb_core::model::Category::*;
+    s.transitions.insert(demo::TOP.into(), vec![to("11", "A fazer", ToDo), to("21", "Em revisão", InProgress), to("31", "Concluído", Done)]);
+    let col = |name: &str| jbb_core::board::Column { name: name.into(), statuses: vec![name.into()], max: None };
+    let board = jbb_core::board::Board { id: 1, name: "Pagamentos".into(), columns: vec![col("A fazer"), col("Em desenvolvimento"), col("Em revisão"), col("Homologação"), col("Concluído")], ..Default::default() };
+    s.boards.insert(demo::TOP.into(), vec![board]);
+}
+
+pub fn scene_filter(s: &mut App) {
+    scene_demo(s);
+    for name in ["Em desenvolvimento", "Em revisão"] {
+        if let Some(c) = filters::choices(s.cards(), filters::Dim::Status, &s.filter().cloned().unwrap_or_default()).into_iter().find(|c| c.label == name) {
+            let at = s.filter_at();
+            s.toggle_filter(&at, filters::Dim::Status, &c);
+        }
+    }
+    s.menu = Some(Menu::Filter);
+}
+
+pub fn scene_capture(s: &mut App) {
+    scene_demo(s);
+    s.open_capture();
+    demo::capture(s);
+}
+
+pub fn scene_help(s: &mut App) {
+    scene_demo(s);
+    s.help = true;
+}
+
+pub fn scene_board(s: &mut App) {
+    scene_demo(s);
+    s.current = "sprint".into();
+    s.kanban.views.entry(s.current.clone()).or_default().board = true;
+    let col = |name: &str, max| jbb_core::board::Column { name: name.into(), statuses: vec![name.into()], max };
+    let board = jbb_core::board::Board { id: 7, name: "Pagamentos".into(), columns: vec![col("A fazer", None), col("Em desenvolvimento", Some(3)), col("Em revisão", Some(2)), col("Concluído", None)], ..Default::default() };
+    s.project_boards.insert("PAG".into(), (vec![board], 0));
+    s.rebuild_rows();
+    if let Some(key) = s.cards().iter().find(|c| c.status.category == jbb_core::model::Category::InProgress).map(|c| c.key.clone()) {
+        s.selected = Some(key);
+    }
+}
+
+pub fn scene_board_lanes(s: &mut App) {
+    scene_board(s);
+    s.kanban.views.entry(s.current.clone()).or_default().lanes = kanban::Lanes::Assignee;
+    s.board_detail = true;
+}
+
+pub fn scene_signin(s: &mut App) {
+    s.engine = Engine::idle();
+    s.cfg = None;
+    s.me = None;
+    s.signin = Some(state::SignIn::new(None));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lost(filters: usize, visits: usize, marks: usize) -> Lost {
+        Lost { filters, visits, marks, ..Lost::default() }
+    }
+
+    #[test]
+    fn losses_are_named_and_counted() {
+        let none = Lost::default();
+        for (lost, said) in [
+            (lost(1, 0, 0), "Não deu para guardar os filtros. Feche de novo para sair assim."),
+            (lost(0, 1, 0), "Não deu para registrar 1 card aberto em “Abertos aqui”. Feche de novo para sair assim."),
+            (lost(0, 2, 0), "Não deu para registrar 2 cards abertos em “Abertos aqui”. Feche de novo para sair assim."),
+            (Lost { board: 1, ..none }, "Não deu para guardar as preferências do quadro. Feche de novo para sair assim."),
+            (lost(0, 0, 1), "Não deu para guardar 1 leitura ou triagem da caixa de entrada. Feche de novo para sair assim."),
+            (lost(0, 0, 3), "Não deu para guardar 3 leituras ou triagens da caixa de entrada. Feche de novo para sair assim."),
+            (lost(2, 1, 1), "Não deu para guardar os filtros nem registrar 1 card aberto em “Abertos aqui” nem guardar 1 leitura ou triagem da caixa de entrada. Feche de novo para sair assim."),
+        ] {
+            assert_eq!(lost_warning(lost, none).as_deref(), Some(said), "{lost:?}");
+        }
+        assert_eq!(lost_warning(none, none), None, "nothing lost: nothing to say");
+    }
+
+    #[test]
+    fn a_second_close_warns_only_of_new_losses() {
+        let told = lost(1, 2, 0);
+        assert_eq!(lost_warning(told, told), None, "all of it said already");
+        assert_eq!(lost_warning(lost(1, 3, 0), told).as_deref(), Some("Não deu para registrar 1 card aberto em “Abertos aqui”. Feche de novo para sair assim."));
+        assert_eq!(lost_warning(lost(2, 2, 4), told).as_deref(), Some("Não deu para guardar os filtros nem guardar 4 leituras ou triagens da caixa de entrada. Feche de novo para sair assim."));
+    }
+}

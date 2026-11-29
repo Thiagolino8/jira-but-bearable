@@ -223,28 +223,48 @@ const SHORTCUTS: &[(&[&str], &str)] = &[
     (&["?"], "Esta folha"),
 ];
 
+const BOARD_SHORTCUTS: &[(&[&str], &str)] = &[
+    (&["v"], "Lista ou quadro"),
+    (&["h", "l"], "Coluna ao lado"),
+    (&["j", "k"], "Card abaixo ou acima"),
+    (&["shift", "h"], "Levar o card para a esquerda"),
+    (&["shift", "l"], "Levar o card para a direita"),
+    (&["enter"], "Abrir o card ao lado"),
+    (&["esc"], "Fechar o card"),
+    (&["x"], "Dobrar a coluna"),
+    (&["g"], "Colunas: board, status, categoria"),
+    (&["w"], "Raias: pessoa, pai, prioridade, tipo"),
+    (&["d"], "Cards compactos"),
+];
+
 pub fn help(s: &App, l: &Look, layer: &mut Vec<El>) {
     if !s.help {
         return;
     }
     let k = &l.k;
-    let rows = SHORTCUTS.iter().enumerate().map(|(i, (keys, label))| {
-        row()
-            .key(format!("sc-{i}"))
-            .w_full()
-            .h(30.0)
-            .gap(12.0)
-            .center_y()
-            .child(text(*label).font(k.ty.ui).color(k.c.text_base).grow(1.0))
-            .child(Keybind::new(keys).build(k))
-    });
+    let rows = |id: &str, list: &[(&[&str], &str)]| {
+        let rows = list.iter().enumerate().map(|(i, (keys, label))| {
+            row()
+                .key(format!("sc-{id}-{i}"))
+                .w_full()
+                .h(30.0)
+                .gap(12.0)
+                .center_y()
+                .child(text(*label).font(k.ty.ui).color(k.c.text_base).grow(1.0))
+                .child(Keybind::new(keys).build(k))
+        });
+        col().key(format!("help-{id}")).w(340.0).children(rows)
+    };
+    let board = rows("board", BOARD_SHORTCUTS);
+    let board = col().gap(6.0).child(text("Quadro").font(k.ty.small_medium).color(k.c.text_muted)).child(board);
     rune_kit::Dialog::new("help", "Atalhos")
         .description("Tudo funciona sem tirar a mão do teclado.")
         .open(true)
         .fit()
-        .width(420.0)
+        .width(800.0)
         .on_close(|s: &mut App| s.help = false)
-        .child(col().key("help-rows").w_full().px(20.0).pb(18.0).children(rows))
+        // Side by side where there's room, one under the other (scrolling) where there isn't.
+        .child(col().key("help-scroll").w_full().shrink().min_h(0.0).scroll(rune::ScrollSpec { stick_bottom: false }).child(row().key("help-rows").w_full().px(20.0).pb(18.0).gap(40.0).flex_wrap().child(rows("all", SHORTCUTS)).child(board)))
         .build(k, layer);
 }
 

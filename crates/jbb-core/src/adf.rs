@@ -1,7 +1,9 @@
 //! Atlassian Document Format to Markdown (for reading), and CommonMark back to ADF (for comments
 //! and descriptions written in the app or by an agent).
 
-use serde_json::{Value, json};
+use std::borrow::Cow;
+
+use serde_json::{Map, Value, json};
 
 // ---------------------------------------------------------------------------------------------
 // ADF → Markdown
@@ -370,7 +372,7 @@ pub fn from_markdown(md: &str) -> Value {
                 Tag::Emphasis => b.marks.push(json!({ "type": "em" })),
                 Tag::Strong => b.marks.push(json!({ "type": "strong" })),
                 Tag::Strikethrough => b.marks.push(json!({ "type": "strike" })),
-                Tag::Link { dest_url, .. } => b.marks.push(json!({ "type": "link", "attrs": { "href": dest_url.as_ref() } })),
+                Tag::Link { dest_url, .. } => b.marks.push(link_mark(dest_url.into_string())),
                 // ADF images need an upload; the image becomes its alt text, linked to its address.
                 Tag::Image { dest_url, .. } => b.image = Some((dest_url.into_string(), String::new())),
                 _ => {}
@@ -387,16 +389,18 @@ pub fn from_markdown(md: &str) -> Value {
                             b.text(&format!("{label} ({dest})"), false);
                         } else {
                             let mut marks = b.marks.clone();
-                            marks.push(json!({ "type": "link", "attrs": { "href": dest } }));
-                            b.inline(text_node(&label, &marks));
+                            marks.push(link_mark(dest));
+                            b.inline(text_node(label, marks));
                         }
                     }
                 }
                 TagEnd::CodeBlock => {
-                    let code = b.code.take().unwrap_or_default();
-                    let code = code.strip_suffix('\n').unwrap_or(&code);
+                    let mut code = b.code.take().unwrap_or_default();
+                    if code.ends_with('\n') {
+                        code.pop();
+                    }
                     if !code.is_empty() {
-                        b.push(json!({ "type": "text", "text": code }));
+                        b.push(text_node(code, Vec::new()));
                     }
                     b.close();
                 }
@@ -426,7 +430,7 @@ pub fn from_markdown(md: &str) -> Value {
             Event::Code(t) => {
                 let mut marks: Vec<Value> = b.marks.iter().filter(|m| m["type"] == "link").cloned().collect();
                 marks.push(json!({ "type": "code" }));
-                b.inline(text_node(&t, &marks));
+                b.inline(text_node(t.into_string(), marks));
             }
             Event::Html(t) | Event::InlineHtml(t) => b.text(&t, false),
             Event::SoftBreak | Event::HardBreak => b.inline(json!({ "type": "hardBreak" })),
@@ -434,7 +438,15 @@ pub fn from_markdown(md: &str) -> Value {
             _ => {}
         }
     }
-    json!({ "version": 1, "type": "doc", "content": b.finish() })
+    markdown_doc(b.finish())
+}
+
+fn markdown_doc(content: Vec<Value>) -> Value {
+    object([
+        ("version", Value::from(1)),
+        ("type", Value::String("doc".into())),
+        ("content", Value::Array(content)),
+    ])
 }
 
 /// Open nodes, innermost last. `implicit` marks a paragraph the builder added because ADF wants
@@ -472,9 +484,13 @@ impl Builder {
 
     /// Appends a finished node to the innermost open one (or the document).
     fn push(&mut self, node: Value) {
+        self.content().push(node);
+    }
+
+    fn content(&mut self) -> &mut Vec<Value> {
         match self.stack.last_mut() {
-            Some((parent, _)) => parent["content"].as_array_mut().expect("open nodes have content").push(node),
-            None => self.done.push(node),
+            Some((parent, _)) => parent["content"].as_array_mut().expect("open nodes have content"),
+            None => &mut self.done,
         }
     }
 
@@ -484,22 +500,28 @@ impl Builder {
     }
 
     fn inline(&mut self, node: Value) {
+        self.open_implicit();
+        self.push(node);
+    }
+
+    fn open_implicit(&mut self) {
         let wants_block = self.stack.last().is_none_or(|(n, _)| matches!(n["type"].as_str(), Some("listItem" | "tableCell" | "tableHeader" | "blockquote")));
         if wants_block {
             self.stack.push((json!({ "type": "paragraph", "content": [] }), true));
         }
-        self.push(node);
     }
 
     fn text(&mut self, t: &str, autolink: bool) {
         if t.is_empty() {
             return;
         }
-        let in_link = self.marks.iter().any(|m| m["type"] == "link");
-        let mut nodes = Vec::new();
-        if autolink && !in_link { push_text(&mut nodes, t, &self.marks) } else { nodes.push(text_node(t, &self.marks)) }
-        for n in nodes {
-            self.inline(n);
+        self.open_implicit();
+        let marks = &self.marks;
+        let out = self.stack.last_mut().expect("inline content has a parent").0["content"].as_array_mut().expect("open nodes have content");
+        if autolink && !marks.iter().any(|m| m["type"] == "link") {
+            push_text(out, t, marks);
+        } else {
+            out.push(text_node(t.to_owned(), marks.to_vec()));
         }
     }
 
@@ -511,31 +533,48 @@ impl Builder {
     }
 }
 
-fn text_node(text: &str, marks: &[Value]) -> Value {
-    if marks.is_empty() {
-        json!({ "type": "text", "text": text })
-    } else {
-        json!({ "type": "text", "text": text, "marks": marks })
+fn text_node(text: String, marks: Vec<Value>) -> Value {
+    let mut fields = Map::new();
+    fields.insert("type".into(), Value::String("text".into()));
+    fields.insert("text".into(), Value::String(text));
+    if !marks.is_empty() {
+        fields.insert("marks".into(), Value::Array(marks));
     }
+    Value::Object(fields)
+}
+
+fn link_mark(href: String) -> Value {
+    object([
+        ("type", Value::String("link".into())),
+        ("attrs", object([("href", Value::String(href))])),
+    ])
+}
+
+fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {
+    let mut map = Map::new();
+    for (key, value) in fields {
+        map.insert(key.into(), value);
+    }
+    Value::Object(map)
 }
 
 /// `text` as text nodes, with bare `http(s)://` URLs as links.
 fn push_text(out: &mut Vec<Value>, text: &str, marks: &[Value]) {
     let mut rest = text;
-    while let Some(start) = [rest.find("http://"), rest.find("https://")].into_iter().flatten().min() {
+    while let Some((start, _)) = rest.match_indices("http").find(|(at, _)| rest[at + 4..].starts_with("://") || rest[at + 4..].starts_with("s://")) {
         let end = rest[start..].find(char::is_whitespace).map_or(rest.len(), |e| start + e);
         let url = rest[start..end].trim_end_matches(['.', ',', ';', ':', ')', '!', '?']);
         let end = start + url.len();
         if start > 0 {
-            out.push(text_node(&rest[..start], marks));
+            out.push(text_node(rest[..start].to_owned(), marks.to_vec()));
         }
         let mut m = marks.to_vec();
-        m.push(json!({ "type": "link", "attrs": { "href": url } }));
-        out.push(text_node(url, &m));
+        m.push(link_mark(url.to_owned()));
+        out.push(text_node(url.to_owned(), m));
         rest = &rest[end..];
     }
     if !rest.is_empty() {
-        out.push(text_node(rest, marks));
+        out.push(text_node(rest.to_owned(), marks.to_vec()));
     }
 }
 
@@ -592,41 +631,118 @@ pub fn lossy(doc: &Value) -> Option<String> {
     if doc.is_null() {
         return None;
     }
-    lossy_node(doc).or_else(|| (shape(doc) != shape(&from_markdown(&to_markdown(doc)))).then(|| "formatação que não volta igual".to_owned()))
+    lossy_node(doc).or_else(|| {
+        let roundtrip = from_markdown(&to_markdown(doc));
+        (!Shape::new(doc).same_as(&Shape::new(&roundtrip))).then(|| "formatação que não volta igual".to_owned())
+    })
 }
 
-/// The part of a node that must survive the trip through Markdown.
-fn shape(node: &Value) -> Value {
-    let kind = node["type"].as_str().unwrap_or("");
-    let content = items(&node["content"]);
-    let mut out = json!({ "type": kind });
-    match kind {
-        "heading" => out["level"] = node["attrs"]["level"].clone(),
-        "orderedList" => out["order"] = json!(node["attrs"]["order"].as_u64().unwrap_or(1)),
-        "codeBlock" => {
-            let code: String = content.iter().filter_map(|t| t["text"].as_str()).collect();
-            out["language"] = json!(node["attrs"]["language"].as_str().unwrap_or(""));
-            out["code"] = json!(code);
-            return out;
+fn code_text(content: &[Value]) -> Cow<'_, str> {
+    let mut fragments = content.iter().filter_map(|t| t["text"].as_str());
+    let first = fragments.next().unwrap_or("");
+    match fragments.next() {
+        None => Cow::Borrowed(first),
+        Some(second) => Cow::Owned([first, second].into_iter().chain(fragments).collect()),
+    }
+}
+
+/// Only the part of a node that must survive the trip through Markdown.
+struct Shape<'a> {
+    kind: &'a str,
+    attrs: &'a Value,
+    content: ShapeContent<'a>,
+}
+
+enum ShapeContent<'a> {
+    Code(Cow<'a, str>),
+    Inline(Vec<Run<'a>>),
+    Blocks(&'a [Value]),
+}
+
+impl<'a> Shape<'a> {
+    fn new(node: &'a Value) -> Self {
+        let kind = node["type"].as_str().unwrap_or("");
+        let content = items(&node["content"]);
+        let content = if kind == "codeBlock" {
+            ShapeContent::Code(code_text(content))
+        } else if content.iter().any(|n| matches!(n["type"].as_str(), Some("text" | "hardBreak"))) {
+            ShapeContent::Inline(inline_shape(content))
+        } else {
+            ShapeContent::Blocks(content)
+        };
+        Self { kind, attrs: &node["attrs"], content }
+    }
+
+    fn same_as(&self, other: &Self) -> bool {
+        if self.kind != other.kind {
+            return false;
         }
-        _ => {}
+        match self.kind {
+            "heading" if self.attrs["level"] != other.attrs["level"] => return false,
+            "orderedList" if order(self.attrs) != order(other.attrs) => return false,
+            _ => {}
+        }
+        match (&self.content, &other.content) {
+            (ShapeContent::Code(a), ShapeContent::Code(b)) => {
+                self.attrs["language"].as_str().unwrap_or("") == other.attrs["language"].as_str().unwrap_or("") && a == b
+            }
+            (ShapeContent::Inline(a), ShapeContent::Inline(b)) => a == b,
+            (ShapeContent::Blocks(a), ShapeContent::Blocks(b)) => {
+                let mut a = a.iter().map(Self::new).filter(|s| !s.empty_paragraph());
+                let mut b = b.iter().map(Self::new).filter(|s| !s.empty_paragraph());
+                loop {
+                    match (a.next(), b.next()) {
+                        (Some(a), Some(b)) if a.same_as(&b) => (),
+                        (None, None) => return true,
+                        _ => return false,
+                    }
+                }
+            }
+            _ => false,
+        }
     }
-    if content.iter().any(|n| matches!(n["type"].as_str(), Some("text" | "hardBreak"))) {
-        out["inline"] = Value::Array(inline_shape(content));
-    } else {
-        let empty = |n: &Value| n["type"] == "paragraph" && n["inline"].as_array().is_none_or(Vec::is_empty);
-        out["content"] = content.iter().map(shape).filter(|n| !empty(n)).collect();
+
+    fn empty_paragraph(&self) -> bool {
+        self.kind == "paragraph" && match &self.content {
+            ShapeContent::Inline(runs) => runs.is_empty(),
+            _ => true,
+        }
     }
-    out
+}
+
+fn order(attrs: &Value) -> u64 {
+    attrs["order"].as_u64().unwrap_or(1)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Mark<'a> {
+    Name(&'a str),
+    Link(&'a str),
+}
+
+#[derive(PartialEq, Eq)]
+struct TextRun<'a> {
+    marks: Vec<Mark<'a>>,
+    text: Cow<'a, str>,
+}
+
+// None is a line break.
+type Run<'a> = Option<TextRun<'a>>;
+
+fn append_text<'a>(dest: &mut Cow<'a, str>, text: Cow<'a, str>) {
+    if dest.is_empty() {
+        *dest = text;
+    } else if !text.is_empty() {
+        dest.to_mut().push_str(&text);
+    }
 }
 
 /// Inline content as runs of text with the same marks, and line breaks.
-fn inline_shape(content: &[Value]) -> Vec<Value> {
-    // `None` is a line break.
-    let mut runs: Vec<Option<(Vec<String>, String)>> = Vec::new();
-    let push = |runs: &mut Vec<Option<(Vec<String>, String)>>, marks: Vec<String>, text: &str| match runs.last_mut() {
-        Some(Some((m, t))) if *m == marks => t.push_str(text),
-        _ => runs.push(Some((marks, text.to_owned()))),
+fn inline_shape<'a>(content: &'a [Value]) -> Vec<Run<'a>> {
+    let mut runs: Vec<Run<'a>> = Vec::new();
+    let push = |runs: &mut Vec<Run<'a>>, marks: Vec<Mark<'a>>, text: &'a str| match runs.last_mut() {
+        Some(Some(run)) if run.marks == marks => append_text(&mut run.text, Cow::Borrowed(text)),
+        _ => runs.push(Some(TextRun { marks, text: Cow::Borrowed(text) })),
     };
     for n in content {
         if n["type"] == "hardBreak" {
@@ -635,53 +751,62 @@ fn inline_shape(content: &[Value]) -> Vec<Value> {
         }
         let raw = n["text"].as_str().unwrap_or("");
         // A link to itself is what a bare address becomes; Markdown adds those.
-        let mut marks: Vec<String> = items(&n["marks"])
+        let mut marks: Vec<_> = items(&n["marks"])
             .iter()
-            .filter(|m| !(m["type"] == "link" && m["attrs"]["href"].as_str() == Some(raw)))
-            .map(|m| match m["attrs"]["href"].as_str() {
-                Some(href) if m["type"] == "link" => format!("link {href}"),
-                _ => m["type"].as_str().unwrap_or("").to_owned(),
+            .filter_map(|m| {
+                let kind = m["type"].as_str().unwrap_or("");
+                if kind == "link" && let Some(href) = m["attrs"]["href"].as_str() {
+                    (href != raw).then_some(Mark::Link(href))
+                } else {
+                    Some(Mark::Name(kind))
+                }
             })
             .collect();
-        marks.sort();
+        marks.sort_unstable();
         marks.dedup();
+        let untrimmed = marks.is_empty() || marks.contains(&Mark::Name("code"));
         for (i, line) in raw.split('\n').enumerate() {
             if i > 0 {
                 runs.push(None);
             }
             // Spaces at the edges of emphasis sit outside it in Markdown.
-            let core = if marks.is_empty() || marks.iter().any(|m| m == "code") { line } else { line.trim() };
-            let lead = &line[..line.find(core).unwrap_or(0)];
-            push(&mut runs, Vec::new(), lead);
+            let core = if untrimmed { line } else { line.trim() };
+            let lead = line.find(core).unwrap_or(0);
+            push(&mut runs, Vec::new(), &line[..lead]);
             push(&mut runs, marks.clone(), core);
-            push(&mut runs, Vec::new(), &line[lead.len() + core.len()..]);
+            push(&mut runs, Vec::new(), &line[lead + core.len()..]);
         }
     }
-    // Whitespace at a line's edges is layout.
-    for i in 0..runs.len() {
-        let starts = i == 0 || runs[i - 1].is_none();
-        let ends = i + 1 == runs.len() || runs[i + 1].is_none();
-        if let Some((_, t)) = runs[i].as_mut() {
-            if starts {
-                *t = t.trim_start().to_owned();
-            }
-            if ends {
-                *t = t.trim_end().to_owned();
-            }
+    // Trim only the runs that originally touched a line edge, then discard empty runs.
+    let mut out: Vec<Run<'_>> = Vec::new();
+    let mut runs = runs.into_iter().peekable();
+    let mut starts = true;
+    while let Some(run) = runs.next() {
+        let Some(mut run) = run else {
+            out.push(None);
+            starts = true;
+            continue;
+        };
+        let ends = runs.peek().is_none_or(Option::is_none);
+        let text = &mut run.text;
+        let start = if starts { text.len() - text.trim_start().len() } else { 0 };
+        let len = if ends { text[start..].trim_end().len() } else { text.len() - start };
+        starts = false;
+        if len == 0 {
+            continue;
         }
-    }
-    let mut out: Vec<Value> = Vec::new();
-    for run in runs {
-        match run {
-            None => out.push(json!("br")),
-            Some((_, t)) if t.is_empty() => {}
-            Some((m, t)) => match out.last_mut() {
-                Some(last) if last["m"] == json!(m) => {
-                    let joined = format!("{}{t}", last["t"].as_str().unwrap_or(""));
-                    last["t"] = json!(joined);
+        if start != 0 || len != text.len() {
+            match text {
+                Cow::Borrowed(s) => *s = &s[start..start + len],
+                Cow::Owned(s) => {
+                    s.truncate(start + len);
+                    drop(s.drain(..start));
                 }
-                _ => out.push(json!({ "m": m, "t": t })),
-            },
+            }
+        }
+        match out.last_mut() {
+            Some(Some(prev)) if prev.marks == run.marks => append_text(&mut prev.text, run.text),
+            _ => out.push(Some(run)),
         }
     }
     out
@@ -690,21 +815,6 @@ fn inline_shape(content: &[Value]) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn adf_round_trip_reads_well() {
-        let md = "# Título\n\nUm **forte** e *leve* com `code` e [link](https://x.io).\nSegunda linha\n\n- um\n- dois\n  - dois.um\n\n1. a\n2. b\n\n> citação\n\n```rust\nfn main() {}\n```\n\n---\n\nVeja https://example.com.";
-        let adf = from_markdown(md);
-        let back = to_markdown(&adf);
-        assert!(back.contains("# Título"), "{back}");
-        assert!(back.contains("**forte**") && back.contains("*leve*") && back.contains("`code`"), "{back}");
-        assert!(back.contains("[link](https://x.io)"), "{back}");
-        assert!(back.contains("- dois\n  - dois.um"), "{back}");
-        assert!(back.contains("1. a\n2. b"), "{back}");
-        assert!(back.contains("> citação"), "{back}");
-        assert!(back.contains("```rust\nfn main() {}\n```"), "{back}");
-        assert!(back.contains("[https://example.com](https://example.com)."), "{back}");
-    }
 
     #[test]
     fn finds_each_mention_once_at_any_depth() {
@@ -718,7 +828,7 @@ mod tests {
     #[test]
     fn snake_case_stays_plain() {
         let adf = from_markdown("use user_id_field here");
-        assert_eq!(adf["content"][0]["content"].as_array().map(Vec::len), Some(1));
+        assert_eq!(adf["content"][0]["content"], json!([{ "type": "text", "text": "use user_id_field here" }]));
         assert_eq!(to_markdown(&adf), "use user_id_field here");
     }
 
@@ -731,18 +841,28 @@ mod tests {
             {"type":"table","content":[{"type":"tableRow","content":[{"type":"tableHeader","content":[{"type":"paragraph","content":[{"type":"text","text":"A"}]}]}]},{"type":"tableRow","content":[{"type":"tableCell","content":[{"type":"paragraph","content":[{"type":"text","text":"1"}]}]}]}]}
         ]});
         let md = to_markdown(&doc);
-        assert!(md.contains("> **Atenção:** cuidado"), "{md}");
-        assert!(md.contains("@Ana veja <https://a.b>"), "{md}");
-        assert!(md.contains("- [x] feito"), "{md}");
-        assert!(md.contains("| A |\n| --- |\n| 1 |"), "{md}");
-        assert_eq!(lossy_node(&doc).as_deref(), Some("panel"));
-        assert_eq!(lossy(&doc).as_deref(), Some("panel"));
-        assert_eq!(lossy_node(&from_markdown("só **texto** e [link](https://a.b)\n\n| A |\n| - |\n| 1 |")), None);
+        assert_eq!(md, "> **Atenção:** cuidado\n\n@Ana veja <https://a.b>\n\n- [x] feito\n\n| A |\n| --- |\n| 1 |");
+    }
+
+    #[test]
+    fn lossy_reports_unsupported_nodes_and_marks_even_when_nested() {
+        let panel = json!({"type":"doc","content":[{"type":"panel","content":[{"type":"paragraph"}]}]});
         let card = json!({"type":"doc","content":[{"type":"paragraph","content":[{"type":"inlineCard","attrs":{"url":"https://a.b"}}]}]});
-        assert_eq!(lossy_node(&card).as_deref(), Some("inlineCard"));
         let merged = json!({"type":"doc","content":[{"type":"table","content":[{"type":"tableRow","content":[{"type":"tableHeader","attrs":{"colspan":2},"content":[{"type":"paragraph"}]}]}]}]});
-        assert_eq!(lossy_node(&merged).as_deref(), Some("célula mesclada"));
-        assert_eq!(lossy_node(&Value::Null), None);
+        let plain = from_markdown("> text");
+        let mut marked = plain.clone();
+        marked["content"][0]["content"][0]["content"][0]["marks"] = json!([{ "type": "underline" }, { "type": "subsup" }]);
+        for (doc, why) in [
+            (panel, Some("panel")),
+            (card, Some("inlineCard")),
+            (merged, Some("célula mesclada")),
+            (marked, Some("underline")),
+            (plain, None),
+            (Value::Null, None),
+            (from_markdown("só **texto** e [link](https://a.b)\n\n| A |\n| - |\n| 1 |"), None),
+        ] {
+            assert_eq!(lossy(&doc).as_deref(), why, "{doc}");
+        }
     }
 
     #[test]
@@ -754,13 +874,18 @@ mod tests {
         let para = &adf["content"][1]["content"];
         assert_eq!(para[0]["text"], "C:\\src\\app e ");
         assert_eq!(para[1]["text"], "a `b` c");
+        assert_eq!(para[1]["marks"], json!([{ "type": "code" }]));
         assert!(para.as_array().unwrap().iter().all(|n| n["type"] != "text" || !n["text"].as_str().unwrap().is_empty()));
     }
 
     #[test]
     fn tight_list_items_and_cells_get_paragraphs() {
         let adf = from_markdown("- um\n- dois\n\n| A | B |\n| - | - |\n| 1 | 2 |");
-        assert_eq!(adf["content"][0]["content"][0]["content"][0]["type"], "paragraph");
+        let items = adf["content"][0]["content"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        for (item, text) in items.iter().zip(["um", "dois"]) {
+            assert_eq!(item["content"], json!([{ "type": "paragraph", "content": [{ "type": "text", "text": text }] }]));
+        }
         assert_eq!(adf["content"][1]["type"], "table");
         assert_eq!(adf["content"][1]["content"][0]["content"][0]["type"], "tableHeader");
         assert_eq!(adf["content"][1]["content"][1]["content"][1]["content"][0]["content"][0]["text"], "2");
@@ -769,12 +894,12 @@ mod tests {
     #[test]
     fn images_keep_their_address() {
         let adf = from_markdown("![](https://x.io/a.png) e [![logo](https://x.io/l.png)](https://x.io)");
-        let para = adf["content"][0]["content"].as_array().unwrap().clone();
+        let para = adf["content"][0]["content"].as_array().unwrap();
         assert_eq!(para[0]["text"], "imagem");
         assert_eq!(para[0]["marks"][0]["attrs"]["href"], "https://x.io/a.png");
         let inner = para.iter().find(|n| n["text"].as_str().is_some_and(|t| t.starts_with("logo"))).unwrap();
         assert_eq!(inner["text"], "logo (https://x.io/l.png)");
-        assert_eq!(inner["marks"].as_array().unwrap().iter().filter(|m| m["type"] == "link").count(), 1);
+        assert_eq!(inner["marks"], json!([{ "type": "link", "attrs": { "href": "https://x.io" } }]));
     }
 
     #[test]
@@ -796,6 +921,7 @@ mod tests {
         for code in ["linha\n\n", "\nlinha", "", "a\n\n\nb\n"] {
             let doc = json!({"type":"doc","version":1,"content":[{"type":"codeBlock","attrs":{},"content":[{"type":"text","text":code}]}]});
             let back = from_markdown(&to_markdown(&doc));
+            assert_eq!(back["content"][0]["type"], "codeBlock", "{code:?}");
             let text = back["content"][0]["content"][0]["text"].as_str().unwrap_or("");
             assert_eq!(text, code);
             assert_eq!(lossy(&doc), None, "{code:?}");
@@ -815,19 +941,26 @@ mod tests {
         let cell = |kind: &str, t: &str| json!({"type":kind,"content":[{"type":"paragraph","content":[{"type":"text","text":t}]}]});
         let headless = json!({"type":"doc","version":1,"content":[{"type":"table","content":[
             {"type":"tableRow","content":[cell("tableCell","a")]},{"type":"tableRow","content":[cell("tableCell","b")]}]}]});
-        assert!(lossy(&headless).is_some());
+        assert_eq!(lossy(&headless).as_deref(), Some("tabela sem uma linha de cabeçalho no topo"));
         let ragged = json!({"type":"doc","version":1,"content":[{"type":"table","content":[
             {"type":"tableRow","content":[cell("tableHeader","A"),cell("tableHeader","B")]},{"type":"tableRow","content":[cell("tableCell","1")]}]}]});
-        assert!(lossy(&ragged).is_some(), "a short row comes back padded");
+        assert_eq!(lossy(&ragged).as_deref(), Some("formatação que não volta igual"), "a short row comes back padded");
         let split = json!({"type":"doc","version":1,"content":[{"type":"heading","attrs":{"level":2},"content":[
             {"type":"text","text":"um"},{"type":"hardBreak"},{"type":"text","text":"dois"}]}]});
-        assert!(lossy(&split).is_some(), "a heading holds one line");
+        assert_eq!(lossy(&split).as_deref(), Some("formatação que não volta igual"), "a heading holds one line");
     }
 
     #[test]
     fn everyday_descriptions_can_be_replaced() {
-        let md = "# Título\n\nUm **forte**, *leve*, ~~riscado~~ e `code` com [link](https://x.io).\nSegunda linha\n\n- um\n- dois\n  - dois.um\n\n3. a\n4. b\n\n> citação\n\n```rust\nfn main() {}\n```\n\n---\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\nVeja https://example.com.";
-        assert_eq!(lossy(&from_markdown(md)), None);
+        let md = "# Título\n\nUm **forte**, *leve*, ~~riscado~~ e `code` com [link](https://x.io).\nSegunda linha\n\n- um\n- dois\n  - dois.um\n\n1. a\n2. b\n\n> citação\n\n3. a\n4. b\n\n```rust\nfn main() {}\n```\n\n---\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\nVeja https://example.com.";
+        let doc = from_markdown(md);
+        let expected = md.replace(".\nSegunda linha", ".  \nSegunda linha").replace("https://example.com", "[https://example.com](https://example.com)");
+        assert_eq!(to_markdown(&doc), expected);
+        assert_eq!(lossy(&doc), None);
+    }
+
+    #[test]
+    fn jira_s_whitespace_and_bare_urls_can_be_replaced() {
         // Spaces at the edges of a bold word, and a bare address, as Jira stores them.
         let doc = json!({"type":"doc","version":1,"content":[{"type":"paragraph","content":[
             {"type":"text","text":"veja "},{"type":"text","text":" isto ","marks":[{"type":"strong"}]},{"type":"text","text":"em https://a.b"}]},

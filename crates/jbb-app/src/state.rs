@@ -1,6 +1,7 @@
 //! The app's state and everything that changes it: events from the engine, and the actions a
 //! key, a click or the palette can take. Views only read this.
 
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
@@ -15,8 +16,12 @@ use jbb_core::ipc::Message;
 use crate::engine::{Change, Cmd, Engine, Ev, Need, Read};
 use crate::filters::{Choice, Dim, Edit, Filters, Saved};
 
+mod board;
 mod capture;
 mod inbox;
+#[cfg(test)]
+mod tests;
+pub use board::{BOARD_PAD, Dragging, Move, MoveChoice};
 pub use capture::Capture;
 pub use inbox::{Inbox, VIEW as INBOX};
 
@@ -24,6 +29,8 @@ pub use inbox::{Inbox, VIEW as INBOX};
 const DETAILS_KEPT: usize = 400;
 /// How many cards of a freshly loaded list get their detail fetched ahead of a click.
 const PREFETCH: usize = 25;
+/// Smaller batches use direct scans, as single-card edits do.
+const INDEX_BATCH_MIN: usize = 8;
 
 pub struct SignIn {
     pub site: TextEdit,
@@ -155,6 +162,10 @@ pub enum Menu {
     Filter,
     /// Until when to snooze the selected card of the inbox.
     Snooze,
+    /// The board's columns, lanes and automations.
+    BoardColumns,
+    BoardLanes,
+    BoardAuto,
 }
 
 pub struct Toast {
@@ -275,6 +286,11 @@ fn unconfirmed_text(key: &str) -> String {
     format!("Não deu para confirmar no Jira onde {key} está. Feche o menu e tecle R para tentar de novo.")
 }
 
+/// The id of favourite filter `f`'s view, under which its list is also cached.
+pub fn filter_view(f: &Filter) -> String {
+    format!("filter-{}", f.id)
+}
+
 /// A card's pull requests: when they were last asked for, and the last answer.
 #[derive(Clone, Debug, Default)]
 pub struct Prs {
@@ -297,6 +313,7 @@ pub struct App {
     pub lists: HashMap<String, ListState>,
     pub rows: Vec<Row>,
     pub rows_version: u64,
+    filter_choices: [OnceCell<Vec<Choice>>; Dim::ALL.len()],
     pub selected: Option<String>,
     pub details: HashMap<String, Detail>,
     detail_order: VecDeque<String>,
@@ -342,7 +359,8 @@ pub struct App {
     /// `drawing_offer` as of the last frame drawn on screen (see `frame_drawn`).
     drawn_offer: std::cell::Cell<Option<u64>>,
     /// The status each walk ending now last saw in Jira (see `Ev::Walked`).
-    walked: HashMap<String, Status>,
+    /// With the issue walked, by id (empty: not known): the status is only that issue's.
+    walked: HashMap<String, (Status, String)>,
     pub menu: Option<Menu>,
     pub composer: TextEdit,
     /// Unsent comments of the cards not on screen; the selected card's is in `composer`.
@@ -416,7 +434,7 @@ pub struct App {
     /// earlier load of the same) is ignored.
     filters_account: u64,
     /// The window was asked to close while filters were still being written or a sign-out was
-    /// still forgetting the credentials: it closes once they're done (see `main::poll`).
+    /// still forgetting the credentials: it closes once they're done (see `shell::poll`).
     pub closing: bool,
     /// Sign-outs whose credentials aren't forgotten yet (see `Ev::SignedOut`).
     pub signing_out: usize,
@@ -426,10 +444,67 @@ pub struct App {
     list_req: u64,
     change_seq: u64,
     pub now: f64,
+    /// The wall clock (Unix ms): what lists, the inbox and recent changes are dated by. Tests fix it.
+    pub clock: fn() -> i64,
     pub inbox: Inbox,
     /// A frame was drawn since the last `poll`, with the selected card's whole detail as it
     /// showed it (none: no such detail): read by the next `poll` (see `mark_drawn_read`).
     drawn_read: std::cell::Cell<Option<Option<inbox::WholeRead>>>,
+    /// How the board view looks and what it does on its own (see `kanban`).
+    pub kanban: crate::kanban::Prefs,
+    /// Until the saved preferences are read: the changes made meanwhile, made again over them.
+    kanban_early: Option<Vec<crate::kanban::Edit>>,
+    /// The panel with the selected card beside the board.
+    pub board_detail: bool,
+    /// The card being dragged on the board.
+    pub dragging: Option<Dragging>,
+    /// Where each column of the board was last drawn, in window points: its id, left and right.
+    pub col_spans: std::cell::RefCell<Vec<(String, f32, f32)>>,
+    /// The board's viewport as last drawn while a card was dragged, in window points.
+    pub board_rect: std::cell::Cell<Option<[f32; 4]>>,
+    /// Where the pointer holds the card carried, from the card's corner, as first drawn lifted.
+    pub drag_grab: std::cell::Cell<Option<[f32; 2]>>,
+    /// The open card's panel covers the board, as last drawn (too narrow a window for both).
+    pub board_covered: std::cell::Cell<bool>,
+    /// Several transitions lead a card into the column it was dropped on: which one.
+    pub board_choice: Option<MoveChoice>,
+    /// Cards being assigned to me on their own (`Cmd::TakeIfFree`): no other change of theirs
+    /// starts meanwhile.
+    taking: HashSet<String>,
+    /// Which issues (by id) each Jira board filter (its JQL) picks, as read, with the card's
+    /// `updated_ms` then: a card changed since isn't known.
+    board_members: HashMap<String, HashMap<String, (bool, i64)>>,
+    /// Issues asked about a board filter and not answered yet: the card's `updated_ms` asked
+    /// about, when (asked again after a while), and the ask (only its answer counts).
+    members_asked: HashMap<String, HashMap<String, board::MemberAsk>>,
+    /// The filter shown when `board_members` were last asked about.
+    members_for: Option<String>,
+    /// Answers of `board_members` leaving a card out (by filter and issue id) doubted since (their
+    /// board read again, or another filter shown meanwhile): they stand until asked again and
+    /// answered. (Answers taking a card in, doubted, go.)
+    members_unchecked: HashMap<String, HashSet<String>>,
+    /// The last ask of `members_asked`.
+    members_seq: u64,
+    /// By board id, then project: each Jira board as the latest reading of that project that
+    /// brought it has it.
+    board_copies: HashMap<u64, HashMap<String, board::BoardCopy>>,
+    /// By project: the boards epoch when its boards were last read again for one found changed.
+    rereads: HashMap<String, u64>,
+    /// Every status of each project, as last read with its boards.
+    project_statuses: HashMap<String, Vec<jbb_core::model::Status>>,
+    /// Other cards' choices, asked one at a time after it.
+    choices_waiting: Vec<MoveChoice>,
+    /// Each project's Jira boards (by key) as last read, with the boards epoch of that reading.
+    pub project_boards: HashMap<String, (Vec<Board>, u64)>,
+    /// Projects whose boards were asked for in this session: when they are read again (`None`:
+    /// on their way).
+    boards_asked: HashMap<String, Option<f64>>,
+    /// Moves to another column still deciding how to get there, by card.
+    pub moving: HashMap<String, Move>,
+    /// The request, status and issue (by id) the board last asked a card's transitions for.
+    move_asks: HashMap<String, (u64, String, String)>,
+    /// Cards to assign to me once their move lands (`Prefs::take_on_start`), as they were then.
+    take_after: HashMap<String, Card>,
 }
 
 impl App {
@@ -445,6 +520,7 @@ impl App {
             lists: HashMap::new(),
             rows: Vec::new(),
             rows_version: 0,
+            filter_choices: Default::default(),
             selected: None,
             details: HashMap::new(),
             detail_order: VecDeque::new(),
@@ -511,8 +587,33 @@ impl App {
             list_req: 0,
             change_seq: 0,
             now: 0.0,
+            clock: time::now_ms,
             inbox: Inbox::default(),
             drawn_read: std::cell::Cell::new(None),
+            kanban: crate::kanban::Prefs::default(),
+            kanban_early: Some(Vec::new()),
+            board_detail: false,
+            dragging: None,
+            col_spans: std::cell::RefCell::new(Vec::new()),
+            board_rect: std::cell::Cell::new(None),
+            board_choice: None,
+            choices_waiting: Vec::new(),
+            drag_grab: std::cell::Cell::new(None),
+            board_covered: std::cell::Cell::new(false),
+            taking: HashSet::new(),
+            board_members: HashMap::new(),
+            members_asked: HashMap::new(),
+            members_seq: 0,
+            members_for: None,
+            members_unchecked: HashMap::new(),
+            rereads: HashMap::new(),
+            board_copies: HashMap::new(),
+            project_statuses: HashMap::new(),
+            project_boards: HashMap::new(),
+            boards_asked: HashMap::new(),
+            moving: HashMap::new(),
+            move_asks: HashMap::new(),
+            take_after: HashMap::new(),
         };
         app.rebuild_views();
         app
@@ -524,7 +625,7 @@ impl App {
             .iter()
             .map(|d| ViewDef { id: d.id.into(), title: d.title.into(), hint: d.hint.into(), jql: views::jql_for(d, &self.projects), kind: ViewKind::Builtin }));
         v.push(ViewDef { id: "seen".into(), title: "Abertos aqui".into(), hint: "Os últimos cards que você abriu neste app".into(), jql: String::new(), kind: ViewKind::Seen });
-        v.extend(self.filters.iter().map(|f| ViewDef { id: format!("filter-{}", f.id), title: f.name.clone(), hint: f.jql.clone(), jql: f.jql.clone(), kind: ViewKind::Filter }));
+        v.extend(self.filters.iter().map(|f| ViewDef { id: filter_view(f), title: f.name.clone(), hint: f.jql.clone(), jql: f.jql.clone(), kind: ViewKind::Filter }));
         if !self.search_title.is_empty() {
             v.push(ViewDef { id: "search".into(), title: self.search_title.clone(), hint: String::new(), jql: String::new(), kind: ViewKind::Search });
         }
@@ -543,13 +644,6 @@ impl App {
         self.list().map_or(&[], |l| l.cards.as_slice())
     }
 
-    /// As if a reading showed card `key` in status `status` everywhere.
-    #[cfg(test)]
-    pub fn show_status(&mut self, key: &str, status: &str) {
-        let cards = self.known.values_mut().chain(self.details.values_mut().map(|d| &mut d.card)).chain(self.lists.values_mut().flat_map(|l| l.cards.iter_mut()));
-        cards.filter(|c| c.key == key).for_each(|c| c.status.id = status.into());
-    }
-
     /// The card as shown: our pending change, else the newest version seen.
     pub fn card(&self, key: &str) -> Option<&Card> {
         self.pending
@@ -561,14 +655,22 @@ impl App {
             .or_else(|| self.seen.iter().find(|c| c.key == key))
     }
 
-    /// Issue `id`'s card as shown, under whatever key the window last saw it: the newest copy
-    /// found, then as [`App::card`] shows its key (our pending change over it).
-    pub(super) fn card_of_issue(&self, id: &str) -> Option<&Card> {
-        if id.is_empty() {
-            return None;
-        }
+    /// The newest copy of each issue the window has, by id, read once for many lookups (see
+    /// [`App::card_of_issue`]). Of copies of the same version, the last seen.
+    pub(super) fn newest_by_issue(&self) -> HashMap<&str, &Card> {
         let copies = self.known.values().chain(self.details.values().map(|d| &d.card)).chain(self.lists.values().flat_map(|l| l.cards.iter())).chain(self.seen.iter());
-        let newest = copies.filter(|c| c.id == id).max_by_key(|c| c.updated_ms)?;
+        let mut out: HashMap<&str, &Card> = HashMap::new();
+        for c in copies.filter(|c| !c.id.is_empty()) {
+            out.entry(c.id.as_str()).and_modify(|n| if c.updated_ms >= n.updated_ms { *n = c }).or_insert(c);
+        }
+        out
+    }
+
+    /// Issue `id`'s card as shown, under whatever key the window last saw it: the newest copy
+    /// (from `newest`, see [`App::newest_by_issue`]), then as [`App::card`] shows its key (our
+    /// pending change over it).
+    pub(super) fn card_of_issue<'a>(&'a self, newest: &HashMap<&str, &'a Card>, id: &str) -> Option<&'a Card> {
+        let newest = *newest.get(id)?;
         self.card(&newest.key).filter(|c| c.id == id).or(Some(newest))
     }
 
@@ -617,6 +719,13 @@ impl App {
     }
 
     pub fn rebuild_rows(&mut self) {
+        self.filter_choices = Default::default();
+        self.rebuild_filtered_rows();
+        // Another list, or its first cards: the board may want their project's boards.
+        self.ask_boards();
+    }
+
+    fn rebuild_filtered_rows(&mut self) {
         if self.in_inbox() {
             self.rows = self.inbox_rows();
             self.rows_version += 1;
@@ -645,6 +754,12 @@ impl App {
     /// The open list's filters, if any are set.
     pub fn filter(&self) -> Option<&Filters> {
         self.list_filters.get(&self.current)
+    }
+
+    pub fn filter_choices(&self, dim: Dim) -> &[Choice] {
+        self.filter_choices[dim as usize].get_or_init(|| {
+            crate::filters::choices(self.cards(), dim, self.filter().unwrap_or(&Filters::default()))
+        })
     }
 
     /// The list (and account) the filters on screen belong to: a control built for them acts only
@@ -677,7 +792,12 @@ impl App {
         } else {
             self.list_filters.insert(self.current.clone(), f);
         }
-        self.rebuild_rows();
+        // Choice counts are over the full list and depend only on this dimension's picks.
+        match &e {
+            Edit::Change { dim, .. } | Edit::Clear(dim) => self.filter_choices[*dim as usize] = OnceCell::new(),
+            Edit::ClearAll => self.filter_choices = Default::default(),
+        }
+        self.rebuild_filtered_rows();
         self.save_filter(e);
     }
 
@@ -751,7 +871,7 @@ impl App {
                 let seen = self.seen.clone();
                 let l = self.lists.entry(v.id.clone()).or_default();
                 l.cards = seen;
-                l.fetched_ms = time::now_ms();
+                l.fetched_ms = (self.clock)();
             }
             ViewKind::Search if std::mem::take(&mut self.search_stale) => self.fetch_list(&v.id),
             ViewKind::Search => {}
@@ -795,7 +915,7 @@ impl App {
     /// The ids of the cards changed here in the last ten minutes, latest last (Jira takes 50):
     /// its search index may not have caught up with them yet.
     pub fn reconcile(&mut self) -> Vec<u64> {
-        let now = time::now();
+        let now = (self.clock)() / 1000;
         self.changed.retain(|(_, at)| now - at < 600);
         let ids: Vec<u64> = self.changed.iter().filter_map(|(key, _)| self.issue_id(key)).collect();
         ids[ids.len().saturating_sub(50)..].to_vec()
@@ -967,6 +1087,10 @@ impl App {
             return;
         }
         self.palette = None;
+        // On the board, a card opened by name shows in the panel beside it.
+        if self.on_board() {
+            self.board_detail = true;
+        }
         self.select_as(&key, id, true, tx);
     }
 
@@ -1091,7 +1215,7 @@ impl App {
             return;
         }
         // Transitions first: they're what the menu is mostly for.
-        self.engine.send(Cmd::Transitions { key: key.clone(), req });
+        self.engine.send(Cmd::Transitions { key: key.clone(), req, issue: String::new() });
         if let Some(c) = self.card(&key) {
             self.engine.send(Cmd::Columns { key: key.clone(), project: c.project_key.clone(), status: c.status.id.clone(), req });
         }
@@ -1186,23 +1310,23 @@ impl App {
             self.toast(format!("O board {} mudou no Jira. Abra o menu de status de novo para ver as colunas atuais.", board.name), true);
             return;
         }
-        if self.advancing.contains(&key) || self.pending.get(&key).is_some_and(|p| !p.confirmed) {
+        if self.advancing.contains(&key) || self.taking.contains(&key) || self.pending.get(&key).is_some_and(|p| !p.confirmed) {
             self.toast(format!("{key} ainda está salvando a mudança anterior"), true);
             return;
         }
         self.advancing.insert(key.clone());
         self.forget_status(&key);
         self.toast(format!("Movendo {key} até {column}…"), false);
-        let from = self.card(&key).map(|c| c.status.id.clone()).unwrap_or_default();
-        self.engine.send(Cmd::Advance { key, board: Box::new(board), column, from });
+        let (from, issue) = self.card(&key).map(|c| (c.status.id.clone(), c.id.clone())).unwrap_or_default();
+        self.engine.send(Cmd::Advance { key, board: Box::new(board), column, from, issue });
     }
 
-    /// Shows a status or assignee change at once and remembers how the card was, so a refusal
-    /// from Jira puts it back. One change per card at a time.
-    fn change_card(&mut self, field: Field) -> Option<String> {
-        let key = self.selected.clone()?;
+    /// Shows a status or assignee change of card `key` at once and remembers how the card was,
+    /// so a refusal from Jira puts it back. One change per card at a time.
+    fn change_card_of(&mut self, key: &str, field: Field) -> Option<String> {
+        let key = key.to_owned();
         self.menu = None;
-        if self.advancing.contains(&key) || self.pending.get(&key).is_some_and(|p| !p.confirmed) {
+        if self.advancing.contains(&key) || self.taking.contains(&key) || self.pending.get(&key).is_some_and(|p| !p.confirmed) {
             self.toast(format!("{key} ainda está salvando a mudança anterior"), true);
             return None;
         }
@@ -1214,12 +1338,6 @@ impl App {
         let prior = self.pending.remove(&key).map(Box::new); // confirmed, or we'd have stopped above
         self.pending.insert(key.clone(), Pending { before, field, shown, confirmed: false, id: self.change_seq, prior });
         Some(key)
-    }
-
-    /// The version of `key` known, to shape it as an earlier one would have.
-    #[cfg(test)]
-    pub fn known_mut(&mut self, key: &str) -> Option<&mut Card> {
-        self.known.get_mut(key)
     }
 
     /// The number of the latest search asked.
@@ -1235,13 +1353,28 @@ impl App {
     }
 
     pub fn transition(&mut self, t: &Transition) {
-        let Some(key) = self.change_card(Field::Status(t.to.clone())) else { return };
+        let Some(key) = self.selected.clone() else { return };
+        self.transition_of(&key, t, None);
+    }
+
+    /// Takes transition `t` of card `key`; whether it went (none while another change settles).
+    /// `was`: the card as the person moved it, which Jira must still have under that key, in
+    /// that status (none: not checked).
+    pub fn transition_of(&mut self, key: &str, t: &Transition, was: Option<&Card>) -> bool {
+        let was = was.map(|c| Box::new(crate::engine::Was { issue: c.id.clone(), status: c.status.id.clone() }));
+        let Some(key) = self.change_card_of(key, Field::Status(t.to.clone())) else { return false };
         self.forget_status(&key);
-        self.engine.send(Cmd::Transition { key, id: t.id.clone(), to: t.to.name.clone() });
+        self.engine.send(Cmd::Transition { key, id: t.id.clone(), to: t.to.name.clone(), was });
+        true
     }
 
     pub fn assign(&mut self, to: Option<User>) {
-        let Some(key) = self.change_card(Field::Assignee(to.clone())) else { return };
+        let Some(key) = self.selected.clone() else { return };
+        self.assign_of(&key, to);
+    }
+
+    pub fn assign_of(&mut self, key: &str, to: Option<User>) {
+        let Some(key) = self.change_card_of(key, Field::Assignee(to.clone())) else { return };
         self.engine.send(Cmd::Assign { key, to });
     }
 
@@ -1578,6 +1711,11 @@ impl App {
                 *c = card.clone();
             }
         }
+        self.spread_seen(card);
+        moved
+    }
+
+    fn spread_seen(&mut self, card: &Card) {
         // "Abertos aqui" by issue: a card moved to another key takes its opening along; another
         // issue that took a key opened here replaces nothing.
         if let Some(c) = self.seen.iter_mut().find(|c| c.same_issue(card)) {
@@ -1602,24 +1740,99 @@ impl App {
             }
             *c = card.clone();
         }
-        moved
     }
 
-    /// `key` opened in this session before the window had its card.
-    #[cfg(test)]
-    pub fn opening_unknown(&mut self, key: &str) {
-        self.selected = Some(key.to_owned());
-        self.opened.insert(key.to_owned(), self.opened.values().max().map_or(1, |m| m + 1));
-        self.awaited.insert(key.to_owned());
-    }
-
-    /// "Abertos aqui" as `cards`, each opened in this session, the first last.
-    #[cfg(test)]
-    pub fn opened_here(&mut self, cards: Vec<Card>) {
-        for (i, c) in cards.iter().enumerate() {
-            self.opened.insert(c.key.clone(), (cards.len() - i) as u64);
+    /// Unique, identified updates can share one pass over the lists. A row without an id takes
+    /// the first update under its key. After that it has the update's id and won't match again.
+    fn spread_distinct<'a>(
+        &mut self,
+        updates: impl Clone + ExactSizeIterator<Item = &'a Card>,
+        replacing: Option<(&str, &[Card])>,
+    ) -> Option<bool> {
+        let mut ids = HashMap::with_capacity(updates.len());
+        for card in updates.clone() {
+            if card.id.is_empty() || ids.insert(card.id.as_str(), card).is_some() {
+                return None;
+            }
         }
-        self.seen = cards;
+        if let Some(key) = self.selected.as_deref() {
+            // Selection follows a move before that update touches the lists. If any copy under
+            // the selected key could make it follow, keep the per-card order. A copy arriving
+            // at this key during propagation can't move again: each id occurs only once.
+            let moves = |c: &Card| c.key == key && ids.get(c.id.as_str()).is_some_and(|new| new.key != key);
+            if self.card(key).is_some_and(moves)
+                || self.lists.values().any(|l| l.cards.iter().any(moves))
+                || self.seen.iter().any(moves)
+                || replacing.is_some_and(|(_, cards)| cards.iter().any(moves))
+            {
+                return None;
+            }
+        }
+        let mut moved = false;
+        let mut keys = None;
+        let mut replacement = |c: &Card| {
+            if c.id.is_empty() {
+                keys.get_or_insert_with(|| {
+                    let mut keys = HashMap::with_capacity(updates.len());
+                    for card in updates.clone() {
+                        keys.entry(card.key.as_str()).or_insert(card);
+                    }
+                    keys
+                })
+                .get(c.key.as_str())
+                .copied()
+            } else {
+                ids.get(c.id.as_str()).copied()
+            }
+        };
+        // The incoming list is installed after this pass. Only borrow its updates if they
+        // already match the copies it will install, including any duplicates in the answer.
+        if replacing.is_some_and(|(_, cards)| {
+            cards.iter().any(|c| replacement(c).is_some_and(|new| !std::ptr::eq(new, c) && new != c))
+        }) {
+            return None;
+        }
+        // With selection fixed, the list writes are independent of the inbox and editor.
+        for (id, list) in &mut self.lists {
+            if replacing.is_some_and(|(replaced, _)| replaced == id) {
+                continue;
+            }
+            for c in &mut list.cards {
+                if let Some(new) = replacement(c).filter(|&new| new != c) {
+                    moved |= id == &self.current;
+                    c.clone_from(new);
+                }
+            }
+        }
+        for card in updates {
+            self.inbox_touched(card);
+            self.spread_seen(card);
+        }
+        Some(moved)
+    }
+
+    fn spread_all<'a, T>(&mut self, fresh: &'a [T], card: impl Copy + Fn(&'a T) -> &'a Card) -> bool {
+        if fresh.len() < INDEX_BATCH_MIN {
+            return fresh.iter().map(card).fold(false, |moved, c| self.spread(c) | moved);
+        }
+        if let Some(moved) = self.spread_distinct(fresh.iter().map(card), None) {
+            return moved;
+        }
+        // Keep an exceptional update in order without returning the entire batch to scans.
+        let (earlier, later) = fresh.split_at(fresh.len() / 2);
+        self.spread_all(earlier, card) | self.spread_all(later, card)
+    }
+
+    fn replace_list(&mut self, id: &str, cards: Vec<Card>, fresh: &[usize]) -> bool {
+        if fresh.len() >= INDEX_BATCH_MIN
+            && let Some(moved) = self.spread_distinct(fresh.iter().map(|&i| &cards[i]), Some((id, &cards)))
+        {
+            self.lists.get_mut(id).expect("list being refreshed").cards = cards;
+            return moved;
+        }
+        let updates: Vec<_> = fresh.iter().map(|&i| cards[i].clone()).collect();
+        self.lists.get_mut(id).expect("list being refreshed").cards = cards;
+        self.spread_all(&updates, |c| c)
     }
 
     /// A card opened before the window had it, arrived: into "Abertos aqui" where its opening
@@ -1667,9 +1880,9 @@ impl App {
     /// newest version, with a change of ours on top until it's settled — and whether that differs
     /// from what the other places showing the card have (a newer version, or our change settled).
     /// `settles`: the change whose refetch read this card, after Jira accepted it: the truth.
-    fn settle(&mut self, card: Card, settles: Option<u64>, from: Source) -> (Card, bool) {
+    fn settle(&mut self, card: Card, settles: Option<u64>, from: Source, stable_key: bool) -> (Card, bool) {
         let (key, id) = (card.key.clone(), card.id.clone());
-        let out = self.settle_card(card, settles, from);
+        let out = self.settle_card(card, settles, from, stable_key);
         // Any reading may be the first to tell which issue a card opened before the window had it
         // is (a list, before its detail — which may never come): its opening is recorded then.
         if !id.is_empty() && out.0.id == id && self.awaited.contains(&key) {
@@ -1680,7 +1893,7 @@ impl App {
     }
 
     /// [`Self::settle`], but for the opening a reading may complete.
-    fn settle_card(&mut self, mut card: Card, settles: Option<u64>, from: Source) -> (Card, bool) {
+    fn settle_card(&mut self, mut card: Card, settles: Option<u64>, from: Source, stable_key: bool) -> (Card, bool) {
         // Any reading may be the first to tell the selected card's id (a list, before its detail):
         // its comments kept apart by id join the editor then.
         if self.selected.as_ref() == Some(&card.key) && !card.id.is_empty() {
@@ -1694,7 +1907,7 @@ impl App {
         // old one goes, and the places still showing it there take this one (found by id even
         // when another issue has the old key by now).
         let mut moved = false;
-        if !card.id.is_empty() {
+        if !stable_key && !card.id.is_empty() {
             // A late reading from before the issue moved (a newer version is known under its new
             // key): the newer one stands, and the old key goes nowhere.
             if let Some(newer) = self.known.values().find(|c| c.id == card.id && c.key != card.key && c.updated_ms > card.updated_ms) {
@@ -1720,8 +1933,9 @@ impl App {
                 let filled = k.fill_ids(&card);
                 (k.clone(), filled || moved)
             }
+            Some(k) if k.updated_ms == card.updated_ms && *k == card => (card, moved),
             had => {
-                let advanced = moved || had.is_some_and(|k| k.updated_ms < card.updated_ms || (k.updated_ms == card.updated_ms && *k != card));
+                let advanced = moved || had.is_some();
                 self.known.insert(card.key.clone(), card.clone());
                 (card, advanced)
             }
@@ -1780,7 +1994,7 @@ impl App {
                 d.children_from(have);
             }
         }
-        let (card, advanced) = self.settle(d.card.clone(), settles, from);
+        let (card, advanced) = self.settle(d.card.clone(), settles, from, false);
         if older {
             if advanced {
                 self.put_card(&card);
@@ -1802,15 +2016,17 @@ impl App {
     }
 
     /// Settles a list's answer: the cards to show, and those every other place must now show.
-    fn settle_all(&mut self, cards: Result<Vec<Card>, String>, from: Source) -> (Result<Vec<Card>, String>, Vec<Card>) {
+    fn settle_all(&mut self, cards: Result<Vec<Card>, String>, from: Source) -> (Result<Vec<Card>, String>, Vec<usize>) {
         let mut fresh = Vec::new();
         let cards = cards.map(|cards| {
+            let stable = self.stable_keys(&cards);
             cards
                 .into_iter()
-                .map(|c| {
-                    let (shown, advanced) = self.settle(c, None, from);
+                .enumerate()
+                .map(|(i, c)| {
+                    let (shown, advanced) = self.settle(c, None, from, stable.get(i) == Some(&true));
                     if advanced {
-                        fresh.push(shown.clone());
+                        fresh.push(i);
                     }
                     shown
                 })
@@ -1819,13 +2035,37 @@ impl App {
         (cards, fresh)
     }
 
+    /// Prove which ids stay under a single key throughout settling. Lists and seen don't change
+    /// in this phase, and known can only get an id from the batch or from the same key.
+    fn stable_keys(&self, cards: &[Card]) -> Vec<bool> {
+        if cards.len() < INDEX_BATCH_MIN {
+            return Vec::new();
+        }
+        let mut keys = HashMap::with_capacity(cards.len());
+        for c in cards.iter().filter(|c| !c.id.is_empty()) {
+            let key = keys.entry(c.id.as_str()).or_insert(Some(c.key.as_str()));
+            if *key != Some(c.key.as_str()) {
+                *key = None;
+            }
+        }
+        for c in self.known.values().chain(&self.seen).chain(self.lists.values().flat_map(|l| &l.cards)) {
+            if let Some(key) = keys.get_mut(c.id.as_str())
+                && *key != Some(c.key.as_str())
+            {
+                *key = None;
+            }
+        }
+        cards.iter().map(|c| keys.get(c.id.as_str()) == Some(&Some(c.key.as_str()))).collect()
+    }
+
     /// Full readings of cards outside a list: the newer versions go everywhere.
     fn take_newer(&mut self, cards: Result<Vec<Card>, String>, from: Source) -> Result<Vec<Card>, String> {
         let (cards, fresh) = self.settle_all(cards, from);
-        if fresh.iter().fold(false, |moved, c| self.spread(c) | moved) {
+        let Ok(cards) = cards else { return cards };
+        if self.spread_all(&fresh, |&i| &cards[i]) {
             self.rebuild_rows();
         }
-        cards
+        Ok(cards)
     }
 
     /// Forgets everything that belonged to the signed-in account.
@@ -1837,6 +2077,7 @@ impl App {
         self.changed_unknown.clear();
         self.issue_ids.clear();
         self.rows.clear();
+        self.filter_choices = Default::default();
         self.rows_version += 1;
         self.selected = None;
         self.details.clear();
@@ -1846,6 +2087,7 @@ impl App {
         self.transitions.clear();
         self.boards.clear();
         self.boards_read.clear();
+        self.reset_board();
         self.prs.clear();
         self.prs_waiting = None;
         self.capture = None;
@@ -1899,7 +2141,7 @@ impl App {
         }
         for ev in events {
             // Signed out: only the sign-in flow and other processes still have a say.
-            if self.cfg.is_none() && !matches!(ev, Ev::Loaded(_) | Ev::Rejected { .. } | Ev::SignedIn(_) | Ev::SignedOut(_) | Ev::External(_) | Ev::FiltersNotSaved { .. }) {
+            if self.cfg.is_none() && !matches!(ev, Ev::Loaded(_) | Ev::Rejected { .. } | Ev::SignedIn(_) | Ev::SignedOut(_) | Ev::External(_) | Ev::FiltersNotSaved { .. } | Ev::BoardPrefs(_) | Ev::BoardPrefsNotSaved) {
                 continue;
             }
             self.on_event(ev, tx);
@@ -1914,6 +2156,19 @@ impl App {
     }
 
     fn on_event(&mut self, ev: Ev, tx: &mut Tx) {
+        // A card change that landed (or didn't) ends the board's part in it, after the rest.
+        let landed = match &ev {
+            Ev::Changed { key, change: Change::Card, result, .. } => Some((key.clone(), result.is_ok())),
+            _ => None,
+        };
+        self.handle_event(ev, tx);
+        if let Some((key, ok)) = landed {
+            self.move_landed(&key, ok);
+        }
+        self.settle_moves();
+    }
+
+    fn handle_event(&mut self, ev: Ev, tx: &mut Tx) {
         match ev {
             Ev::Loaded(Some(cfg)) => {
                 tx.instant();
@@ -1952,25 +2207,32 @@ impl App {
                 self.rebuild_views();
                 for (id, cards, at) in lists {
                     if self.lists.get(&id).is_none_or(|l| l.cards.is_empty()) {
-                        let cards = cards
-                            .into_iter()
-                            .map(|c| {
-                                let (c, advanced) = self.settle(c, None, Source::Cache);
-                                if advanced {
-                                    self.put_card(&c); // newer than a copy shown elsewhere
+                        let stable = self.stable_keys(&cards);
+                        // A key change can make the following card settle against a different
+                        // copy. Keep settling and spreading in order when that can happen.
+                        let batch = cards.len() >= INDEX_BATCH_MIN && stable.iter().all(|&key| key);
+                        let mut restored = Vec::with_capacity(cards.len());
+                        let mut fresh = Vec::new();
+                        for card in cards {
+                            let (card, advanced) = self.settle(card, None, Source::Cache, batch);
+                            if advanced {
+                                if batch {
+                                    fresh.push(restored.len());
+                                } else {
+                                    self.spread(&card);
                                 }
-                                c
-                            })
-                            .collect();
+                            }
+                            restored.push(card);
+                        }
+                        self.spread_all(&fresh, |&i| &restored[i]);
                         // Read from the cache for the query the view runs now.
                         let jql = self.view(&id).map(|v| v.jql.clone()).unwrap_or_default();
                         let l = self.lists.entry(id).or_default();
-                        l.cards = cards;
+                        l.cards = restored;
                         l.jql = jql;
                         l.fetched_ms = at;
                     }
                 }
-                self.rebuild_rows();
                 let current = self.current.clone();
                 self.open_view(&current, tx);
                 if let Some(k) = self.pending_open.take() {
@@ -2053,16 +2315,18 @@ impl App {
                 let (cards, fresh) = self.settle_all(cards, Source::Jira);
                 let l = self.lists.entry(id.clone()).or_default();
                 l.loading = false;
-                match cards {
+                let moved = match cards {
                     Ok(cards) => {
-                        l.cards = cards;
                         l.jql = jql;
-                        l.fetched_ms = time::now_ms();
+                        l.fetched_ms = (self.clock)();
                         l.error = None;
+                        self.replace_list(&id, cards, &fresh)
                     }
-                    Err(e) => l.error = Some(e),
-                }
-                let moved = fresh.iter().fold(false, |moved, c| self.spread(c) | moved);
+                    Err(e) => {
+                        l.error = Some(e);
+                        false
+                    }
+                };
                 if id == self.current || moved {
                     if first_load && id == self.current {
                         tx.instant();
@@ -2074,10 +2338,12 @@ impl App {
                         self.select(&k, false, tx);
                     }
                 }
-                // Fetch the top of the list ahead of clicks: opening a card should never wait.
-                let keys: Vec<String> = self.lists.get(&id).map(|l| l.cards.iter().take(PREFETCH).map(|c| c.key.clone()).collect()).unwrap_or_default();
-                for k in keys {
-                    if !self.details.contains_key(&k) {
+                // Fetch the top of the open list ahead of clicks: opening a card should never wait.
+                // A list in the background waits until it's opened (each detail is a few requests
+                // of the account's budget, and switching lists drops them unstarted anyway).
+                if id == self.current {
+                    let keys: Vec<String> = self.lists.get(&id).map(|l| l.cards.iter().take(PREFETCH).filter(|c| !self.details.contains_key(&c.key)).map(|c| c.key.clone()).collect()).unwrap_or_default();
+                    for k in keys {
                         self.ask_detail(k, Need::Prefetch);
                     }
                 }
@@ -2203,9 +2469,11 @@ impl App {
             Ev::Transitions { ref key, req, .. } | Ev::Columns { ref key, req, .. } if self.status_reqs.get(key) != Some(&req) => {}
             Ev::Transitions { key, list, .. } => match list {
                 Ok(l) => {
-                    self.transitions.insert(key, l);
+                    self.transitions.insert(key.clone(), l);
+                    self.resolve_move(&key);
                 }
                 Err(e) => {
+                    self.moves_failed(&key);
                     // Only the status menu of that card waits on them; any other menu stays.
                     if self.menu == Some(Menu::Status) && self.selected.as_deref() == Some(key.as_str()) {
                         self.menu = None;
@@ -2240,7 +2508,7 @@ impl App {
                     self.issue_ids.insert(key.clone(), id);
                 }
                 if let Some(s) = status {
-                    self.walked.insert(key, s);
+                    self.walked.insert(key, (s, issue));
                 }
             }
             Ev::Seen(cards) => {
@@ -2249,7 +2517,7 @@ impl App {
                 // earlier reading put here (a later one may have found more).
                 let mut read = Vec::new();
                 for c in cards {
-                    let (c, advanced) = self.settle(c, None, Source::Cache);
+                    let (c, advanced) = self.settle(c, None, Source::Cache, false);
                     if advanced {
                         self.put_card(&c); // a newer version (another window wrote it): everywhere
                     }
@@ -2292,7 +2560,7 @@ impl App {
                     // Moved, or maybe (a walk may stop midway): lists ask Jira for it as it is.
                     self.search_stale |= self.current != "search";
                     self.changed.retain(|(k, _)| *k != key);
-                    self.changed.push((key.clone(), time::now()));
+                    self.changed.push((key.clone(), (self.clock)() / 1000));
                     if self.issue_id(&key).is_none() {
                         self.changed_unknown.insert(key.clone());
                     }
@@ -2330,9 +2598,11 @@ impl App {
                         // stays on top until the refetch below. One that read nothing leaves all.
                         // That status goes on top like a change of ours Jira confirmed: shown
                         // everywhere until the refetch below (sent for it) answers.
-                        if let Some(status) = self.walked.remove(&key) {
+                        // Not to another issue the key names by now (the walk went by id).
+                        let base = self.known.get(&key).or_else(|| self.card(&key)).cloned();
+                        if let Some((status, _)) = self.walked.remove(&key).filter(|(_, id)| id.is_empty() || base.as_ref().is_none_or(|b| b.id.is_empty() || b.id == *id)) {
                             let prior = self.pending.remove(&key).and_then(|p| Box::new(p).without_status());
-                            if let Some(mut base) = self.known.get(&key).or_else(|| self.card(&key)).cloned() {
+                            if let Some(mut base) = base {
                                 base.status = status.clone(); // fresher than any reading here
                                 self.change_seq += 1;
                                 let mut p = Pending { before: base.clone(), field: Field::Status(status), shown: base.clone(), confirmed: true, id: self.change_seq, prior };
@@ -2424,15 +2694,17 @@ impl App {
                 }
                 let l = self.lists.entry("search".into()).or_default();
                 l.loading = false;
-                match cards {
+                l.fetched_ms = (self.clock)();
+                let moved = match cards {
                     Ok(c) => {
-                        l.cards = c;
                         l.error = None;
+                        self.replace_list("search", c, &fresh)
                     }
-                    Err(e) => l.error = Some(e),
-                }
-                l.fetched_ms = time::now_ms();
-                let moved = fresh.iter().fold(false, |moved, c| self.spread(c) | moved);
+                    Err(e) => {
+                        l.error = Some(e);
+                        false
+                    }
+                };
                 if self.current != "search" && moved {
                     self.rebuild_rows();
                 }
@@ -2483,6 +2755,11 @@ impl App {
                     s.error = Some(e);
                 }
             }
+            Ev::ProjectBoards { project, boards, statuses, epoch, read_at, complete } => self.boards_arrived(project, boards, statuses, (epoch, read_at), complete),
+            Ev::Taken { key, result } => self.taken(key, result),
+            Ev::BoardMembers { predicate, seq, picked, settled } => self.members_arrived(&predicate, seq, &picked, settled),
+            Ev::BoardPrefs(prefs) => self.board_prefs_arrived(prefs),
+            Ev::BoardPrefsNotSaved => self.toast("Não deu para guardar as preferências do quadro. Elas valem nesta janela, mas não serão lembradas.".into(), true),
         }
     }
 }
@@ -2491,4 +2768,80 @@ impl App {
 fn joined(kept: String, typed: &str) -> String {
     let typed = typed.trim();
     if typed.is_empty() { kept } else { format!("{kept}\n\n{typed}") }
+}
+
+#[cfg(test)]
+mod refresh_tests {
+    use super::*;
+
+    #[test]
+    fn refresh_matches_per_card_propagation() {
+        let mut demo = App::new(Engine::idle());
+        crate::demo::load(&mut demo);
+        let template = &demo.cards()[0];
+        let initial: Vec<_> = (0..16)
+            .map(|i| Card { key: format!("SYN-{i}"), id: i.to_string(), updated_ms: 100, ..template.clone() })
+            .collect();
+        for moved_selection in [false, true] {
+            for from in [Source::Jira, Source::Cache] {
+                let selection = &initial[usize::from(!moved_selection)];
+                let fixture = || {
+                    let mut app = App::new(Engine::idle());
+                    app.opened = initial.iter().enumerate().map(|(i, c)| (c.key.clone(), (initial.len() - i) as u64)).collect();
+                    app.seen = initial.clone();
+                    app.known = initial.iter().map(|c| (c.key.clone(), c.clone())).collect();
+                    app.selected = Some(selection.key.clone());
+                    app.opened.insert(selection.key.clone(), initial.len() as u64 + 1);
+                    app.awaited.insert(selection.key.clone());
+                    app.composer = TextEdit::new("rascunho atual");
+                    app.drafts.insert(initial[0].key.clone(), "rascunho antes da troca".into());
+                    app.drafts.insert(format!("#{}", selection.id), "rascunho pelo id".into());
+                    for view in ["mine", "watching"] {
+                        let mut cards = initial.clone();
+                        cards[2].id.clear();
+                        cards.push(cards[2].clone());
+                        app.lists.insert(view.into(), ListState { cards, ..ListState::default() });
+                    }
+                    app
+                };
+                let mut read = initial.clone();
+                read.iter_mut().for_each(|c| c.updated_ms += 1);
+                read[0].key = "OPS-1".into();
+                let mut late = initial[0].clone();
+                late.updated_ms -= 1;
+                read.push(late);
+                let reused = Card { id: "100".into(), updated_ms: 102, ..initial[0].clone() };
+                read.push(reused);
+                let mut partial = initial[3].clone();
+                partial.id.clear();
+                read.push(partial);
+
+                let mut reference = fixture();
+                let (shown, fresh): (Vec<_>, Vec<_>) = read.iter().cloned().map(|c| reference.settle(c, None, from, false)).unzip();
+                let mut moved = false;
+                for (card, fresh) in shown.iter().zip(fresh) {
+                    if fresh {
+                        moved |= reference.spread(card);
+                    }
+                }
+                let mut app = fixture();
+                let (cards, fresh) = app.settle_all(Ok(read), from);
+                let cards = cards.unwrap();
+                assert_eq!(cards, shown);
+                assert_eq!(app.identified, reference.identified);
+                assert_eq!(app.spread_all(&fresh, |&i| &cards[i]), moved);
+                assert_eq!(app.known, reference.known);
+                for (id, list) in &app.lists {
+                    assert_eq!(list.cards, reference.lists[id].cards);
+                }
+                assert_eq!(app.selected, reference.selected);
+                assert_eq!(app.awaited, reference.awaited);
+                assert_eq!(app.detail_loading, reference.detail_loading);
+                assert_eq!(app.opened, reference.opened);
+                assert_eq!(app.seen, reference.seen);
+                assert_eq!(app.drafts, reference.drafts);
+                assert_eq!(app.composer.text, reference.composer.text);
+            }
+        }
+    }
 }

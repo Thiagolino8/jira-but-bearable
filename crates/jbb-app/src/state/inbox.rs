@@ -7,7 +7,6 @@ use std::time::Duration;
 use jbb_core::inbox::{self, Band, Bands, Entry, Facts, Frontier, Scored, Snooze, Triage, TriageState, Weights, Zone};
 use jbb_core::model::{Card, Category};
 use jbb_core::state_db::Read;
-use jbb_core::time;
 use rune::Tx;
 
 use super::{App, Menu, Row, Source};
@@ -259,7 +258,7 @@ impl App {
             return;
         }
         self.inbox.req += 1;
-        self.inbox.next_read_ms = time::now_ms() + REFRESH_MS;
+        self.inbox.next_read_ms = (self.clock)() + REFRESH_MS;
         self.lists.entry(VIEW.into()).or_default().loading = true;
         self.engine.send(Cmd::Inbox { req: self.inbox.req });
     }
@@ -284,7 +283,7 @@ impl App {
         };
         let cards: Vec<Card> = d.rows.iter().map(|r| r.card.clone()).collect();
         let _ = self.take_newer(Ok(cards), if cached { Source::Cache } else { Source::Jira });
-        let now = time::now_ms();
+        let now = (self.clock)();
         // Cut short by the budget: it goes on as soon as the budget is back.
         if !cached && d.unfinished {
             self.inbox.next_read_ms = self.inbox.next_read_ms.min(now + RESUME_AFTER_MS);
@@ -311,21 +310,23 @@ impl App {
         let me = self.me.as_ref().map(|u| u.account_id.clone()).unwrap_or_default();
         let keep = if self.in_inbox() && keep_selected { self.selected.as_ref().and_then(|k| self.inbox_id(k)).and_then(|id| Some((id.clone(), self.inbox.bands.band_of(&id)?))) } else { None };
         // The window's copy of each card, where it has another.
+        let newest = self.newest_by_issue();
         let shown: HashMap<String, Card> = self
             .inbox
             .rows
             .iter()
             .filter_map(|r| {
                 // By issue: a card hidden by its triage may have moved to another key meanwhile.
-                let c = self.card_of_issue(&r.card.id).filter(|c| **c != r.card)?;
+                let c = self.card_of_issue(&newest, &r.card.id).filter(|c| **c != r.card)?;
                 Some((r.card.id.clone(), c.clone()))
             })
             .collect();
         self.inbox.stale = false;
-        for (id, seen, had) in self.inbox.recompute(&me, time::now_ms(), keep.as_ref().map(|(id, b)| (id.as_str(), *b)), &shown) {
+        for (id, seen, had) in self.inbox.recompute(&me, (self.clock)(), keep.as_ref().map(|(id, b)| (id.as_str(), *b)), &shown) {
             self.engine.send(Cmd::Narrow { id, seen, had });
         }
         let b = &self.inbox.bands;
+        let newest = self.newest_by_issue();
         // Shown as the window has it now (a change of ours, a newer reading, a new key).
         let cards: Vec<Card> = b
             .now
@@ -335,7 +336,7 @@ impl App {
             .chain(&b.later)
             .filter_map(|id| {
                 let r = &self.inbox.row(id)?.card;
-                Some(self.card_of_issue(id).unwrap_or(r).clone())
+                Some(self.card_of_issue(&newest, id).unwrap_or(r).clone())
             })
             .collect();
         self.lists.entry(VIEW.into()).or_default().cards = cards;
@@ -416,7 +417,7 @@ impl App {
         if self.cfg.is_none() || !self.booted {
             return false;
         }
-        let now = time::now_ms();
+        let now = (self.clock)();
         let loading = self.lists.get(VIEW).is_some_and(|l| l.loading);
         if !loading && now >= self.inbox.next_read_ms {
             self.fetch_inbox();
@@ -499,7 +500,7 @@ impl App {
         let Some((key, id)) = self.inbox_selected() else { return };
         let Some((scored, _)) = self.inbox.scored.get(&id) else { return };
         let Some(row) = self.inbox.row(&id) else { return };
-        let now = time::now_ms();
+        let now = (self.clock)();
         // At the version the window shows: what was seen is that one.
         let card = self.card(&key).filter(|c| c.same_issue(&row.card) && c.updated_ms > row.card.updated_ms).unwrap_or(&row.card);
         let until = snooze.and_then(|s| inbox::snooze_until(s, now, &self.inbox.zone));
@@ -542,7 +543,7 @@ impl App {
             return;
         };
         self.engine.send(Cmd::Triage { id: id.clone(), triage: before.clone() });
-        self.inbox.set_triage(&id, before, time::now_ms());
+        self.inbox.set_triage(&id, before, (self.clock)());
         self.inbox_recompute();
         let shown = self.lists.get(VIEW).and_then(|l| l.cards.iter().find(|c| c.id == id));
         let key = shown.or_else(|| self.inbox.row(&id).map(|r| &r.card)).map(|c| c.key.clone());
@@ -580,29 +581,11 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jbb_core::model::{Category, IssueType, Status};
-
-    const NOW: i64 = 1_800_000_000_000;
+    use crate::testing::{self, NOW};
+    use jbb_core::model::{Category, Status};
 
     fn card(key: &str, id: &str, priority: &str, updated_ms: i64) -> Card {
-        Card {
-            key: key.into(),
-            id: id.into(),
-            summary: key.into(),
-            status: Status { id: "1".into(), name: "Em andamento".into(), category: Category::InProgress },
-            kind: IssueType { id: "t".into(), name: "Task".into(), subtask: false, level: 0 },
-            priority: Some(priority.into()),
-            priority_id: String::new(),
-            assignee: None,
-            reporter: None,
-            project_key: "PAG".into(),
-            project_id: "1".into(),
-            project_name: "Pagamentos".into(),
-            parent: None,
-            labels: Vec::new(),
-            created_ms: updated_ms,
-            updated_ms,
-        }
+        Card { id: id.into(), priority: Some(priority.into()), created_ms: updated_ms, updated_ms, ..testing::card(key) }
     }
 
     fn row(c: Card, facts: Facts) -> inbox::Row {
@@ -613,22 +596,8 @@ mod tests {
         Facts { flagged: true, ..Facts::default() }
     }
 
-    fn corrects() -> Facts {
-        Facts { corrects: vec!["PAG-1".into()], ..Facts::default() }
-    }
-
     fn data(rows: Vec<inbox::Row>) -> InboxData {
         InboxData { rows, weights: Weights::default(), ..InboxData::default() }
-    }
-
-    #[test]
-    fn the_cards_fall_in_bands_by_their_points() {
-        let mut i = Inbox::default();
-        i.take(data(vec![row(card("PAG-2", "2", "Highest", NOW), corrects()), row(card("PAG-3", "3", "Low", NOW), flagged()), row(card("PAG-4", "4", "Low", NOW), Facts::default())]), NOW);
-        i.recompute("me", NOW, None, &HashMap::new());
-        assert_eq!(i.bands.now, ["2"]);
-        assert_eq!(i.bands.next, ["3"]);
-        assert_eq!(i.bands.later, ["4"]);
     }
 
     #[test]

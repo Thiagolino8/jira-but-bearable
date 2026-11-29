@@ -12,9 +12,9 @@
 
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params};
 
-use crate::model::{Card, Detail};
+use crate::model::{Card, Comment, Detail};
 use crate::{Config, config, time};
 
 pub struct Store {
@@ -111,7 +111,8 @@ impl Store {
         // Read before a newer version drops the stored detail. Only this issue's: a key that
         // passed on to another lends nothing.
         let stored: Option<(i64, Option<String>)> = tx
-            .query_row("SELECT rid, detail FROM issue WHERE key = ?1 AND (?2 = '' OR issue_id IS NULL OR issue_id = ?2)", params![d.card.key, d.card.id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .prepare_cached("SELECT rid, detail FROM issue WHERE key = ?1 AND (?2 = '' OR issue_id IS NULL OR issue_id = ?2)")?
+            .query_row(params![d.card.key, d.card.id], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
         let stored = stored.and_then(|(rid, j)| Some((rid, serde_json::from_str::<Detail>(&j?).ok()?)));
         let joined = stored.map(|(rid, mut old)| {
@@ -137,18 +138,17 @@ impl Store {
             Write::Same(rid) => {
                 // The detail's card, with any id it lacks taken from the stored copy.
                 let mut card = d.card.clone();
-                let stored: String = tx.query_row("SELECT card FROM issue WHERE rid = ?1", [rid], |r| r.get(0))?;
+                let stored: String = tx.prepare_cached(CARD_AT)?.query_row([rid], |r| r.get(0))?;
                 if let Ok(old) = serde_json::from_str::<Card>(&stored) {
                     card.fill_ids(&old);
                 }
-                tx.execute("UPDATE issue SET card = ?1 WHERE rid = ?2", params![serde_json::to_string(&card).unwrap_or_default(), rid])?;
-                let stored: Option<String> = tx.query_row("SELECT detail FROM issue WHERE rid = ?1", [rid], |r| r.get(0))?;
-                if let Some(old) = stored.and_then(|j| serde_json::from_str::<Detail>(&j).ok())
+                tx.prepare_cached("UPDATE issue SET card = ?1 WHERE rid = ?2")?.execute(params![serde_json::to_string(&card).unwrap_or_default(), rid])?;
+                if let Some((_, old)) = &joined
                     && d.missing_comments()
                     && old.comments.len() > d.comments.len()
                 {
                     kept = Some(Detail {
-                        comments: old.comments,
+                        comments: old.comments.clone(),
                         comments_total: old.comments_total.max(d.comments_total),
                         // A failed attempt still says so; a deliberate skip changes nothing.
                         comments_partial: old.comments_partial || d.comments_partial,
@@ -161,7 +161,7 @@ impl Store {
             // the stored body keeps the joined ones.
             Write::Older => {
                 if let Some((rid, j)) = &joined {
-                    tx.execute("UPDATE issue SET detail = ?1 WHERE rid = ?2", params![serde_json::to_string(j).unwrap_or_default(), rid])?;
+                    tx.prepare_cached("UPDATE issue SET detail = ?1 WHERE rid = ?2")?.execute(params![serde_json::to_string(j).unwrap_or_default(), rid])?;
                 }
                 None
             }
@@ -169,7 +169,7 @@ impl Store {
         if let Some(rid) = rid {
             let d = kept.as_ref().unwrap_or(d);
             let json = serde_json::to_string(d).unwrap_or_default();
-            tx.execute("UPDATE issue SET detail = ?1 WHERE rid = ?2", params![json, rid])?;
+            tx.prepare_cached("UPDATE issue SET detail = ?1 WHERE rid = ?2")?.execute(params![json, rid])?;
             let mut body = d.description.clone();
             for c in &d.comments {
                 body.push('\n');
@@ -181,17 +181,15 @@ impl Store {
             upsert(&tx, c, if i < full { Reading::Full } else { Reading::Partial })?;
         }
         let mut out = joined.map_or_else(|| d.clone(), |(_, j)| j);
-        current(&tx, &mut out.children);
         let mut brought = received.clone();
-        current(&tx, &mut brought);
-        let mut card = vec![d.card.clone()];
-        current(&tx, &mut card);
+        let mut card = d.card.clone();
+        current(&tx, out.children.iter_mut().chain(&mut brought).chain(std::iter::once(&mut card)));
         tx.commit()?;
-        Ok(Stored { children: out, brought, card: card.remove(0) })
+        Ok(Stored { children: out, brought, card })
     }
 
     pub fn card(&self, key: &str) -> Option<Card> {
-        let json: String = self.conn.query_row("SELECT card FROM issue WHERE key = ?1", [key], |r| r.get(0)).ok()?;
+        let json: String = self.conn.prepare_cached("SELECT card FROM issue WHERE key = ?1").ok()?.query_row([key], |r| r.get(0)).ok()?;
         serde_json::from_str(&json).ok()
     }
 
@@ -200,15 +198,15 @@ impl Store {
         if id.is_empty() {
             return None;
         }
-        let json: String = self.conn.query_row("SELECT card FROM issue WHERE issue_id = ?1 ORDER BY updated DESC, rid DESC LIMIT 1", [id], |r| r.get(0)).ok()?;
+        let json: String = self.conn.prepare_cached("SELECT card FROM issue WHERE issue_id = ?1 ORDER BY updated DESC, rid DESC LIMIT 1").ok()?.query_row([id], |r| r.get(0)).ok()?;
         serde_json::from_str(&json).ok()
     }
 
     /// The cached detail, its card given any id the card row has and it lacks (a detail cached
     /// before ids were kept).
     pub fn detail(&self, key: &str) -> Option<Detail> {
-        let (json, card): (Option<String>, String) = self.conn.query_row("SELECT detail, card FROM issue WHERE key = ?1", [key], |r| Ok((r.get(0)?, r.get(1)?))).ok()?;
-        let mut d: Detail = serde_json::from_str(&json?).ok()?;
+        let (json, card): (String, String) = self.conn.prepare_cached(DETAIL_AT_KEY).ok()?.query_row([key], |r| Ok((r.get(0)?, r.get(1)?))).ok()?;
+        let mut d: Detail = serde_json::from_str(&json).ok()?;
         if let Ok(c) = serde_json::from_str::<Card>(&card) {
             d.card.fill_ids(&c);
         }
@@ -217,10 +215,30 @@ impl Store {
         Some(d)
     }
 
-    /// The cards of a stored answer: each issue's newest copy, by its id (under whatever key it
-    /// has now, never another issue that took its key since); by key when the id is unknown.
-    fn cards_for(&self, entries: &[(String, String)]) -> Vec<Card> {
-        entries.iter().filter_map(|(key, id)| if id.is_empty() { self.card(key) } else { self.card_by_id(id) }).collect()
+    /// The complete cached comments for this issue at this version or newer.
+    pub fn complete_comments(&self, card: &Card) -> Option<Vec<Comment>> {
+        #[derive(serde::Deserialize)]
+        struct CachedComments {
+            card: Card,
+            comments: Vec<Comment>,
+            #[serde(default)]
+            comments_total: usize,
+            #[serde(default)]
+            comments_partial: bool,
+        }
+        let (json, raw): (String, String) = self.conn.prepare_cached(DETAIL_AT_KEY).ok()?.query_row([&card.key], |r| Ok((r.get(0)?, r.get(1)?))).ok()?;
+        let mut d: CachedComments = serde_json::from_str(&json).ok()?;
+        if d.card.id.is_empty() && let Ok(c) = serde_json::from_str::<Card>(&raw) {
+            d.card.fill_ids(&c);
+        }
+        (d.card.same_issue(card) && d.card.updated_ms >= card.updated_ms && !d.comments_partial && d.comments.len() >= d.comments_total).then_some(d.comments)
+    }
+
+    /// The cards for ordered (key, id) pairs, skipping misses. A known id follows the issue under
+    /// whatever key it has now. Only a missing id falls back to looking up the key.
+    pub fn cards_for<'a>(&self, entries: impl IntoIterator<Item = (&'a str, Option<&'a str>)>) -> Vec<Card> {
+        let entries: Vec<_> = entries.into_iter().collect();
+        resolve_cards(&self.conn, &entries, false).into_iter().flatten().collect()
     }
 
     /// Stores a list's answer to `jql` together with its cards, in one transaction, unless a
@@ -241,10 +259,11 @@ impl Store {
             upsert(&tx, c, Reading::Full)?;
         }
         let keys: Vec<(&str, &str)> = cards.iter().map(|c| (c.key.as_str(), c.id.as_str())).collect();
-        let stored = tx.execute(
+        let stored = tx.prepare_cached(
             "INSERT INTO list (name, jql, keys, fetched_ms, started) VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(name, jql) DO UPDATE SET keys = excluded.keys, fetched_ms = excluded.fetched_ms, started = excluded.started
              WHERE excluded.started > list.started",
+        )?.execute(
             params![name, jql, serde_json::to_string(&keys).unwrap_or_default(), time::now_ms(), started],
         )? > 0;
         let mut projects = None;
@@ -270,9 +289,9 @@ impl Store {
     /// A list's last answer, when it was fetched (ms), if it answered the same `jql`.
     pub fn list(&self, name: &str, jql: &str) -> Option<(Vec<Card>, i64)> {
         let (keys, at): (String, i64) =
-            self.conn.query_row("SELECT keys, fetched_ms FROM list WHERE name = ?1 AND jql = ?2", [name, jql], |r| Ok((r.get(0)?, r.get(1)?))).ok()?;
+            self.conn.prepare_cached("SELECT keys, fetched_ms FROM list WHERE name = ?1 AND jql = ?2").ok()?.query_row([name, jql], |r| Ok((r.get(0)?, r.get(1)?))).ok()?;
         let entries: Vec<(String, String)> = serde_json::from_str(&keys).ok()?;
-        Some((self.cards_for(&entries), at))
+        Some((self.cards_for(entries.iter().map(|(key, id)| (key.as_str(), Some(id.as_str()).filter(|id| !id.is_empty())))), at))
     }
 
     /// Full-text search: every word must match (as a prefix), key and summary weigh most, and
@@ -296,16 +315,28 @@ impl Store {
     }
 
     pub fn get<T: serde::de::DeserializeOwned>(&self, k: &str) -> Option<T> {
-        let v: String = self.conn.query_row("SELECT v FROM kv WHERE k = ?1", [k], |r| r.get(0)).ok()?;
+        let v: String = self.conn.prepare_cached("SELECT v FROM kv WHERE k = ?1").ok()?.query_row([k], |r| r.get(0)).ok()?;
         serde_json::from_str(&v).ok()
     }
 
     pub fn set<T: serde::Serialize>(&self, k: &str, v: &T) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO kv (k, v) VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
-            params![k, serde_json::to_string(v).unwrap_or_default()],
-        )?;
+        self.conn.prepare_cached(SET)?.execute(params![k, serde_json::to_string(v).unwrap_or_default()])?;
         Ok(())
+    }
+
+    /// Stores related cache entries atomically.
+    pub fn set_many<T: serde::Serialize>(&self, entries: &[(String, T)]) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        {
+            let mut stmt = tx.prepare_cached(SET)?;
+            for (k, v) in entries {
+                stmt.execute(params![k, serde_json::to_string(v).unwrap_or_default()])?;
+            }
+        }
+        tx.commit()
     }
 
     pub fn count(&self) -> usize {
@@ -313,8 +344,13 @@ impl Store {
     }
 }
 
+const SET: &str = "INSERT INTO kv (k, v) VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v = excluded.v";
+const CARD_AT: &str = "SELECT card FROM issue WHERE rid = ?1";
+const DETAIL_AT_KEY: &str = "SELECT detail, card FROM issue WHERE key = ?1 AND detail IS NOT NULL";
+
 fn read_projects(conn: &Connection) -> Scope {
-    let Ok(v) = conn.query_row("SELECT v FROM kv WHERE k = 'projects'", [], |r| r.get::<_, String>(0)) else { return Scope::default() };
+    let Ok(v) = conn.prepare_cached("SELECT v FROM kv WHERE k = 'projects'")
+        .and_then(|mut stmt| stmt.query_row([], |r| r.get::<_, String>(0))) else { return Scope::default() };
     // Caches from before the revision kept the bare list.
     serde_json::from_str(&v).or_else(|_| serde_json::from_str(&v).map(|keys| (0, keys))).unwrap_or_default()
 }
@@ -408,20 +444,35 @@ fn migrate(conn: &Connection) -> std::result::Result<(), String> {
 /// Each of `cards` as the cache has it now, if not older (a list may have read it since): the
 /// issue's newest copy, by its id (under whatever key it has now), or by key when the id is
 /// unknown (never another issue's).
-fn current(conn: &Connection, cards: &mut [Card]) {
-    for c in cards {
-        let json: Option<String> = if c.id.is_empty() {
-            conn.query_row("SELECT card FROM issue WHERE key = ?1", [&c.key], |r| r.get(0)).ok()
-        } else {
-            conn.query_row("SELECT card FROM issue WHERE issue_id = ?1 ORDER BY updated DESC, rid DESC LIMIT 1", [&c.id], |r| r.get(0))
-                .ok()
-                .or_else(|| conn.query_row("SELECT card FROM issue WHERE key = ?1 AND issue_id IS NULL", [&c.key], |r| r.get(0)).ok())
-        };
-        let now: Option<Card> = json.and_then(|j| serde_json::from_str(&j).ok());
+fn current<'a>(conn: &Connection, cards: impl IntoIterator<Item = &'a mut Card>) {
+    let mut cards: Vec<_> = cards.into_iter().collect();
+    let entries: Vec<_> = cards.iter().map(|c| (c.key.as_str(), Some(c.id.as_str()).filter(|id| !id.is_empty()))).collect();
+    let resolved = resolve_cards(conn, &entries, true);
+    for (c, now) in cards.iter_mut().zip(resolved) {
         if let Some(now) = now.filter(|n| n.updated_ms >= c.updated_ms && n.same_issue(c)) {
-            *c = now;
+            **c = now;
         }
     }
+}
+
+fn resolve_cards(conn: &Connection, entries: &[(&str, Option<&str>)], legacy: bool) -> Vec<Option<Card>> {
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    let sql = "WITH wanted AS (SELECT key AS pos, value ->> 0 AS name, value ->> 1 AS id FROM json_each(?1))
+               SELECT i.card FROM wanted w LEFT JOIN issue i ON i.rid = CASE
+                 WHEN w.id IS NULL THEN (SELECT rid FROM issue WHERE key = w.name)
+                 WHEN w.id = '' THEN NULL
+                 ELSE COALESCE(
+                   (SELECT rid FROM issue WHERE issue_id = w.id ORDER BY updated DESC, rid DESC LIMIT 1),
+                   (SELECT rid FROM issue WHERE ?2 AND key = w.name AND issue_id IS NULL)
+                 ) END
+               ORDER BY w.pos";
+    let Ok(mut stmt) = conn.prepare_cached(sql) else { return Vec::new() };
+    let json = serde_json::to_string(entries).unwrap_or_default();
+    stmt.query_map(params![json, legacy], |r| r.get::<_, Option<String>>(0))
+        .map(|rows| rows.map(|r| r.ok().flatten().and_then(|j| serde_json::from_str(&j).ok())).collect())
+        .unwrap_or_default()
 }
 
 /// What [`upsert`] did with a card.
@@ -437,17 +488,17 @@ enum Write {
 /// Gives the stored copy the ids it was cached without: the issue's own from any version; of the
 /// same version, type, status, priority and project, where the names agree. Nothing else changes.
 fn fill_ids(conn: &Connection, rid: i64, card: &Card) -> Result<()> {
-    let raw: String = conn.query_row("SELECT card FROM issue WHERE rid = ?1", [rid], |r| r.get(0))?;
+    let raw: String = conn.prepare_cached(CARD_AT)?.query_row([rid], |r| r.get(0))?;
     let Ok(mut old) = serde_json::from_str::<Card>(&raw) else { return Ok(()) };
     let changed = old.fill_ids(card);
     if changed {
-        conn.execute("UPDATE issue SET card = ?1 WHERE rid = ?2", params![serde_json::to_string(&old).unwrap_or(raw), rid])?;
+        conn.prepare_cached("UPDATE issue SET card = ?1 WHERE rid = ?2")?.execute(params![serde_json::to_string(&old).unwrap_or(raw), rid])?;
     }
     Ok(())
 }
 
 /// What a reading of a card holds.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy)]
 enum Reading {
     /// Every field (a list's, a search's): of the same version, the last to arrive wins (a status
     /// renamed in Jira doesn't change `updated`).
@@ -460,17 +511,23 @@ enum Reading {
 /// Puts a full reading of the stored version in place of the stored card (keeping any id it
 /// lacks), in the cached detail too, and reindexes it.
 fn replace_same(conn: &Connection, rid: i64, card: &Card) -> Result<()> {
-    let (raw, detail): (String, Option<String>) = conn.query_row("SELECT card, detail FROM issue WHERE rid = ?1", [rid], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let raw: String = conn.prepare_cached(CARD_AT)?.query_row([rid], |r| r.get(0))?;
+    let old = serde_json::from_str::<Card>(&raw).ok();
+    if old.as_ref() == Some(card) {
+        return Ok(());
+    }
     let mut card = card.clone();
-    if let Ok(old) = serde_json::from_str::<Card>(&raw) {
+    if let Some(old) = old {
         card.fill_ids(&old);
         if old == card {
             return Ok(());
         }
     }
+    let detail: Option<String> = conn.prepare_cached("SELECT detail FROM issue WHERE rid = ?1")?.query_row([rid], |r| r.get(0))?;
+    let body = detail.is_none().then_some("");
     let detail = detail.and_then(|j| serde_json::from_str::<Detail>(&j).ok()).map(|d| serde_json::to_string(&Detail { card: card.clone(), ..d }).unwrap_or_default());
-    conn.execute("UPDATE issue SET card = ?1, detail = COALESCE(?2, detail) WHERE rid = ?3", params![serde_json::to_string(&card).unwrap_or_default(), detail, rid])?;
-    index(conn, rid, &card, None)
+    conn.prepare_cached("UPDATE issue SET card = ?1, detail = COALESCE(?2, detail) WHERE rid = ?3")?.execute(params![serde_json::to_string(&card).unwrap_or_default(), detail, rid])?;
+    index(conn, rid, &card, body)
 }
 
 /// Writes `card` if it's newer than the stored version, and reindexes it. A tie: see [`Reading`].
@@ -483,8 +540,10 @@ fn replace_same(conn: &Connection, rid: i64, card: &Card) -> Result<()> {
 /// issue is stored under its key, the copies under its earlier keys that aren't newer go.
 fn upsert(conn: &Connection, card: &Card, reading: Reading) -> Result<Write> {
     if !card.id.is_empty() {
-        let moved: bool = conn.query_row("SELECT count(*) FROM issue WHERE issue_id = ?1 AND key != ?2 AND updated > ?3", params![card.id, card.key, card.updated_ms], |r| r.get::<_, i64>(0))? > 0;
-        let other: Option<(i64, i64)> = conn.query_row("SELECT rid, updated FROM issue WHERE key = ?1 AND issue_id IS NOT NULL AND issue_id != ?2", params![card.key, card.id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        let moved: bool = conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM issue WHERE issue_id = ?1 AND key != ?2 AND updated > ?3)")?
+            .query_row(params![card.id, card.key, card.updated_ms], |r| r.get(0))?;
+        let other: Option<(i64, i64)> = conn.prepare_cached("SELECT rid, updated FROM issue WHERE key = ?1 AND issue_id IS NOT NULL AND issue_id != ?2")?
+            .query_row(params![card.key, card.id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
         if moved || other.is_some_and(|(_, updated)| updated > card.updated_ms) {
             return Ok(Write::Older);
         }
@@ -495,7 +554,7 @@ fn upsert(conn: &Connection, card: &Card, reading: Reading) -> Result<Write> {
     let written = upsert_card(conn, card, reading)?;
     // The issue's id never changes: whatever this reading's version, the row is findable by it.
     if !card.id.is_empty() {
-        conn.execute("UPDATE issue SET issue_id = ?1 WHERE key = ?2 AND issue_id IS NULL", params![card.id, card.key])?;
+        conn.prepare_cached("UPDATE issue SET issue_id = ?1 WHERE key = ?2 AND issue_id IS NULL")?.execute(params![card.id, card.key])?;
         if !matches!(written, Write::Older) {
             let stale: Vec<i64> = {
                 let mut st = conn.prepare_cached("SELECT rid FROM issue WHERE issue_id = ?1 AND key != ?2 AND updated <= ?3")?;
@@ -510,15 +569,13 @@ fn upsert(conn: &Connection, card: &Card, reading: Reading) -> Result<Write> {
 }
 
 fn drop_row(conn: &Connection, rid: i64) -> Result<()> {
-    conn.execute("DELETE FROM issue_fts WHERE rowid = ?1", [rid])?;
-    conn.execute("DELETE FROM issue WHERE rid = ?1", [rid])?;
+    conn.prepare_cached("DELETE FROM issue_fts WHERE rowid = ?1")?.execute([rid])?;
+    conn.prepare_cached("DELETE FROM issue WHERE rid = ?1")?.execute([rid])?;
     Ok(())
 }
 
 fn upsert_card(conn: &Connection, card: &Card, reading: Reading) -> Result<Write> {
-    let mut card = card.clone();
-    let card = &mut card;
-    let stored: Option<(i64, i64)> = conn.query_row("SELECT rid, updated FROM issue WHERE key = ?1", [&card.key], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    let stored: Option<(i64, i64)> = conn.prepare_cached("SELECT rid, updated FROM issue WHERE key = ?1")?.query_row([&card.key], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
     let rid = match stored {
         Some((rid, updated)) if card.updated_ms == updated => {
             match reading {
@@ -532,37 +589,43 @@ fn upsert_card(conn: &Connection, card: &Card, reading: Reading) -> Result<Write
             return Ok(Write::Older);
         }
         Some((rid, _)) => {
-            if card.id.is_empty() {
-                let raw: String = conn.query_row("SELECT card FROM issue WHERE rid = ?1", [rid], |r| r.get(0))?;
-                if let Ok(old) = serde_json::from_str::<Card>(&raw) {
+            let filled = if card.id.is_empty() {
+                let raw: String = conn.prepare_cached(CARD_AT)?.query_row([rid], |r| r.get(0))?;
+                serde_json::from_str::<Card>(&raw).ok().map(|old| {
+                    let mut card = card.clone();
                     card.fill_ids(&old);
-                }
-            }
+                    card
+                })
+            } else {
+                None
+            };
             // A newer version makes the cached detail stale: drop it so nobody reads old comments.
-            let json = serde_json::to_string(&*card).unwrap_or_default();
-            conn.execute("UPDATE issue SET updated = ?1, card = ?2, detail = NULL WHERE rid = ?3", params![card.updated_ms, json, rid])?;
+            let json = serde_json::to_string(filled.as_ref().unwrap_or(card)).unwrap_or_default();
+            conn.prepare_cached("UPDATE issue SET updated = ?1, card = ?2, detail = NULL WHERE rid = ?3")?.execute(params![card.updated_ms, json, rid])?;
             rid
         }
-        None => conn.query_row("INSERT INTO issue (key, updated, card) VALUES (?1, ?2, ?3) RETURNING rid", params![card.key, card.updated_ms, serde_json::to_string(&*card).unwrap_or_default()], |r| r.get(0))?,
+        None => conn.prepare_cached("INSERT INTO issue (key, updated, card) VALUES (?1, ?2, ?3) RETURNING rid")?
+            .query_row(params![card.key, card.updated_ms, serde_json::to_string(card).unwrap_or_default()], |r| r.get(0))?,
     };
-    index(conn, rid, card, None)?;
+    index(conn, rid, card, Some(""))?;
     Ok(Write::Newer(rid))
 }
 
+/// Rewrites changed index entries. Pass `None` to keep the body of a retained detail.
 fn index(conn: &Connection, rid: i64, card: &Card, body: Option<&str>) -> Result<()> {
-    // Keep the indexed body while the detail it came from is still stored; drop it with it.
-    let body: String = match body {
-        Some(b) => b.to_owned(),
-        None => conn
-            .query_row("SELECT f.body FROM issue_fts f JOIN issue i ON i.rid = f.rowid WHERE f.rowid = ?1 AND i.detail IS NOT NULL", [rid], |r| r.get(0))
-            .optional()?
-            .unwrap_or_default(),
-    };
-    conn.execute("DELETE FROM issue_fts WHERE rowid = ?1", [rid])?;
-    conn.execute(
-        "INSERT INTO issue_fts (rowid, key, summary, body) VALUES (?1, ?2, ?3, ?4)",
-        params![rid, format!("{} {}", card.key, card.key.replace('-', " ")), card.summary, body],
-    )?;
+    let key = format!("{} {}", card.key, card.key.replace('-', " "));
+    let unchanged: bool = conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM issue_fts WHERE rowid = ?1 AND key = ?2 AND summary = ?3 AND (?4 IS NULL OR body = ?4))")?
+        .query_row(params![rid, key, card.summary, body], |r| r.get(0))?;
+    if !unchanged {
+        let stored: Option<String> = if body.is_none() {
+            conn.prepare_cached("SELECT body FROM issue_fts WHERE rowid = ?1")?.query_row([rid], |r| r.get(0)).optional()?
+        } else {
+            None
+        };
+        let body = body.or(stored.as_deref()).unwrap_or_default();
+        conn.prepare_cached("DELETE FROM issue_fts WHERE rowid = ?1")?.execute([rid])?;
+        conn.prepare_cached("INSERT INTO issue_fts (rowid, key, summary, body) VALUES (?1, ?2, ?3, ?4)")?.execute(params![rid, key, card.summary, body])?;
+    }
     Ok(())
 }
 
@@ -573,7 +636,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_base_folder_that_is_a_link_still_opens_and_one_below_it_does_not() {
-        let root = std::env::temp_dir().join(format!("jbb-open-link-{}", std::process::id()));
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
         std::fs::create_dir_all(root.join("real")).unwrap();
         // The base (here the parent of the app's folder) is the user's: its link is followed.
         std::os::unix::fs::symlink(root.join("real"), root.join("base")).unwrap();
@@ -584,28 +648,47 @@ mod tests {
         std::os::unix::fs::symlink(root.join("elsewhere"), root.join("real").join("app").join("acct")).unwrap();
         assert!(open_private(&root.join("base").join("app").join("acct").join("y.sqlite3")).is_err());
         assert!(!root.join("elsewhere").join("y.sqlite3").exists());
-        let _ = std::fs::remove_dir_all(&root);
     }
-    use crate::model::{Category, IssueType, Status};
+    use crate::{model::Status, test_support};
+
+    #[test]
+    fn batches_keep_order_and_follow_ids_without_borrowing_a_reused_key() {
+        let mut s = Store::memory().unwrap();
+        let mut moved = card("NEW-1", "newest", 20);
+        moved.id = "123".into();
+        let mut replacement = card("OLD-1", "replacement", 30);
+        replacement.id = "456".into();
+        let legacy = card("LEG-1", "legacy", 10);
+        s.put_cards(&[moved.clone(), replacement.clone(), legacy.clone()]).unwrap();
+        // Leftover versions of an id can exist in an old cache.
+        let stale = Card { key: "ALT-1".into(), updated_ms: 19, ..moved.clone() };
+        s.conn.execute("INSERT INTO issue (key, issue_id, updated, card) VALUES (?1, ?2, ?3, ?4)",
+            params![stale.key, stale.id, stale.updated_ms, serde_json::to_string(&stale).unwrap()]).unwrap();
+
+        assert_eq!(
+            s.cards_for([("OLD-1", None), ("OLD-1", Some("123")), ("LEG-1", Some("999")), ("LEG-1", None), ("OLD-1", Some(""))]),
+            [replacement, moved.clone(), legacy.clone()],
+        );
+        let mut cards = [
+            Card { id: "789".into(), updated_ms: 5, ..legacy.clone() },
+            Card { key: "OLD-1".into(), updated_ms: 15, ..moved.clone() },
+            Card { id: "999".into(), ..card("OLD-1", "different", 1) },
+            Card { updated_ms: 25, ..stale },
+        ];
+        let before = cards.clone();
+        current(&s.conn, &mut cards);
+        assert_eq!(cards, [legacy, moved, before[2].clone(), before[3].clone()]);
+    }
 
     fn card(key: &str, summary: &str, updated: i64) -> Card {
         Card {
-            key: key.into(),
-        id: String::new(),
             summary: summary.into(),
-            status: Status { id: "1".into(), name: "To Do".into(), category: Category::ToDo },
-            kind: IssueType { id: "10001".into(), name: "Story".into(), subtask: false, level: 0 },
-            priority: None,
-            priority_id: String::new(),
-            assignee: None,
-            reporter: None,
+            kind: test_support::issue_type("10001", "Story"),
             project_key: "PROD".into(),
             project_id: "10000".into(),
             project_name: "Produto".into(),
-            parent: None,
-            labels: vec![],
-            created_ms: 0,
             updated_ms: updated,
+            ..test_support::card(key)
         }
     }
 
@@ -613,13 +696,16 @@ mod tests {
     fn searches_keys_summaries_and_accents() {
         let mut s = Store::memory().unwrap();
         s.put_cards(&[card("PROD-12", "Integração com pagamento", 1), card("PROD-123", "Tela de login", 2)]).unwrap();
-        assert_eq!(s.search("integracao", 10).len(), 1);
-        assert_eq!(s.search("prod-12", 10).len(), 2);
-        assert_eq!(s.search("123", 10)[0].key, "PROD-123");
-        assert_eq!(s.search("tela log", 10)[0].key, "PROD-123");
-        s.put_list("mine", "assignee = currentUser()", &[card("PROD-123", "Tela de login", 2)], 1, |_| None).unwrap();
-        assert_eq!(s.list("mine", "assignee = currentUser()").unwrap().0.len(), 1);
-        assert!(s.list("mine", "project = X").is_none(), "an answer to another query isn't this list");
+        for (query, expected) in [
+            ("integracao", &["PROD-12"][..]),
+            ("prod-12", &["PROD-12", "PROD-123"][..]),
+            ("123", &["PROD-123"][..]),
+            ("tela log", &["PROD-123"][..]),
+        ] {
+            let mut keys: Vec<_> = s.search(query, 10).into_iter().map(|c| c.key).collect();
+            keys.sort();
+            assert_eq!(keys, expected, "{query}");
+        }
     }
 
     #[test]
@@ -636,9 +722,13 @@ mod tests {
         let mut parent = detail(card("PROD-9", "Pai", 1), "");
         parent.children = vec![renamed];
         s.put_detail(&parent).unwrap();
-        let got = s.search("PROD-7", 1).remove(0);
+        let got = s.card("PROD-7").unwrap();
         assert_eq!((got.kind.id.as_str(), got.project_id.as_str(), got.summary.as_str()), ("10001", "10000", "Antigo"));
         assert!(got.status.id.is_empty(), "a status of another name isn't this one's id");
+        parent.children = vec![card("PROD-7", "Cópia com status correspondente", 5)];
+        s.put_detail(&parent).unwrap();
+        let got = s.card("PROD-7").unwrap();
+        assert_eq!((got.status.id.as_str(), got.status.name.as_str(), got.summary.as_str()), ("1", "To Do", "Antigo"));
     }
 
     #[test]
@@ -649,34 +739,15 @@ mod tests {
         bare.kind.id.clear();
         bare.status.id.clear();
         s.put_detail(&detail(bare, "corpo")).unwrap();
-        let got = s.search("PROD-8", 1).remove(0);
+        let got = s.card("PROD-8").unwrap();
         assert_eq!((got.kind.id.as_str(), got.status.id.as_str()), ("10001", "1"), "the stored card keeps its ids");
         let d = s.detail("PROD-8").unwrap();
-        assert_eq!((d.card.kind.id.as_str(), d.card.status.id.as_str()), ("10001", "1"));
+        assert_eq!(d.card, got);
+        assert_eq!((d.description.as_str(), d.card.updated_ms), ("corpo", 5));
     }
 
     fn detail(c: Card, body: &str) -> Detail {
-        Detail {
-            card: c,
-            description: body.into(),
-            comments: vec![],
-            comments_total: 0,
-            comments_partial: false,
-            children: vec![],
-            full_children: 0,
-            children_partial: false,
-            children_read_ms: 0,
-            embedded_ids: vec![],
-            links: vec![],
-            attachments: vec![],
-            components: vec![],
-            fix_versions: vec![],
-            sprint: None,
-            points: None,
-            due: None,
-            resolution: None,
-            fetched_ms: 0,
-        }
+        Detail { description: body.into(), ..test_support::detail(c) }
     }
 
     #[test]
@@ -691,14 +762,19 @@ mod tests {
         partial.children_partial = true;
         partial.children_read_ms = 5;
         s.put_detail(&partial).unwrap();
-        assert!(s.detail("PROD-5").is_some_and(|d| d.children_partial && d.children.len() == 2));
+        let kept = |s: &Store, read_ms| {
+            let d = s.detail("PROD-5").unwrap();
+            assert_eq!((d.description.as_str(), d.full_children, d.children_partial, d.children_read_ms), ("mais novo", 2, true, read_ms));
+            assert_eq!(d.children.iter().map(|c| c.key.as_str()).collect::<Vec<_>>(), ["PROD-50", "PROD-51"]);
+        };
+        kept(&s, 5);
         // An older body whose search started before the failed one: no order, nothing changes.
         let mut whole = detail(card("PROD-5", "Pai", 10), "velho");
         whole.children = vec![card("PROD-51", "Fica", 1)];
         whole.full_children = 1;
         whole.children_read_ms = 3;
         s.put_detail(&whole).unwrap();
-        assert!(s.detail("PROD-5").is_some_and(|d| d.children_partial));
+        kept(&s, 5);
         // A failed attempt with an older body still counts as the last search...
         let mut failed = detail(card("PROD-5", "Pai", 10), "velho");
         failed.children_partial = true;
@@ -707,18 +783,18 @@ mod tests {
         // ...so a search that worked but started before it changes nothing either.
         whole.children_read_ms = 7;
         s.put_detail(&whole).unwrap();
-        assert!(s.detail("PROD-5").is_some_and(|d| d.children_partial && d.children_read_ms == 9));
+        kept(&s, 9);
         // One whose search started after it and worked: what it found, under the newer body.
         whole.children_read_ms = 11;
         s.put_detail(&whole).unwrap();
         let got = s.detail("PROD-5").unwrap();
         assert_eq!(got.description, "mais novo");
-        assert!(!got.children_partial);
+        assert_eq!((got.full_children, got.children_partial, got.children_read_ms), (1, false, 11));
         assert_eq!(got.children.iter().map(|c| c.key.as_str()).collect::<Vec<_>>(), ["PROD-51"]);
     }
 
     #[test]
-    fn the_first_detail_of_a_parent_returns_its_children_as_the_cache_has_them() {
+    fn parent_detail_returns_the_latest_copies_even_of_children_no_longer_listed() {
         let mut s = Store::memory().unwrap();
         s.put_cards(&[card("PROD-61", "Concluído em outra janela", 20)]).unwrap();
         let mut pai = detail(card("PROD-6", "Pai", 1), "");
@@ -730,10 +806,10 @@ mod tests {
         let mut later = detail(card("PROD-6", "Pai", 1), "");
         later.children_read_ms = 50;
         s.put_detail(&later).unwrap();
-        assert_eq!(brought[0].summary, "Concluído em outra janela");
+        assert_eq!(brought.iter().map(|c| (c.key.as_str(), c.summary.as_str())).collect::<Vec<_>>(), [("PROD-61", "Concluído em outra janela")]);
         let Stored { children: got, brought, .. } = s.put_detail(&pai).unwrap();
         assert!(got.children.is_empty());
-        assert_eq!(brought.iter().map(|c| c.summary.as_str()).collect::<Vec<_>>(), ["Concluído em outra janela"]);
+        assert_eq!(brought.iter().map(|c| (c.key.as_str(), c.summary.as_str())).collect::<Vec<_>>(), [("PROD-61", "Concluído em outra janela")]);
     }
 
     #[test]
@@ -769,69 +845,148 @@ mod tests {
     fn a_newer_card_drops_the_stale_detail_and_its_indexed_text() {
         let mut s = Store::memory().unwrap();
         s.put_detail(&detail(card("PROD-2", "Pix", 10), "texto da descrição")).unwrap();
-        assert_eq!(s.search("descrição", 10).len(), 1);
+        assert_eq!(s.search("descrição", 10), [card("PROD-2", "Pix", 10)]);
         s.put_cards(&[card("PROD-2", "Pix", 11)]).unwrap();
         assert!(s.detail("PROD-2").is_none());
         assert!(s.search("descrição", 10).is_empty());
-        assert_eq!(s.search("pix", 10).len(), 1);
+        assert_eq!(s.search("pix", 10), [card("PROD-2", "Pix", 11)]);
     }
 
     #[test]
-    fn a_tie_takes_the_last_full_reading_but_never_a_subtask_copy() {
+    fn tied_full_readings_replace_the_card_but_keep_the_cached_body() {
         let mut s = Store::memory().unwrap();
-        s.put_cards(&[card("PROD-3", "Completo", 10)]).unwrap();
-        s.put_detail(&detail(card("PROD-3", "Do detalhe", 10), "corpo")).unwrap();
-        assert_eq!(s.card("PROD-3").unwrap().summary, "Do detalhe");
-        // A list read later (a status renamed doesn't bump `updated`): in the card and its detail.
-        s.put_cards(&[card("PROD-3", "Da lista", 10)]).unwrap();
-        assert_eq!(s.card("PROD-3").unwrap().summary, "Da lista");
-        assert_eq!(s.detail("PROD-3").map(|d| (d.card.summary, d.description)), Some(("Da lista".into(), "corpo".into())));
-        // Seen as a subtask of another card: a partial copy, the stored one stays; the parent's
-        // search for its children reads them whole, and wins.
+        s.put_cards(&[card("PROD-3", "Primeira lista", 10)]).unwrap();
+        let read = detail(card("PROD-3", "Do detalhe", 10), "corpo");
+        s.put_detail(&read).unwrap();
+        assert_eq!(s.card("PROD-3"), Some(read.card.clone()));
+
+        // A list can read a renamed status even when Jira didn't bump the issue's version.
+        let from_list = Card { status: Status { name: "Renomeado".into(), ..read.card.status.clone() }, ..read.card.clone() };
+        s.put_cards(std::slice::from_ref(&from_list)).unwrap();
+        assert_eq!(s.card("PROD-3"), Some(from_list.clone()));
+        assert_eq!(s.detail("PROD-3"), Some(Detail { card: from_list, ..read }));
+    }
+
+    #[test]
+    fn only_a_full_child_reading_replaces_a_tied_card() {
+        let mut s = Store::memory().unwrap();
+        let known = card("PROD-3", "Completo", 10);
+        s.put_cards(std::slice::from_ref(&known)).unwrap();
         let mut parent = detail(card("PROD-4", "Pai", 1), "");
-        parent.children = vec![card("PROD-3", "Parcial", 10)];
-        s.put_detail(&parent).unwrap();
-        assert_eq!(s.card("PROD-3").unwrap().summary, "Da lista");
-        parent.children = vec![card("PROD-3", "Da busca dos filhos", 10)];
+        for (name, full, child, expected) in [
+            ("embedded subtask", 0, card("PROD-3", "Parcial", 10), known),
+            ("child search", 1, card("PROD-3", "Da busca dos filhos", 10), card("PROD-3", "Da busca dos filhos", 10)),
+        ] {
+            parent.children = vec![child];
+            parent.full_children = full;
+            let stored = s.put_detail(&parent).unwrap();
+            assert_eq!(s.card("PROD-3").as_ref(), Some(&expected), "{name}");
+            assert_eq!(stored.brought, [expected], "{name}");
+        }
+    }
+
+    #[test]
+    fn a_detail_with_a_parent_only_a_list_read_newer_still_refreshes_its_children() {
+        let mut s = Store::memory().unwrap();
+        let newer = card("PROD-4", "Pai mais novo", 2);
+        // The child known already, at an older version: the reading must update it, not just add.
+        s.put_cards(&[newer.clone(), card("PROD-3", "Filho conhecido", 10)]).unwrap();
+        let mut incoming = detail(card("PROD-4", "Pai", 1), "corpo antigo");
+        let child = card("PROD-3", "Filho mais novo", 11);
+        incoming.children = vec![child.clone()];
+        incoming.full_children = 1;
+        let stored = s.put_detail(&incoming).unwrap();
+        assert_eq!(stored.card, newer, "the list's copy stands");
+        assert_eq!(stored.brought, std::slice::from_ref(&child));
+        assert_eq!(s.card("PROD-4"), Some(newer));
+        assert_eq!(s.card("PROD-3"), Some(child));
+        assert_eq!(s.detail("PROD-4"), None, "an older body isn't kept under a newer card");
+    }
+
+    #[test]
+    fn a_detail_with_an_older_parent_still_refreshes_its_children() {
+        let mut s = Store::memory().unwrap();
+        let mut current = detail(card("PROD-4", "Pai mais novo", 2), "corpo novo");
+        current.children = vec![card("PROD-3", "Filho original", 10)];
+        current.full_children = 1;
+        s.put_detail(&current).unwrap();
+
+        let mut incoming = detail(card("PROD-4", "Pai", 1), "corpo antigo");
+        let child = card("PROD-3", "Filho mais novo", 11);
+        incoming.children = vec![child.clone()];
+        incoming.full_children = 1;
+        incoming.children_read_ms = 3;
+        let stored = s.put_detail(&incoming).unwrap();
+        assert_eq!(stored.card, current.card);
+        assert_eq!(stored.brought, std::slice::from_ref(&child));
+        assert_eq!(s.card("PROD-3"), Some(child.clone()));
+        let expected = Detail { children: vec![child], children_read_ms: 3, ..current };
+        assert_eq!(stored.children, expected);
+        assert_eq!(s.detail("PROD-4"), Some(expected));
+    }
+
+    #[test]
+    fn a_cached_parent_detail_reads_the_current_child_without_a_new_parent_reading() {
+        let mut s = Store::memory().unwrap();
+        let mut parent = detail(card("PROD-4", "Pai", 2), "");
+        parent.children = vec![card("PROD-3", "Filho", 11)];
         parent.full_children = 1;
         s.put_detail(&parent).unwrap();
-        assert_eq!(s.card("PROD-3").unwrap().summary, "Da busca dos filhos");
-        // A reading whose issue is older than the cache's: its children still count.
-        s.put_cards(&[card("PROD-4", "Pai mais novo", 2)]).unwrap();
-        parent.children = vec![card("PROD-3", "Filho mais novo", 11)];
+        assert_eq!(s.detail("PROD-4").as_ref(), Some(&parent));
+
+        let newest = card("PROD-3", "Filho lido na lista", 11);
+        s.put_cards(std::slice::from_ref(&newest)).unwrap();
+        assert_eq!(s.detail("PROD-4"), Some(Detail { children: vec![newest], ..parent }));
+    }
+
+    #[test]
+    fn a_failed_child_search_keeps_the_known_children_and_adds_new_subtasks_once() {
+        let mut s = Store::memory().unwrap();
+        let mut parent = detail(card("PROD-4", "Pai", 2), "");
+        parent.children = vec![card("PROD-3", "Filho original", 10)];
+        parent.full_children = 1;
         s.put_detail(&parent).unwrap();
-        assert_eq!(s.card("PROD-4").unwrap().summary, "Pai mais novo");
-        assert_eq!(s.card("PROD-3").unwrap().summary, "Filho mais novo");
-        // The cached detail of the parent shows each child as the cache has it now.
-        let mut pai = detail(card("PROD-4", "Pai mais novo", 2), "");
-        pai.children = vec![card("PROD-3", "Filho mais novo", 11)];
-        pai.full_children = 1;
-        s.put_detail(&pai).unwrap();
-        s.put_cards(&[card("PROD-3", "Filho lido na lista", 11)]).unwrap();
-        assert_eq!(s.detail("PROD-4").map(|d| d.children[0].summary.clone()).as_deref(), Some("Filho lido na lista"));
-        // A newer reading whose search for children failed keeps the ones stored.
-        // A list reads a child's status renamed meanwhile; then the parent's reading whose search
-        // for children failed, embedding a new subtask: the detail keeps the old ones and adds it;
-        // the old child's card keeps what the list read.
-        s.put_cards(&[card("PROD-3", "Renomeado na lista", 11)]).unwrap();
-        let mut sem_filhos = detail(card("PROD-4", "Pai", 3), "");
-        sem_filhos.children_partial = true;
-        sem_filhos.children = vec![card("PROD-30", "Subtarefa nova", 0)];
-        let stood_in = s.put_detail(&sem_filhos).unwrap().children.children;
-        let keys: Vec<&str> = stood_in.iter().map(|c| c.key.as_str()).collect();
-        assert_eq!(keys, vec!["PROD-3", "PROD-30"]);
-        assert_eq!(stood_in[0].summary, "Renomeado na lista", "as the cache has it now");
-        let d = s.detail("PROD-4").unwrap();
-        let keys: Vec<&str> = d.children.iter().map(|c| c.key.as_str()).collect();
-        assert_eq!((keys, d.full_children, d.children_partial), (vec!["PROD-3", "PROD-30"], 1, true));
-        assert_eq!(s.card("PROD-3").unwrap().summary, "Renomeado na lista");
-        // A detail stored with a child twice (before searches dropped repeats): once, read back.
-        let mut twice = detail(card("PROD-5", "Pai", 1), "");
-        twice.children = vec![card("PROD-51", "Filho", 1), card("PROD-51", "Filho", 1)];
-        twice.full_children = 2;
-        s.put_detail(&twice).unwrap();
-        let back = s.detail("PROD-5").unwrap();
-        assert_eq!((back.children.len(), back.full_children), (1, 1));
+
+        let known = card("PROD-3", "Renomeado na lista", 11);
+        s.put_cards(std::slice::from_ref(&known)).unwrap();
+        let new = card("PROD-30", "Subtarefa nova", 0);
+        let mut failed = detail(card("PROD-4", "Pai", 3), "corpo novo");
+        failed.children_partial = true;
+        failed.children_read_ms = 3;
+        failed.children = vec![new.clone(), new.clone()];
+        let expected = Detail { children: vec![known.clone(), new], full_children: 1, ..failed.clone() };
+        for name in ["first reading", "replay"] {
+            let stored = s.put_detail(&failed).unwrap();
+            assert_eq!(stored.card, expected.card, "{name}");
+            assert_eq!(stored.children.children, expected.children, "{name}");
+            assert_eq!((stored.children.full_children, stored.children.children_partial, stored.children.children_read_ms), (1, true, 3), "{name}");
+            assert_eq!(s.detail("PROD-4").as_ref(), Some(&expected), "{name}");
+            assert_eq!(s.card("PROD-3").as_ref(), Some(&known), "{name}");
+        }
+    }
+
+    #[test]
+    fn reading_a_legacy_detail_deduplicates_its_children_and_full_count() {
+        let mut s = Store::memory().unwrap();
+        let parent = detail(card("PROD-5", "Pai", 1), "corpo");
+        let child = card("PROD-51", "Filho", 1);
+        let partial = card("PROD-52", "Subtarefa embutida", 1);
+        let legacy = Detail { children: vec![child.clone(), child.clone(), partial.clone()], full_children: 2, ..parent.clone() };
+        s.put_cards(std::slice::from_ref(&parent.card)).unwrap();
+        assert_eq!(s.conn.execute("UPDATE issue SET detail = ?1 WHERE key = ?2", params![serde_json::to_string(&legacy).unwrap(), parent.card.key]).unwrap(), 1);
+
+        let expected = Detail { children: vec![child, partial], full_children: 1, ..parent };
+        assert_eq!(s.detail("PROD-5"), Some(expected));
+    }
+
+    #[test]
+    fn a_child_search_that_repeats_a_child_reads_back_once() {
+        let mut s = Store::memory().unwrap();
+        let child = card("PROD-51", "Filho", 1);
+        let reading = Detail { children: vec![child.clone(), child.clone()], full_children: 2, ..detail(card("PROD-5", "Pai", 1), "corpo") };
+        s.put_detail(&reading).unwrap();
+        assert_eq!(s.detail("PROD-5"), Some(Detail { children: vec![child.clone()], full_children: 1, ..reading }));
+        assert_eq!(s.card("PROD-51"), Some(child));
     }
 
     #[test]
@@ -839,69 +994,82 @@ mod tests {
         let mut s = Store::memory().unwrap();
         let scope = |p: &'static str| move |_: Vec<String>| Some(vec![p.to_owned()]);
         assert_eq!(s.put_list("mine", "q", &[card("PROD-4", "Novo", 1)], 200, scope("NOVO")).unwrap(), (true, Some((1, vec!["NOVO".into()]))));
+        let fetched = s.list("mine", "q").unwrap().1;
         assert_eq!(s.put_list("mine", "q", &[], 100, scope("VELHO")).unwrap(), (false, None));
         assert!(!s.put_list("mine", "q", &[], 200, scope("VELHO")).unwrap().0, "a tie isn't newer");
-        assert_eq!(s.list("mine", "q").unwrap().0.len(), 1);
+        assert_eq!(s.list("mine", "q"), Some((vec![card("PROD-4", "Novo", 1)], fetched)));
         assert_eq!(s.projects(), (1, vec!["NOVO".into()]), "a refused answer never rescopes");
         // Whatever the request's stamp, each accepted rescoping gets the next revision.
         assert_eq!(s.put_list("recent", "r", &[], 150, scope("OUTRO")).unwrap(), (true, Some((2, vec!["OUTRO".into()]))));
-        // A cache from before the revision kept the bare list.
+        assert_eq!(s.projects(), (2, vec!["OUTRO".into()]));
+        assert!(s.list("mine", "other").is_none());
+        let other = card("PROD-5", "Outra consulta", 2);
+        s.put_list("mine", "other", std::slice::from_ref(&other), 50, |_| None).unwrap();
+        let other_fetched = s.list("mine", "other").unwrap().1;
+        assert_eq!(s.list("mine", "other"), Some((vec![other], other_fetched)));
+        assert_eq!(s.list("mine", "q"), Some((vec![card("PROD-4", "Novo", 1)], fetched)));
+    }
+
+    #[test]
+    fn reads_a_project_scope_cached_before_revisions() {
+        let s = Store::memory().unwrap();
         s.set("projects", &vec!["LEGADO"]).unwrap();
         assert_eq!(s.projects(), (0, vec!["LEGADO".into()]));
-        s.put_list("mine", "other", &[], 50, |_| None).unwrap();
-        assert_eq!(s.list("mine", "q").unwrap().0.len(), 1, "another query keeps its own snapshot");
     }
 
     #[test]
-    fn a_reading_with_fewer_comments_keeps_the_stored_ones() {
+    fn put_list_rolls_back_cards_index_and_snapshot_if_the_scope_write_fails() {
         let mut s = Store::memory().unwrap();
-        let mut full = detail(card("PROD-5", "Pix", 10), "descrição");
-        full.comments = vec![crate::model::Comment { id: "1".into(), author: None, created_ms: 0, edited: false, body: "comentário antigo".into(), mentions: vec![], mention_names: Vec::new() }];
-        full.comments_total = 1;
-        s.put_detail(&full).unwrap();
-        let mut partial = detail(card("PROD-5", "Pix", 10), "descrição");
-        partial.comments_total = 1; // the comment exists, this reading didn't bring it
-        s.put_detail(&partial).unwrap();
-        assert_eq!(s.detail("PROD-5").unwrap().comments.len(), 1);
-        assert_eq!(s.search("antigo", 10).len(), 1, "still indexed");
-        // A complete reading with fewer comments: one was deleted, so it goes.
-        s.put_detail(&detail(card("PROD-5", "Pix", 10), "descrição")).unwrap();
-        assert!(s.detail("PROD-5").unwrap().comments.is_empty());
-        assert!(s.search("antigo", 10).is_empty());
-        // A reading that reached the issue's count but saw the set move is still partial.
-        let mut two = detail(card("PROD-6", "Boleto", 10), "");
-        two.comments = (1..=2).map(|i| crate::model::Comment { id: i.to_string(), author: None, created_ms: 0, edited: false, body: format!("c{i}"), mentions: vec![], mention_names: Vec::new() }).collect();
-        two.comments_total = 2;
-        s.put_detail(&two).unwrap();
-        let mut moved = detail(card("PROD-6", "Boleto", 10), "");
-        moved.comments = two.comments[..1].to_vec();
-        moved.comments_total = 1;
-        moved.comments_partial = true;
-        s.put_detail(&moved).unwrap();
-        let kept = s.detail("PROD-6").unwrap();
-        assert_eq!(kept.comments.len(), 2);
-        assert!(kept.missing_comments(), "the failed refresh is still flagged");
-        // A reading that skipped the comments on purpose (the MCP's `comments: false`).
-        let mut whole = detail(card("PROD-7", "Cartão", 10), "");
-        whole.comments = two.comments.clone();
-        whole.comments_total = 2;
-        s.put_detail(&whole).unwrap();
-        let mut skipped = detail(card("PROD-7", "Cartão", 10), "");
-        skipped.comments_total = 2;
-        s.put_detail(&skipped).unwrap();
-        assert!(!s.detail("PROD-7").unwrap().missing_comments(), "nothing missing from the stored set");
+        let scope = |key: &'static str| move |_: Vec<String>| Some(vec![key.into()]);
+        let old = card("PROD-4", "Original", 1);
+        s.put_list("mine", "q", std::slice::from_ref(&old), 10, scope("PROD")).unwrap();
+        let snapshot = s.list("mine", "q").unwrap();
+        s.conn.execute_batch("
+            CREATE TRIGGER reject_scope BEFORE UPDATE ON kv WHEN NEW.k = 'projects'
+            BEGIN SELECT RAISE(ABORT, 'scope write failed'); END;
+        ").unwrap();
+        let updated = card("PROD-4", "Alterado", 2);
+        let new = card("PAG-1", "Novo", 3);
+        let cards = [updated.clone(), new.clone()];
+        let err = s.put_list("mine", "q", &cards, 20, scope("PAG")).unwrap_err();
+        assert!(err.to_string().contains("scope write failed"), "{err}");
+        assert_eq!(s.list("mine", "q"), Some(snapshot));
+        assert_eq!(s.projects(), (1, vec!["PROD".into()]));
+        assert_eq!(s.card("PROD-4"), Some(old.clone()));
+        assert_eq!(s.search("Original", 10), [old]);
+        assert!(s.card("PAG-1").is_none());
+        assert!(s.search("Alterado", 10).is_empty());
+
+        s.conn.execute_batch("DROP TRIGGER reject_scope").unwrap();
+        assert_eq!(s.put_list("mine", "q", &cards, 20, scope("PAG")).unwrap(), (true, Some((2, vec!["PAG".into()]))));
+        assert_eq!(s.list("mine", "q").unwrap().0, cards);
+        assert_eq!(s.search("Alterado", 10), [updated]);
+        assert_eq!(s.search("Novo", 10), [new]);
     }
 
     #[test]
-    fn a_card_is_found_by_its_id_under_its_newest_key() {
-        let mut s = Store::memory().unwrap();
-        let mut old = card("PROD-9", "Antes da mudança de projeto", 10);
-        old.id = "10009".into();
-        let mut moved = card("PAG-3", "Depois", 20);
-        moved.id = "10009".into();
-        s.put_cards(&[old, moved]).unwrap();
-        assert_eq!(s.card_by_id("10009").map(|c| c.key).as_deref(), Some("PAG-3"));
-        assert!(s.card_by_id("").is_none());
+    fn a_partial_comment_read_keeps_the_stored_comments_and_a_complete_one_can_remove_them() {
+        let c = card("PROD-5", "Pix", 10);
+        let older = crate::model::Comment { body: "comentário antigo".into(), ..test_support::comment("1", 1) };
+        let more_recent = crate::model::Comment { body: "comentário recente".into(), ..test_support::comment("2", 2) };
+        let full = Detail { comments: vec![older, more_recent], comments_total: 2, ..detail(c.clone(), "") };
+        for (name, shown, total, partial, kept, kept_total, kept_partial) in [
+            ("incomplete", 1, 2, false, 2, 2, false),
+            ("unstable", 1, 1, true, 2, 2, true),
+            ("skipped", 0, 2, false, 2, 2, false),
+            ("deleted", 0, 0, false, 0, 0, false),
+        ] {
+            let mut s = Store::memory().unwrap();
+            s.put_detail(&full).unwrap();
+            let reading = Detail { comments: full.comments[..shown].to_vec(), comments_total: total, comments_partial: partial, ..detail(c.clone(), "") };
+            s.put_detail(&reading).unwrap();
+            let got = s.detail(&c.key).unwrap();
+            assert_eq!(got.comments, full.comments[..kept], "{name}");
+            assert_eq!((got.comments_total, got.comments_partial), (kept_total, kept_partial), "{name}");
+            assert_eq!(s.complete_comments(&c), (!kept_partial).then_some(got.comments), "{name}");
+            assert!(s.complete_comments(&Card { updated_ms: c.updated_ms + 1, ..c.clone() }).is_none(), "{name}: an older version");
+            assert_eq!(s.search("antigo", 10), if kept == 0 { vec![] } else { vec![c.clone()] }, "{name}");
+        }
     }
 
     #[test]
@@ -962,23 +1130,78 @@ mod tests {
 
     #[test]
     fn a_moved_card_leaves_no_copy_under_its_old_key() {
-        let mut s = Store::memory().unwrap();
-        let mut old = card("PROD-4", "A", 0);
-        old.id = "7".into();
-        let mut moved = card("PAG-1", "A", 0);
-        moved.id = "7".into();
-        s.put_cards(&[old.clone(), moved]).unwrap();
-        assert_eq!(s.card_by_id("7").map(|c| c.key).as_deref(), Some("PAG-1"), "the same version: the last stored");
-        assert!(s.card("PROD-4").is_none());
-        // A late reading of the old key, older than what's stored: kept apart, never shown by id.
-        old.updated_ms = -1;
-        s.put_cards(&[old]).unwrap();
-        assert_eq!(s.card_by_id("7").map(|c| c.key).as_deref(), Some("PAG-1"));
+        for new_version in [10, 20] {
+            let mut s = Store::memory().unwrap();
+            let old = Card { id: "7".into(), ..card("PROD-4", "Antes", 10) };
+            let moved = Card { id: "7".into(), ..card("PAG-1", "Depois", new_version) };
+            s.put_cards(&[old.clone(), moved.clone()]).unwrap();
+            assert_eq!(s.card_by_id("7"), Some(moved.clone()));
+            assert!(s.card_by_id("").is_none());
+            assert!(s.card(&old.key).is_none());
+            let old = Card { updated_ms: 9, ..old };
+            s.put_cards(std::slice::from_ref(&old)).unwrap();
+            assert_eq!(s.card_by_id("7"), Some(moved));
+            assert!(s.card(&old.key).is_none());
+        }
+    }
+
+    #[test]
+    fn opening_v2_cache_rebuilds_fts_and_removes_obsolete_snapshots() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("cache.sqlite3");
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch("
+            CREATE TABLE issue (key TEXT PRIMARY KEY);
+            INSERT INTO issue VALUES ('PROD-1');
+            CREATE VIRTUAL TABLE issue_fts USING fts5(text);
+            INSERT INTO issue_fts VALUES ('obsolete');
+            CREATE TABLE list (name TEXT, jql TEXT, keys TEXT, fetched_ms INTEGER);
+            INSERT INTO list VALUES ('mine', 'q', '[]', 200);
+            PRAGMA user_version = 2;
+        ").unwrap();
+        drop(old);
+
+        let mut s = Store::open(&path).unwrap();
+        assert_eq!(s.conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), VERSION);
+        assert!(s.card("PROD-1").is_none());
+        assert!(s.search("obsolete", 10).is_empty());
+        assert!(s.list("mine", "q").is_none());
+        let new = card("PROD-2", "Novo", 10);
+        s.put_detail(&detail(new.clone(), "descrição pesquisável")).unwrap();
+        for query in ["PROD-2", "pesquisável"] {
+            assert_eq!(s.search(query, 10), std::slice::from_ref(&new));
+        }
+        assert!(s.put_list("mine", "q", std::slice::from_ref(&new), 100, |_| None).unwrap().0);
+        assert_eq!(s.list("mine", "q").unwrap().0, [new]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_private_refuses_a_linked_database_or_sidecar_without_touching_the_target() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        for suffix in ["", "-wal", "-shm"] {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path();
+            let path = dir.join("state.sqlite3");
+            let linked = dir.join(format!("state.sqlite3{suffix}"));
+            let target = dir.join("sentinel");
+            std::fs::write(&target, b"intact").unwrap();
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+            symlink(&target, &linked).unwrap();
+            assert!(open_private(&path).is_err(), "{suffix:?}");
+            assert_eq!(std::fs::read(&target).unwrap(), b"intact", "{suffix:?}");
+            assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o644, "{suffix:?}");
+            assert_eq!(std::fs::read_link(&linked).unwrap(), target);
+            if !suffix.is_empty() {
+                assert!(!path.exists(), "{suffix:?}");
+            }
+        }
     }
 
     #[test]
     fn a_cache_of_a_newer_schema_is_refused_not_dropped() {
-        let dir = std::env::temp_dir().join(format!("jbb-store-newer-{}", std::process::id()));
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
         let path = dir.join("x.v3.sqlite3");
         let mut s = Store::open(&path).unwrap();
         s.put_cards(&[card("PROD-1", "Fica", 1)]).unwrap();
@@ -987,7 +1210,8 @@ mod tests {
         let err = Store::open(&path).err().unwrap_or_default();
         assert!(err.contains("mais novo"), "{err}");
         let raw = Connection::open(&path).unwrap();
-        assert_eq!(raw.query_row("SELECT count(*) FROM issue", [], |r| r.get::<_, i64>(0)).unwrap(), 1, "nothing dropped");
-        let _ = std::fs::remove_dir_all(&dir);
+        let stored: String = raw.query_row("SELECT card FROM issue WHERE key = 'PROD-1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(serde_json::from_str::<Card>(&stored).unwrap(), card("PROD-1", "Fica", 1));
+        assert_eq!(raw.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), VERSION + 1);
     }
 }

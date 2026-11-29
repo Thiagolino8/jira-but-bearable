@@ -1,6 +1,7 @@
 //! A blocking Jira Cloud REST client (API v3). Every call runs off the UI thread: the app's
 //! workers and the MCP server own one each. `Client` is cheap to clone and shares connections.
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::time::Duration;
 
@@ -121,6 +122,16 @@ pub struct ChangelogPage {
     pub total: Option<usize>,
 }
 
+/// See [`Client::bulk_changelog_page`].
+#[derive(Debug)]
+pub struct BulkChangelogPage {
+    /// Status changes by issue id, including entries for issues returned with no changes.
+    pub changes: HashMap<String, Vec<StatusChange>>,
+    /// Number of unfiltered history entries per issue on this page.
+    pub entries: HashMap<String, usize>,
+    pub next: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct Client {
     agent: ureq::Agent,
@@ -197,6 +208,28 @@ fn comment(c: &Value) -> Comment {
     }
 }
 
+fn comment_id(c: &Value) -> &str {
+    c["id"].as_str().unwrap_or_default()
+}
+
+/// The first raw entry repeats the previous page's last one, even if it was a duplicate.
+fn append_comments(page: &[Value], last: &mut Option<String>, seen: &mut HashSet<String>, out: &mut Vec<Comment>) -> Option<usize> {
+    let page = if let Some(last) = last {
+        let (overlap, rest) = page.split_first()?;
+        if comment_id(overlap) != last {
+            return None;
+        }
+        rest
+    } else {
+        page
+    };
+    if let Some(c) = page.last() {
+        *last = Some(comment_id(c).to_owned());
+    }
+    out.extend(page.iter().filter(|c| seen.insert(comment_id(c).to_owned())).map(comment));
+    Some(page.len())
+}
+
 /// An issue link as an issue's `issuelinks` holds it, seen from that issue.
 fn link(l: &Value) -> Option<Link> {
     let (other, side, relation) = if l["outwardIssue"].is_object() {
@@ -221,7 +254,11 @@ fn link(l: &Value) -> Option<Link> {
 
 /// The status changes in a changelog history (`created`, `items`).
 fn status_items(h: &Value) -> Vec<StatusChange> {
-    let at_ms = h["created"].as_str().and_then(time::parse_ms).unwrap_or(0);
+    let created = &h["created"];
+    let at_ms = created.as_str().and_then(time::parse_ms).or_else(|| {
+        // The bulk endpoint also returns Unix timestamps as numbers.
+        created.as_i64().map(|t| if t.unsigned_abs() < 100_000_000_000 { t * 1000 } else { t })
+    }).unwrap_or(0);
     h["items"]
         .as_array()
         .into_iter()
@@ -274,6 +311,11 @@ fn issue(key: &str) -> Result<&str> {
     if looks_like_key(key) { Ok(key) } else { Err(Error::Invalid(format!("“{key}” não é uma chave de card (ex.: ABC-123)."))) }
 }
 
+/// [`issue`], or an issue's id: the issue itself, whatever key it has now.
+fn issue_or_id(key: &str) -> Result<&str> {
+    if crate::model::is_issue_id(key) { Ok(key) } else { issue(key) }
+}
+
 /// `key` if it's a project key (`ABC`, `ABC_2`).
 pub fn project_key(key: &str) -> Result<&str> {
     let mut chars = key.chars();
@@ -318,7 +360,7 @@ impl Client {
         &self.base
     }
 
-    fn finish(resp: std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Result<Value> {
+    fn finish(resp: std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error>, now: impl FnOnce() -> i64) -> Result<Value> {
         let mut resp = resp.map_err(|e| Error::Network(e.to_string()))?;
         let code = resp.status().as_u16();
         // Seconds, or the date to come back at (RFC 9110 §10.2.3).
@@ -326,7 +368,7 @@ impl Client {
             let v = v.trim();
             // Digits past what u64 holds: as long as it gets (`Client` callers cap the pause).
             let secs = (!v.is_empty() && v.bytes().all(|b| b.is_ascii_digit())).then(|| v.parse::<u64>().unwrap_or(u64::MAX));
-            secs.or_else(|| time::parse_http_date(v).map(|at| at.saturating_sub(time::now()).max(0) as u64))
+            secs.or_else(|| time::parse_http_date(v).map(|at| at.saturating_sub(now()).max(0) as u64))
         });
         if code == 429 || (code == 503 && retry_after.is_some()) {
             return Err(Error::RateLimited { status: code, retry_after });
@@ -369,16 +411,20 @@ impl Client {
 
     /// Jira's answer, holding every later request when it asks for a pause.
     fn answer(&self, resp: std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Result<Value> {
-        let r = Self::finish(resp);
+        let r = Self::finish(resp, time::now);
         if let Err(Error::RateLimited { status, retry_after }) = &r {
-            let until = std::time::Instant::now() + pause(*retry_after);
-            let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
-            // Answers racing each other: the longest pause asked for stands.
-            if held.is_none_or(|(at, _)| at < until) {
-                *held = Some((until, *status));
-            }
+            self.hold(*status, *retry_after, std::time::Instant::now());
         }
         r
+    }
+
+    fn hold(&self, status: u16, retry_after: Option<u64>, now: std::time::Instant) {
+        let until = now + pause(retry_after);
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        // Answers racing each other: the longest pause asked for stands.
+        if held.is_none_or(|(at, _)| at < until) {
+            *held = Some((until, status));
+        }
     }
 
     fn get(&self, path: &str, query: &[(&str, &str)]) -> Result<Value> {
@@ -604,9 +650,12 @@ impl Client {
         // otherwise the comments come from their own endpoint, from the first, oldest first.
         let embedded = &f["comment"];
         let mut total = embedded["total"].as_u64().map_or(0, |t| t as usize);
-        let mut comments: Vec<Comment> = embedded["comments"].as_array().into_iter().flatten().map(comment).collect();
+        let raw = embedded["comments"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let mut comments = None;
         let mut partial = false;
-        if all_comments && (embedded["startAt"].as_u64().unwrap_or(0) != 0 || comments.len() != total) {
+        if all_comments && (embedded["startAt"].as_u64().unwrap_or(0) != 0 || raw.len() != total
+            || raw.iter().map(comment_id).collect::<HashSet<_>>().len() != total)
+        {
             // A failed page keeps what the issue carried; `comments_total` tells what's missing.
             // By the id read above: the key could pass on to another issue between requests.
             let by = if crate::model::is_issue_id(&card.id) { card.id.as_str() } else { key };
@@ -616,12 +665,16 @@ impl Client {
                         total = all.len(); // the endpoint's own count wins over the issue's
                     }
                     partial = !complete;
-                    comments = all;
+                    comments = Some(all);
                 }
                 Err(e @ (Error::Ended | Error::RateLimited { .. })) => return Err(e),
                 Err(_) => partial = true,
             }
         }
+        let comments = comments.unwrap_or_else(|| {
+            let mut seen = HashSet::new();
+            raw.iter().filter(|c| seen.insert(comment_id(c))).map(comment).collect()
+        });
         let links = f["issuelinks"].as_array().into_iter().flatten().filter_map(link).collect();
         let attachments = f["attachment"]
             .as_array()
@@ -663,26 +716,19 @@ impl Client {
         let mut last = Vec::new();
         for _ in 0..3 {
             let mut out: Vec<Comment> = Vec::new();
+            let mut seen = HashSet::new();
+            let mut last_id = None;
             let mut start = 0usize;
             let mut total = None;
             let complete = loop {
                 let from = start.saturating_sub(1);
                 let page = self.get(&format!("/rest/api/3/issue/{key}/comment"), &[("startAt", &from.to_string()), ("maxResults", "100"), ("orderBy", "created")])?;
-                let mut got: Vec<Comment> = page["comments"].as_array().into_iter().flatten().map(comment).collect();
+                let got = page["comments"].as_array().map(Vec::as_slice).unwrap_or_default();
                 let end = page["total"].as_u64().map_or(0, |t| t as usize);
-                let overlap = start > 0 && got.first().map(|c| &c.id) != out.last().map(|c| &c.id);
-                if *total.get_or_insert(end) != end || page["startAt"].as_u64().is_some_and(|at| at as usize != from) || overlap {
+                if *total.get_or_insert(end) != end || page["startAt"].as_u64().is_some_and(|at| at as usize != from) {
                     break false; // the set moved under the offsets
                 }
-                if start > 0 {
-                    got.remove(0);
-                }
-                let n = got.len();
-                for c in got {
-                    if !out.iter().any(|x| x.id == c.id) {
-                        out.push(c);
-                    }
-                }
+                let Some(n) = append_comments(got, &mut last_id, &mut seen, &mut out) else { break false };
                 start += n;
                 if n == 0 || start >= end {
                     break start == end && out.len() == end;
@@ -759,6 +805,35 @@ impl Client {
         Ok(ChangelogPage { changes: page.iter().flat_map(status_items).collect(), entries: page.len(), last, total })
     }
 
+    /// One page of history for up to 1,000 issue ids. Only status changes are kept, but all
+    /// entries count towards the offset of [`Self::changelog_page`]. The token resumes the batch.
+    pub fn bulk_changelog_page(&self, ids: &[String], next: Option<&str>) -> Result<BulkChangelogPage> {
+        if ids.is_empty() || ids.len() > 1000 || ids.iter().any(|id| !crate::model::is_issue_id(id)) {
+            return Err(Error::Invalid("O histórico em lote exige de 1 a 1.000 ids de cards.".into()));
+        }
+        let mut body = json!({ "issueIdsOrKeys": ids, "maxResults": 100 });
+        if let Some(next) = next {
+            body["nextPageToken"] = json!(next);
+        }
+        let v = self.send("POST", "/rest/api/3/changelog/bulkfetch", &body)?;
+        let groups = v["issueChangeLogs"].as_array().ok_or_else(|| Error::Parse("histórico em lote sem issueChangeLogs".into()))?;
+        let mut changes = HashMap::<_, Vec<_>>::new();
+        let mut entries = HashMap::new();
+        for group in groups {
+            let id = group["issueId"].as_str().filter(|id| crate::model::is_issue_id(id)).ok_or_else(|| Error::Parse("histórico em lote sem issueId válido".into()))?;
+            let histories = group["changeHistories"].as_array().ok_or_else(|| Error::Parse("histórico em lote sem changeHistories".into()))?;
+            changes.entry(id.to_owned()).or_default().extend(histories.iter().flat_map(status_items));
+            *entries.entry(id.to_owned()).or_default() += histories.len();
+        }
+        let next = match &v["nextPageToken"] {
+            Value::Null => None,
+            Value::String(token) if token.is_empty() => None,
+            Value::String(token) => Some(token.clone()),
+            _ => return Err(Error::Parse("histórico em lote com nextPageToken inválido".into())),
+        };
+        Ok(BulkChangelogPage { changes, entries, next })
+    }
+
     /// A page of issue `id`'s comments, newest first, from `start_at`, and the total Jira tells.
     pub fn newest_comments(&self, id: &str, start_at: usize, max: usize) -> Result<(Vec<Comment>, usize)> {
         if !crate::model::is_issue_id(id) {
@@ -783,7 +858,7 @@ impl Client {
     }
 
     pub fn transitions(&self, key: &str) -> Result<Vec<Transition>> {
-        let v = self.get(&format!("/rest/api/3/issue/{}/transitions", issue(key)?), &[])?;
+        let v = self.get(&format!("/rest/api/3/issue/{}/transitions", issue_or_id(key)?), &[])?;
         Ok(v["transitions"]
             .as_array()
             .into_iter()
@@ -793,10 +868,29 @@ impl Client {
             .collect())
     }
 
-    /// The card's status now, straight from Jira, and its id.
+    /// The card's status now, straight from Jira, and its id. `key` may be the id itself.
     pub fn status_of(&self, key: &str) -> Result<(Status, String)> {
-        let v = self.get(&format!("/rest/api/3/issue/{}", issue(key)?), &[("fields", "status")])?;
+        let v = self.get(&format!("/rest/api/3/issue/{}", issue_or_id(key)?), &[("fields", "status")])?;
         Ok((status(&v["fields"]["status"]), s(&v["id"])))
+    }
+
+    /// Every status the issue types of project `project` use, each once, in Jira's order.
+    pub fn project_statuses(&self, project: &str) -> Result<Vec<Status>> {
+        let v = self.get(&format!("/rest/api/3/project/{}/statuses", project_key(project)?), &[])?;
+        let mut out: Vec<Status> = Vec::new();
+        for st in v.as_array().into_iter().flatten().flat_map(|t| t["statuses"].as_array().into_iter().flatten()) {
+            let st = status(st);
+            if !st.id.is_empty() && !out.iter().any(|x| x.id == st.id) {
+                out.push(st);
+            }
+        }
+        Ok(out)
+    }
+
+    /// [`Client::status_of`], and whether someone has the card now.
+    pub fn status_and_assigned(&self, key: &str) -> Result<(Status, String, bool)> {
+        let v = self.get(&format!("/rest/api/3/issue/{}", issue_or_id(key)?), &[("fields", "status,assignee")])?;
+        Ok((status(&v["fields"]["status"]), s(&v["id"]), v["fields"]["assignee"].is_object()))
     }
 
     /// The boards of a project, each with its columns (`/rest/agile/1.0`), every page of them.
@@ -859,17 +953,23 @@ impl Client {
     /// Board `id` as its configuration has it now: name, columns, filter and sub-filter.
     pub fn board(&self, id: u64) -> Result<Board> {
         let cfg = self.get(&format!("/rest/agile/1.0/board/{id}/configuration"), &[])?;
+        // A limit counts cards only when the board limits by count (not by story points).
+        let counted = cfg["columnConfig"]["constraintType"].as_str() == Some("issueCount");
         let columns = cfg["columnConfig"]["columns"]
             .as_array()
             .into_iter()
             .flatten()
-            .map(|c| Column { name: s(&c["name"]), statuses: c["statuses"].as_array().into_iter().flatten().map(|x| s(&x["id"])).filter(|x| !x.is_empty()).collect() })
+            .map(|c| Column {
+                name: s(&c["name"]),
+                statuses: c["statuses"].as_array().into_iter().flatten().map(|x| s(&x["id"])).filter(|x| !x.is_empty()).collect(),
+                max: c["max"].as_u64().filter(|_| counted).and_then(|m| u32::try_from(m).ok()),
+            })
             .collect();
         Ok(Board { id, name: s(&cfg["name"]), columns, filter_id: s(&cfg["filter"]["id"]).parse().ok().or(cfg["filter"]["id"].as_u64()), sub_query: s(&cfg["subQuery"]["query"]) })
     }
 
     pub fn transition(&self, key: &str, id: &str) -> Result<()> {
-        self.send("POST", &format!("/rest/api/3/issue/{}/transitions", issue(key)?), &json!({ "transition": { "id": id } })).map(drop)
+        self.send("POST", &format!("/rest/api/3/issue/{}/transitions", issue_or_id(key)?), &json!({ "transition": { "id": id } })).map(drop)
     }
 
     pub fn add_comment(&self, key: &str, markdown: &str) -> Result<Comment> {
@@ -879,7 +979,7 @@ impl Client {
 
     /// `None` unassigns.
     pub fn assign(&self, key: &str, account_id: Option<&str>) -> Result<()> {
-        self.send("PUT", &format!("/rest/api/3/issue/{}/assignee", issue(key)?), &json!({ "accountId": account_id })).map(drop)
+        self.send("PUT", &format!("/rest/api/3/issue/{}/assignee", issue_or_id(key)?), &json!({ "accountId": account_id })).map(drop)
     }
 
     /// Changes the summary and/or replaces the description. Refuses to replace a description
@@ -992,149 +1092,345 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::thread::JoinHandle;
+    use std::time::Instant;
+
+    fn issue_json(id: &str, key: &str, updated: &str) -> Value {
+        json!({ "id": id, "key": key, "fields": {
+            "summary": "s", "status": { "id": "1", "name": "x", "statusCategory": { "key": "new" } },
+            "issuetype": { "id": "t", "name": "Task" }, "project": { "id": "1", "key": "A", "name": "A" },
+            "created": "2024-01-15T10:30:00.000-0300", "updated": updated,
+        } })
+    }
+
+    const UPDATED: &str = "2024-01-15T10:30:00.000-0300";
+
+    #[test]
+    fn comment_pages_overlap_by_the_last_raw_id_and_keep_the_first_copy() {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let mut last = None;
+        let a = json!({"id": "1"});
+        let b = json!({"id": "2", "author": {"accountId": "first"}});
+        let duplicate = json!({"id": "2", "author": {"accountId": "duplicate"}});
+        let c = json!({"id": "3"});
+        assert_eq!(append_comments(&[a, b, c, duplicate.clone()], &mut last, &mut seen, &mut out), Some(4));
+        assert_eq!(append_comments(&[json!({"id": "3"})], &mut last, &mut seen, &mut out), None);
+        assert_eq!(append_comments(&[duplicate, json!({"id": "4"})], &mut last, &mut seen, &mut out), Some(1));
+        assert_eq!(out.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["1", "2", "3", "4"]);
+        assert_eq!(out[1].author.as_ref().unwrap().account_id, "first");
+    }
+
+    #[test]
+    fn a_bulk_page_merges_repeated_issue_groups_and_keeps_only_status_changes() {
+        let body = json!({
+            "issueChangeLogs": [
+                {"issueId": "1", "changeHistories": [{"created": 1492070429, "items": [
+                    {"fieldId": "summary", "from": "old", "to": "new"},
+                    {"fieldId": "status", "from": "10", "to": "20"}
+                ]}]},
+                {"issueId": "2", "changeHistories": []},
+                {"issueId": "1", "changeHistories": [
+                    {"created": 1492071000000i64, "items": [{"fieldId": "summary", "from": "old", "to": "new"}]},
+                    {"created": 1492071429000i64, "items": [{"fieldId": "status", "from": "20", "to": "30"}]}
+                ]}
+            ],
+            "nextPageToken": "next"
+        });
+        let (client, server) = Server::start([json_response(body)]);
+        let page = client.bulk_changelog_page(&["1".into(), "2".into()], None).unwrap();
+        let changes = &page.changes["1"];
+        assert_eq!(changes, &[
+            StatusChange { at_ms: 1492070429000, from: "10".into(), to: "20".into() },
+            StatusChange { at_ms: 1492071429000, from: "20".into(), to: "30".into() },
+        ]);
+        assert!(page.changes["2"].is_empty());
+        assert_eq!(page.entries, HashMap::from([("1".into(), 3), ("2".into(), 0)]));
+        assert_eq!(page.next.as_deref(), Some("next"));
+        assert_eq!(server.finish(), [request("POST", "/rest/api/3/changelog/bulkfetch", json!({ "issueIdsOrKeys": ["1", "2"], "maxResults": 100 }))]);
+    }
 
     #[test]
     fn only_the_impediment_option_flags_a_card() {
-        let issue = |options: Value| {
-            json!({ "id": "1", "key": "A-1", "fields": {
-                "summary": "s", "status": { "id": "1", "name": "x", "statusCategory": { "key": "new" } },
-                "issuetype": { "id": "t", "name": "Task" }, "project": { "id": "1", "key": "A", "name": "A" },
-                "created": "2024-01-15T10:30:00.000-0300", "updated": "2024-01-15T10:30:00.000-0300",
-                "customfield_9": options,
-            } })
-        };
-        let flagged = |options| gathered(&issue(options), None, Some("customfield_9")).expect("issue").flagged;
-        assert!(flagged(json!([{ "value": "Impediment" }])));
-        assert!(!flagged(json!([{ "value": "Aguardando cliente" }])));
-        assert!(!flagged(Value::Null));
+        for (options, expected) in [(json!([{ "value": "Impediment" }]), true), (json!([{ "value": "Aguardando cliente" }]), false), (Value::Null, false)] {
+            let mut issue = issue_json("1", "A-1", UPDATED);
+            issue["fields"]["customfield_9"] = options;
+            assert_eq!(gathered(&issue, None, Some("customfield_9")).unwrap().flagged, expected);
+        }
     }
 
-    /// A server answering `answer` (a whole HTTP response) to each of `requests` requests; its
-    /// base URL.
-    fn server(answer: String, requests: usize) -> (String, std::thread::JoinHandle<()>) {
-        use std::io::{Read, Write};
-        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = server.local_addr().unwrap().port();
-        let answered = std::thread::spawn(move || {
-            for _ in 0..requests {
-                let (mut conn, _) = server.accept().unwrap();
-                // The whole request (headers and body) before the answer.
-                let mut got = Vec::new();
-                let mut buf = [0u8; 4096];
+    #[derive(Debug, PartialEq)]
+    struct Request {
+        method: String,
+        path: String,
+        body: Value,
+    }
+
+    fn request(method: &str, path: &str, body: Value) -> Request {
+        Request { method: method.into(), path: path.into(), body }
+    }
+
+    struct Server {
+        addr: SocketAddr,
+        worker: Option<JoinHandle<(TcpListener, Vec<Request>)>>,
+    }
+
+    impl Server {
+        fn start(answers: impl IntoIterator<Item = String>) -> (Client, Self) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let answers: Vec<_> = answers.into_iter().collect();
+            let worker = std::thread::spawn(move || {
+                let mut answers = answers.into_iter();
+                let mut requests = Vec::new();
                 loop {
-                    let n = conn.read(&mut buf).unwrap();
-                    got.extend_from_slice(&buf[..n]);
-                    let text = String::from_utf8_lossy(&got);
-                    if let Some(end) = text.find("\r\n\r\n") {
-                        let len = text[..end].lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap())).unwrap_or(0);
-                        if got.len() >= end + 4 + len {
+                    let (mut conn, _) = listener.accept().unwrap();
+                    conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                    conn.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+                    let mut reader = BufReader::new(&mut conn);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 {
+                        break; // The test has finished all its calls.
+                    }
+                    let mut start = line.split_whitespace();
+                    let (method, path) = (start.next().unwrap().to_owned(), start.next().unwrap().to_owned());
+                    let mut len = 0;
+                    loop {
+                        line.clear();
+                        assert_ne!(reader.read_line(&mut line).unwrap(), 0, "request headers ended early");
+                        if line == "\r\n" {
                             break;
                         }
+                        if let Some(raw) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                            len = raw.trim().parse().unwrap();
+                        }
                     }
-                    assert!(n > 0, "the request ended early");
+                    let mut body = vec![0; len];
+                    reader.read_exact(&mut body).unwrap();
+                    let body = if body.is_empty() { Value::Null } else { serde_json::from_slice(&body).unwrap() };
+                    requests.push(Request { method, path, body });
+                    let answer = answers.next().unwrap_or_else(|| response("500 Unexpected request", "", ""));
+                    conn.write_all(answer.as_bytes()).unwrap();
                 }
-                conn.write_all(answer.as_bytes()).unwrap();
+                (listener, requests)
+            });
+            (client_of(format!("http://{addr}")), Self { addr, worker: Some(worker) })
+        }
+
+        fn finish(mut self) -> Vec<Request> {
+            drop(TcpStream::connect_timeout(&self.addr, Duration::from_secs(5)).unwrap());
+            let (listener, requests) = self.worker.take().unwrap().join().unwrap();
+            listener.set_nonblocking(true).unwrap();
+            assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+            requests
+        }
+    }
+
+    impl Drop for Server {
+        fn drop(&mut self) {
+            if let Some(worker) = self.worker.take() {
+                drop(TcpStream::connect_timeout(&self.addr, Duration::from_secs(5)));
+                let _ = worker.join();
             }
-        });
-        (format!("http://127.0.0.1:{port}"), answered)
+        }
+    }
+
+    fn response(status: &str, headers: &str, body: &str) -> String {
+        format!("HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+    }
+
+    fn json_response(body: Value) -> String {
+        response("200 OK", "Content-Type: application/json\r\n", &body.to_string())
     }
 
     fn client_of(base: String) -> Client {
-        let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
+        let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).timeout_global(Some(Duration::from_secs(5))).proxy(None).build().into();
         Client { agent, base, auth: "Basic x".into(), live: None, meter: None, held: Default::default() }
     }
 
-    /// A client of a server that answers `body` to each of `requests` requests, whose budget
-    /// lets one request through each reading (the first, the third...).
-    fn one_request_a_minute(body: String, requests: usize) -> (Client, std::thread::JoinHandle<()>) {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let answer = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-        let (base, answered) = server(answer, requests);
-        let count = AtomicUsize::new(0);
-        (client_of(base).metered(move || if count.fetch_add(1, Ordering::SeqCst).is_multiple_of(2) { Ok(()) } else { Err(Error::Budget { retry_after: 30 }) }), answered)
+    fn with_budget(client: Client, allowed: impl IntoIterator<Item = bool>) -> Client {
+        let allowed = std::sync::Mutex::new(allowed.into_iter().collect::<std::collections::VecDeque<_>>());
+        client.metered(move || match allowed.lock().unwrap().pop_front().expect("unexpected budget check") {
+            true => Ok(()),
+            false => Err(Error::Budget { retry_after: 30 }),
+        })
     }
 
+    // Pauses of hours in these two (under the cap, MAX_PAUSE): no stall of the test outlasts them.
     #[test]
     fn a_creation_jira_failed_on_is_unsure_and_one_held_here_is_not() {
-        let answer = "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 30\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned();
-        let (base, answered) = server(answer, 1);
-        let client = client_of(base);
-        let sent = client.create_from(&json!({ "fields": {} })).unwrap_err();
-        assert!(matches!(sent, Error::Http(503, _)) && capture::unsure(&sent), "{sent:?}");
-        // The pause Jira asked for holds the next one here: nothing sent, nothing to look for.
-        let held = client.create_from(&json!({ "fields": {} })).unwrap_err();
-        assert!(matches!(held, Error::RateLimited { .. }) && !capture::unsure(&held), "{held:?}");
-        answered.join().unwrap();
+        let (client, server) = Server::start([response("503 Service Unavailable", "Retry-After: 50000\r\n", "")]);
+        let body = json!({ "fields": {} });
+        let sent = client.create_from(&body).unwrap_err();
+        assert!(matches!(sent, Error::Http(503, ref text) if text == "O Jira está indisponível."));
+        assert!(capture::unsure(&sent));
+        let held = client.create_from(&body).unwrap_err();
+        assert!(matches!(held, Error::RateLimited { status: 503, retry_after: Some(49_000..=50_000) }));
+        assert!(!capture::unsure(&held));
+        assert_eq!(server.finish(), [request("POST", "/rest/api/3/issue", body)]);
     }
 
     #[test]
     fn a_refusal_whose_body_breaks_off_stays_a_refusal() {
-        // Says 200 bytes, sends 10 and closes.
-        let answer = "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: 200\r\nConnection: close\r\n\r\n{\"errors\":".to_owned();
-        let (base, answered) = server(answer, 1);
-        let sent = client_of(base).create_from(&json!({ "fields": {} })).unwrap_err();
-        assert!(matches!(sent, Error::Http(400, _)) && !capture::unsure(&sent), "{sent:?}");
-        answered.join().unwrap();
+        let answer = "HTTP/1.1 400 Bad Request\r\nContent-Length: 200\r\nConnection: close\r\n\r\n{\"errors\":";
+        let (client, server) = Server::start([answer.into()]);
+        let body = json!({ "fields": {} });
+        let sent = client.create_from(&body).unwrap_err();
+        assert!(matches!(sent, Error::Http(400, ref text) if text.is_empty()), "{sent:?}");
+        assert!(!capture::unsure(&sent));
+        assert_eq!(server.finish(), [request("POST", "/rest/api/3/issue", body)]);
     }
 
     #[test]
     fn the_pages_read_before_the_budget_ran_out_come_with_why() {
-        let issue = json!({ "id": "1", "key": "A-1", "fields": {
-            "summary": "s", "status": { "id": "1", "name": "x", "statusCategory": { "key": "new" } },
-            "issuetype": { "id": "t", "name": "Task" }, "project": { "id": "1", "key": "A", "name": "A" },
-            "created": "2024-01-15T10:30:00.000-0300", "updated": "2024-01-15T10:30:00.000-0300",
-        } });
-        let (client, answered) = one_request_a_minute(json!({ "issues": [issue], "nextPageToken": "next" }).to_string(), 2);
-        let p = client.gather("assignee = currentUser()", &FieldIds::default(), 200).unwrap();
-        assert_eq!(p.items.iter().map(|g| g.card.key.as_str()).collect::<Vec<_>>(), ["A-1"]);
+        let page = json_response(json!({ "issues": [issue_json("1", "A-1", UPDATED)], "nextPageToken": "next" }));
+        let (client, server) = Server::start([page.clone(), page]);
+        let client = with_budget(client, [true, false, true, false]);
+        let jql = "assignee = currentUser()";
+        let p = client.gather(jql, &FieldIds::default(), 200).unwrap();
+        assert_eq!(p.items.iter().map(|g| (g.card.id.as_str(), g.card.key.as_str())).collect::<Vec<_>>(), [("1", "A-1")]);
         assert!(!p.all);
         assert!(matches!(p.stopped, Some(Error::Budget { retry_after: 30 })));
-        // A list isn't half-read for an answer.
-        assert!(matches!(client.search_all("assignee = currentUser()", 200, &[]), Err(Error::Budget { .. })));
-        answered.join().unwrap();
+        assert!(matches!(client.search_all(jql, 200, &[]), Err(Error::Budget { retry_after: 30 })));
+        assert_eq!(server.finish(), [
+            request("POST", "/rest/api/3/search/jql", json!({ "jql": jql, "fields": CARD_FIELDS.iter().copied().chain(["issuelinks", "subtasks", "duedate"]).collect::<Vec<_>>(), "expand": "changelog", "maxResults": 100 })),
+            request("POST", "/rest/api/3/search/jql", json!({ "jql": jql, "fields": CARD_FIELDS, "maxResults": 100 })),
+        ]);
     }
 
     #[test]
     fn the_batches_answered_before_the_budget_ran_out_stand() {
-        let issue = json!({ "id": "1", "key": "A-1", "fields": {
-            "summary": "s", "status": { "id": "1", "name": "x", "statusCategory": { "key": "new" } },
-            "issuetype": { "id": "t", "name": "Task" }, "project": { "id": "1", "key": "A", "name": "A" },
-            "created": "2024-01-15T10:30:00.000-0300", "updated": "2024-01-15T10:30:00.000-0300",
-        } });
-        let (client, answered) = one_request_a_minute(json!({ "issues": [issue], "isLast": true }).to_string(), 1);
+        let (client, server) = Server::start([json_response(json!({ "issues": [issue_json("1", "A-1", UPDATED)], "isLast": true }))]);
+        let client = with_budget(client, [true, false]);
         let ids: Vec<String> = (1..=101).map(|i| i.to_string()).collect();
         let m = client.members("project = A", &ids).unwrap();
         assert_eq!(m.picked, std::collections::HashSet::from(["1".to_owned()]));
-        assert_eq!(m.settled.len(), 100, "the first batch, to its end");
-        assert!(!m.settled.contains("101"));
-        assert!(matches!(m.stopped, Some(Error::Budget { .. })));
-        answered.join().unwrap();
+        assert_eq!(m.settled, ids[..100].iter().cloned().collect());
+        assert!(matches!(m.stopped, Some(Error::Budget { retry_after: 30 })));
+        let jql = format!("(project = A) AND id in ({})", ids[..100].join(", "));
+        assert_eq!(server.finish(), [request("POST", "/rest/api/3/search/jql", json!({ "jql": jql, "fields": ["updated"], "maxResults": 100 }))]);
     }
 
     #[test]
     fn a_pause_jira_asked_for_holds_every_later_request_of_the_client_and_its_clones() {
-        use std::io::{Read, Write};
-        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = server.local_addr().unwrap().port();
-        let answered = std::thread::spawn(move || {
-            let (mut conn, _) = server.accept().unwrap();
-            let mut buf = [0u8; 4096];
-            let _ = conn.read(&mut buf);
-            conn.write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 120\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
-            drop(conn);
-            // A second request would connect here; none should come.
-            server.set_nonblocking(true).unwrap();
-            std::thread::sleep(Duration::from_millis(300));
-            server.accept().is_err()
+        let (client, server) = Server::start([response("429 Too Many Requests", "Retry-After: 50000\r\n", "")]);
+        assert!(matches!(client.myself(), Err(Error::RateLimited { status: 429, retry_after: Some(50_000) })));
+        assert!(matches!(client.clone().field_ids(), Err(Error::RateLimited { status: 429, retry_after: Some(49_000..=50_000) })));
+        assert_eq!(server.finish(), [request("GET", "/rest/api/3/myself", Value::Null)]);
+    }
+
+    #[test]
+    fn search_rejects_a_repeated_cursor() {
+        let first = json_response(json!({ "issues": [issue_json("1", "A-1", UPDATED)], "nextPageToken": "stuck" }));
+        let second = json_response(json!({ "issues": [issue_json("2", "A-2", UPDATED)], "nextPageToken": "stuck" }));
+        let (client, server) = Server::start([first, second]);
+        assert!(matches!(client.search_all("project = A", 5, &[]), Err(Error::Invalid(text)) if text == "a paginação do Jira parou de avançar; tente de novo"));
+        assert_eq!(server.finish(), [
+            request("POST", "/rest/api/3/search/jql", json!({ "jql": "project = A", "fields": CARD_FIELDS, "maxResults": 5 })),
+            request("POST", "/rest/api/3/search/jql", json!({ "jql": "project = A", "fields": CARD_FIELDS, "maxResults": 4, "nextPageToken": "stuck" })),
+        ]);
+    }
+
+    #[test]
+    fn search_keeps_the_newest_copy_of_a_moved_issue_in_its_original_place() {
+        let newer = "2024-01-16T10:30:00.000-0300";
+        let first = json_response(json!({ "issues": [issue_json("1", "A-1", UPDATED), issue_json("2", "A-2", UPDATED)], "nextPageToken": "second" }));
+        let second = json_response(json!({ "issues": [issue_json("1", "B-1", newer)], "nextPageToken": "last" }));
+        let last = json_response(json!({ "issues": [issue_json("1", "A-1", UPDATED)], "isLast": true }));
+        let (client, server) = Server::start([first, second, last]);
+        let (cards, all) = client.search_all("project in (A, B)", 5, &[1]).unwrap();
+        assert_eq!(cards.iter().map(|c| (c.id.as_str(), c.key.as_str(), c.updated_ms)).collect::<Vec<_>>(), [("1", "B-1", 1_705_411_800_000), ("2", "A-2", 1_705_325_400_000)]);
+        assert!(!all);
+        assert_eq!(server.finish(), [
+            request("POST", "/rest/api/3/search/jql", json!({ "jql": "project in (A, B)", "fields": CARD_FIELDS, "maxResults": 5, "reconcileIssues": [1] })),
+            request("POST", "/rest/api/3/search/jql", json!({ "jql": "project in (A, B)", "fields": CARD_FIELDS, "maxResults": 3, "reconcileIssues": [1], "nextPageToken": "second" })),
+            request("POST", "/rest/api/3/search/jql", json!({ "jql": "project in (A, B)", "fields": CARD_FIELDS, "maxResults": 3, "reconcileIssues": [1], "nextPageToken": "last" })),
+        ]);
+    }
+
+    #[test]
+    fn edit_refuses_to_replace_a_description_with_mentions_but_allows_summary() {
+        let issue = json_response(json!({ "fields": { "description": { "type": "doc", "version": 1, "content": [
+            { "type": "paragraph", "content": [{ "type": "mention", "attrs": { "id": "ana", "text": "@Ana" } }] }
+        ] } } }));
+        let (client, server) = Server::start([issue, response("204 No Content", "", "")]);
+        assert!(matches!(client.edit("A-1", Some("Another title"), Some("Replacement")), Err(Error::Invalid(text)) if text.contains("A descrição de A-1") && text.contains("(mention)")));
+        client.edit("A-1", Some("Another title"), None).unwrap();
+        assert_eq!(server.finish(), [
+            request("GET", "/rest/api/3/issue/A-1?fields=description", Value::Null),
+            request("PUT", "/rest/api/3/issue/A-1", json!({ "fields": { "summary": "Another title" } })),
+        ]);
+    }
+
+    #[test]
+    fn detail_restarts_shifted_comment_pages_and_marks_unstable_comments_partial() {
+        let comments = |start, ids: &[&str]| json!({
+            "startAt": start, "total": 3, "comments": ids.iter().map(|id| json!({ "id": id })).collect::<Vec<_>>(),
         });
-        let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
-        let client = Client { agent, base: format!("http://127.0.0.1:{port}"), auth: "Basic x".into(), live: None, meter: None, held: Default::default() };
-        assert!(matches!(client.myself(), Err(Error::RateLimited { status: 429, retry_after: Some(120) })));
-        let clone = client.clone();
-        match clone.field_ids() {
-            Err(Error::RateLimited { status: 429, retry_after: Some(left) }) => assert!((1..=120).contains(&left), "{left}"),
-            other => panic!("{other:?}"),
+        let mut issue = issue_json("42", "A-1", UPDATED);
+        issue["fields"]["issuetype"]["subtask"] = json!(true);
+        issue["fields"]["comment"] = comments(0, &["embedded"]);
+        for (name, pages, expected_ids, partial) in [
+            ("overlap stabilizes", vec![(0, ["1", "2"]), (1, ["7", "8"]), (0, ["3", "4"]), (1, ["4", "5"])], &["3", "4", "5"][..], false),
+            ("overlap keeps moving", vec![(0, ["1", "2"]), (1, ["7", "8"]), (0, ["3", "4"]), (1, ["7", "8"]), (0, ["5", "6"]), (1, ["7", "8"])], &["5", "6"][..], true),
+        ] {
+            let answers = std::iter::once(json_response(issue.clone())).chain(pages.iter().map(|(start, ids)| json_response(comments(*start, ids))));
+            let (client, server) = Server::start(answers);
+            let d = client.detail("A-1", &FieldIds::default(), true).unwrap();
+            assert_eq!(d.comments.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), expected_ids, "{name}");
+            assert_eq!((d.comments_total, d.comments_partial), (3, partial), "{name}");
+            let sent = server.finish();
+            assert_eq!(sent[0].method, "GET", "{name}");
+            assert!(sent[0].path.starts_with("/rest/api/3/issue/A-1?fields="), "{name}");
+            assert_eq!(sent[1..], pages.iter().map(|(start, _)| {
+                request("GET", &format!("/rest/api/3/issue/42/comment?startAt={start}&maxResults=100&orderBy=created"), Value::Null)
+            }).collect::<Vec<_>>(), "{name}");
         }
-        assert!(answered.join().unwrap(), "nothing went out during the pause");
+    }
+
+    #[test]
+    fn retry_after_dates_and_overlapping_pauses_keep_the_later_deadline() {
+        let now = 1_705_325_400;
+        let cases = [("Mon, 15 Jan 2024 13:29:59 GMT", 0), ("Mon, 15 Jan 2024 13:30:20 GMT", 20), ("99999999999999999999", u64::MAX)];
+        let (client, server) = Server::start(cases.map(|(header, _)| response("429 Too Many Requests", &format!("Retry-After: {header}\r\n"), "")));
+        let start = Instant::now();
+        for (offset, (header, expected)) in [0, 1, 2].into_iter().zip(cases) {
+            let result = Client::finish(client.agent.get(format!("{}/test", client.base)).call(), || now);
+            assert!(matches!(result, Err(Error::RateLimited { status: 429, retry_after: Some(secs) }) if secs == expected), "{header}: {result:?}");
+            client.hold(429, Some(expected), start + Duration::from_secs(offset));
+            let until = start + Duration::from_secs(match offset {
+                0 => 1,
+                1 => 21,
+                _ => 86_402,
+            });
+            assert_eq!(*client.held.lock().unwrap(), Some((until, 429)), "{header}");
+        }
+        let capped = start + Duration::from_secs(86_402);
+        assert_eq!(*client.held.lock().unwrap(), Some((capped, 429)));
+        client.hold(503, Some(60), start + Duration::from_secs(3));
+        assert_eq!(*client.held.lock().unwrap(), Some((capped, 429)));
+        assert_eq!(server.finish(), [(); 3].map(|_| request("GET", "/test", Value::Null)));
+    }
+
+    #[test]
+    fn field_ids_disables_ambiguous_flags_and_prefers_team_estimate() {
+        let field = |id, name, custom| json!({ "id": id, "name": name, "schema": { "custom": custom } });
+        let checkbox = "com.atlassian.jira.plugin.system.customfieldtypes:multicheckboxes";
+        let fields = vec![
+            field("sp", "Sprint", "plugin:gh-sprint"),
+            field("common", "Story Points", "plugin:float"),
+            field("team", "Story point estimate", "plugin:jsw-story-points"),
+            field("other", "Flagged", "plugin:textfield"),
+            field("flag", "Flagged", checkbox),
+        ];
+        let mut ambiguous = fields.clone();
+        ambiguous.push(field("duplicate", "FLAGGED", checkbox));
+        let (client, server) = Server::start([json_response(json!(fields)), json_response(json!(ambiguous))]);
+        let expected = FieldIds { sprint: Some("sp".into()), points: Some("team".into()), flagged: Some("flag".into()) };
+        assert_eq!(client.field_ids().unwrap(), expected);
+        assert_eq!(client.field_ids().unwrap(), FieldIds { flagged: None, ..expected });
+        assert_eq!(server.finish(), [(); 2].map(|_| request("GET", "/rest/api/3/field", Value::Null)));
     }
 }
