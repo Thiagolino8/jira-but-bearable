@@ -8,7 +8,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use serde_json::{Value, json};
 
-use crate::board::{Board, Column};
+use crate::board::{Board, BoardSummary, Column};
 use crate::inbox::{Gathered, StatusChange};
 use crate::model::{Attachment, Card, Category, Comment, Detail, Filter, IssueType, Link, ParentRef, Side, Status, Transition, User, looks_like_key};
 use crate::{Config, adf, capture, time};
@@ -103,6 +103,12 @@ pub struct BoardIdsPage {
     pub ids: Vec<u64>,
     pub next: Option<u64>,
     pub trusted: bool,
+}
+
+struct BoardPage {
+    boards: Vec<BoardSummary>,
+    next: Option<u64>,
+    trusted: bool,
 }
 
 /// See [`Client::members`].
@@ -915,14 +921,31 @@ impl Client {
 
     /// The ids of `project`'s boards, and whether that's all of them.
     pub fn project_board_ids(&self, project: &str, go_on: &dyn Fn() -> bool) -> Result<(Vec<u64>, bool)> {
+        let (boards, complete) = self.board_summaries(Some(project), go_on)?;
+        Ok((boards.into_iter().map(|b| b.id).collect(), complete))
+    }
+
+    /// All visible boards, without requesting a separate configuration for each one.
+    pub fn board_catalog(&self, go_on: &dyn Fn() -> bool) -> Result<Vec<BoardSummary>> {
+        let (mut boards, complete) = self.board_summaries(None, go_on)?;
+        if !complete {
+            return Err(Error::Parse("A lista de boards veio incompleta.".into()));
+        }
+        let mut seen = HashSet::new();
+        boards.retain(|b| seen.insert(b.id));
+        boards.sort_by_cached_key(|b| (b.name.to_lowercase(), b.id));
+        Ok(boards)
+    }
+
+    fn board_summaries(&self, project: Option<&str>, go_on: &dyn Fn() -> bool) -> Result<(Vec<BoardSummary>, bool)> {
         let mut out = Vec::new();
         let mut start = 0u64;
         loop {
             if !go_on() {
                 return Err(Error::Invalid("leitura dos boards interrompida".into()));
             }
-            let p = self.board_ids_page(project, start)?;
-            out.extend(p.ids);
+            let p = self.boards_page(project, start)?;
+            out.extend(p.boards);
             match p.next {
                 Some(next) => start = next,
                 None => return Ok((out, p.trusted)),
@@ -933,10 +956,19 @@ impl Client {
     /// A page of the ids of `project`'s boards from `start`: where the next starts (none: they
     /// ended), and whether the end can be trusted (Jira told it, or nothing more was promised).
     pub fn board_ids_page(&self, project: &str, start: u64) -> Result<BoardIdsPage> {
+        let p = self.boards_page(Some(project), start)?;
+        Ok(BoardIdsPage { ids: p.boards.into_iter().map(|b| b.id).collect(), next: p.next, trusted: p.trusted })
+    }
+
+    fn boards_page(&self, project: Option<&str>, start: u64) -> Result<BoardPage> {
         let at = start.to_string();
-        let v = self.get("/rest/agile/1.0/board", &[("projectKeyOrId", project), ("startAt", &at), ("maxResults", "50")])?;
-        let page = v["values"].as_array().cloned().unwrap_or_default();
-        let ids = page.iter().filter_map(|b| b["id"].as_u64()).collect();
+        let mut query = vec![("startAt", at.as_str()), ("maxResults", "50")];
+        if let Some(project) = project {
+            query.push(("projectKeyOrId", project));
+        }
+        let v = self.get("/rest/agile/1.0/board", &query)?;
+        let page = v["values"].as_array().map_or(&[][..], Vec::as_slice);
+        let boards = page.iter().filter_map(|b| Some(BoardSummary { id: b["id"].as_u64()?, name: s(&b["name"]) })).collect();
         let next = start + page.len() as u64;
         let (next, trusted) = match (v["isLast"].as_bool(), v["total"].as_u64()) {
             (Some(true), _) => (None, true),
@@ -947,7 +979,7 @@ impl Client {
             _ if page.is_empty() => (None, false),
             _ => (Some(next), true),
         };
-        Ok(BoardIdsPage { ids, next, trusted })
+        Ok(BoardPage { boards, next, trusted })
     }
 
     /// Board `id` as its configuration has it now: name, columns, filter and sub-filter.
@@ -1243,6 +1275,19 @@ mod tests {
 
     fn json_response(body: Value) -> String {
         response("200 OK", "Content-Type: application/json\r\n", &body.to_string())
+    }
+
+    #[test]
+    fn board_catalog_reads_every_page_without_a_project_or_config_requests() {
+        let (client, server) = Server::start([
+            json_response(json!({ "isLast": false, "values": [{ "id": 7, "name": "Zulu" }] })),
+            json_response(json!({ "isLast": true, "values": [{ "id": 9, "name": "Alpha" }, { "id": 7, "name": "Zulu" }] })),
+        ]);
+        assert_eq!(client.board_catalog(&|| true).unwrap(), [BoardSummary { id: 9, name: "Alpha".into() }, BoardSummary { id: 7, name: "Zulu".into() }]);
+        assert_eq!(server.finish(), [
+            request("GET", "/rest/agile/1.0/board?startAt=0&maxResults=50", Value::Null),
+            request("GET", "/rest/agile/1.0/board?startAt=1&maxResults=50", Value::Null),
+        ]);
     }
 
     fn client_of(base: String) -> Client {

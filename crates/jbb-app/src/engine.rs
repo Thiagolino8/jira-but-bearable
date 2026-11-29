@@ -20,7 +20,7 @@ use crate::filters::{Edit, Saved};
 mod gather;
 pub use gather::{InboxData, Notices};
 
-use jbb_core::board::{Board, Step, next_step};
+use jbb_core::board::{Board, BoardSummary, Step, next_step};
 use jbb_core::model::{Card, Detail, Filter, Status, Transition, User};
 use jbb_core::store::Scope;
 use jbb_core::{Client, Config, FieldIds, StateDb, Store, capture, time, views};
@@ -163,6 +163,8 @@ pub enum Cmd {
     LoadFilters { slug: String, account: u64 },
     /// The boards of project `project`, for the board view's columns.
     ProjectBoards { project: String },
+    BoardCatalog,
+    BoardConfig { board: u64 },
     /// Reads the board view's preferences (`kanban::load`).
     LoadBoardPrefs,
     /// Makes a change to them on disk.
@@ -256,6 +258,8 @@ pub enum Ev {
     /// `statuses`: every status of the project (empty when they couldn't be read).
     /// `read_at`: when Jira was read for `boards` (a cached reading keeps its own time).
     ProjectBoards { project: String, boards: Result<Vec<Board>, String>, statuses: Vec<Status>, epoch: u64, read_at: std::time::Instant, complete: bool },
+    BoardCatalog(Result<Vec<BoardSummary>, String>),
+    BoardConfig { id: u64, board: Result<Option<Board>, String>, epoch: u64, read_at: std::time::Instant },
     /// A [`Cmd::TakeIfFree`] ended: whether it assigned the card.
     Taken { key: String, result: Result<bool, String> },
     /// A [`Cmd::BoardMembers`] answered: of the ids asked, those `settled` are members of filter
@@ -546,6 +550,7 @@ impl Engine {
                 q.projects.push_back(job);
             }
             Cmd::BoardMembers { .. } => q.projects.push_back(job),
+            Cmd::BoardCatalog | Cmd::BoardConfig { .. } => q.now.push_back(job),
             Cmd::Inbox { .. } => q.gather = Some(job),
             // The one it replaces never runs: the window asks again when it shows that card.
             Cmd::Prs { .. } => {
@@ -864,6 +869,8 @@ impl Engine {
             Cmd::Confirm { draft, project, .. } => Ev::Captured { draft, project, sent: capture::Sent::Unsure(error) },
             Cmd::CaptureParent { key } => Ev::CaptureParent { key, card: Err(error) },
             Cmd::ProjectBoards { project } => Ev::ProjectBoards { project, boards: Err(error), statuses: Vec::new(), epoch: self.boards_epoch(), read_at: std::time::Instant::now(), complete: false },
+            Cmd::BoardCatalog => Ev::BoardCatalog(Err(error)),
+            Cmd::BoardConfig { board: id } => Ev::BoardConfig { id, board: Err(error), epoch: self.boards_epoch(), read_at: std::time::Instant::now() },
             _ => return, // nothing waits on it
         };
         self.emit_in(id, ev);
@@ -1673,6 +1680,20 @@ impl Engine {
                     Vec::new()
                 });
                 self.emit_in(id, Ev::ProjectBoards { project, boards: read.map(|(b, ..)| b), statuses, epoch, read_at, complete });
+            }
+            Cmd::BoardCatalog => {
+                let boards = client.board_catalog(&|| self.generation() == id).map_err(|e| e.to_string());
+                self.emit_in(id, Ev::BoardCatalog(boards));
+            }
+            Cmd::BoardConfig { board } => {
+                let epoch = self.boards_epoch();
+                let read_at = std::time::Instant::now();
+                let config = match client.board(board) {
+                    Ok(config) => Ok(Some(config)),
+                    Err(jbb_core::Error::Http(403 | 404, _)) => Ok(None),
+                    Err(e) => Err(e.to_string()),
+                };
+                self.emit_in(id, Ev::BoardConfig { id: board, board: config, epoch, read_at });
             }
             Cmd::BoardMembers { board, predicate, ids, seq } => {
                 let (picked, settled) = match client.members(&predicate, &ids) {

@@ -1,6 +1,6 @@
 use super::*;
 use crate::filters::Dim;
-use crate::{engine, kanban, shell::scene_board};
+use crate::{engine, kanban, shell::scene_board, state::Menu};
 
 fn board() -> Runtime<App> {
     runtime(scene_board)
@@ -33,6 +33,63 @@ fn v_shows_the_list_as_a_board_and_back() {
     typed(&mut rt, "v");
     assert!(!rt.state.on_board());
     assert!(rt.find("list-pane").is_some());
+}
+
+#[test]
+fn the_board_picker_loads_a_board_outside_the_list_project() {
+    let mut rt = board();
+    let mut outside = rt.state.list_board().cloned().expect("the list's board");
+    outside.id = 42;
+    outside.name = "Outro projeto".into();
+
+    let (x, y) = rt.find("board-picker").expect("the board selector in the header");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(TICK);
+    assert!(rt.state.engine.waits(|c| matches!(c, engine::Cmd::BoardCatalog)));
+    rt.state.engine.emit(Ev::BoardCatalog(Ok(vec![jbb_core::board::BoardSummary { id: outside.id, name: outside.name.clone() }])));
+    rt.frame(TICK);
+
+    let (x, y) = rt.find("board-pick-42").expect("the board from the site catalog");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(TICK);
+    assert!(rt.state.engine.waits(|c| matches!(c, engine::Cmd::BoardConfig { board: 42 })));
+    assert!(rt.state.list_board().is_none(), "no project board is substituted while loading");
+
+    let epoch = rt.state.engine.boards_epoch();
+    rt.state.engine.emit(Ev::BoardConfig { id: outside.id, board: Ok(Some(outside)), epoch, read_at: std::time::Instant::now() });
+    rt.frame(TICK);
+    assert_eq!(rt.state.board_layout().board, Some((42, "Outro projeto".into())));
+
+    rt.state.open_menu(Menu::BoardColumns);
+    rt.invalidate();
+    rt.frame(TICK);
+    assert!(rt.find("board-cols-Board").is_some());
+    assert!(rt.find("board-pick-42").is_none(), "the columns menu only contains column settings");
+}
+
+#[test]
+fn a_pick_made_before_project_discovery_uses_the_project_once_known() {
+    let mut rt = board();
+    let (mut project_boards, _) = rt.state.project_boards.remove("PAG").expect("the project's boards");
+    let picked = project_boards.pop().expect("a board of the project");
+    assert!(picked.filter_id.is_none());
+    let key = rt.state.selected.as_deref().expect("a selected card");
+    let index = rt.state.cards().iter().position(|c| c.key == key).expect("the card in the list");
+    let epoch = rt.state.engine.boards_epoch();
+
+    rt.state.pick_board(picked.id);
+    assert!(rt.state.view_prefs().picked_project.is_none());
+    rt.state.engine.emit(Ev::BoardConfig { id: picked.id, board: Ok(Some(picked.clone())), epoch, read_at: std::time::Instant::now() });
+    rt.frame(TICK);
+    let layout = rt.state.board_layout();
+    assert_eq!(layout.find(index).map(|(col, _)| layout.cols[col].id.as_str()), Some("off"));
+
+    rt.state.engine.emit(Ev::ProjectBoards { project: "PAG".into(), boards: Ok(vec![picked]), statuses: Vec::new(), epoch, read_at: std::time::Instant::now(), complete: true });
+    rt.frame(TICK);
+    let layout = rt.state.board_layout();
+    assert!(layout.find(index).is_some_and(|(col, _)| layout.cols[col].id != "off"));
 }
 
 #[test]
