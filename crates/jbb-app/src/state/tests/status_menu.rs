@@ -176,3 +176,45 @@ fn escape_closes_what_is_open_first() {
     press(&mut rt, Key::Escape, Mods::default());
     assert!(!rt.state.help);
 }
+
+#[test]
+fn epic_actions_update_the_child_without_changing_the_selection() {
+    const KEY: &str = "PAG-1218";
+    let mut rt = runtime(|s| {
+        scene_demo(s);
+        let d = s.details.get_mut(TOP).unwrap();
+        d.card.kind.level = 1;
+        d.description.clear();
+        let child = d.children.iter_mut().find(|c| c.key == KEY).unwrap();
+        child.id = "1218".into();
+        s.known.insert(KEY.into(), child.clone());
+        s.known.insert(TOP.into(), d.card.clone());
+    });
+    let click = |rt: &mut Runtime<App>, element: &str| {
+        let (x, y) = rt.find(element).unwrap_or_else(|| panic!("{element} should be visible"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(TICK);
+    };
+    let trigger = format!("child-actions-{KEY}-trigger");
+    click(&mut rt, &trigger);
+    click(&mut rt, &format!("child-actions-{KEY}-item0"));
+    assert_eq!(rt.state.menu, None);
+    assert_eq!(notice(&rt), said(&format!("{KEY} copiado"), false));
+    click(&mut rt, &trigger);
+    let req = rt.state.status_req(KEY).expect("asked for the child's transitions");
+    let epic_status = shown(&rt, TOP).status;
+    let to = Status { id: "done".into(), name: "Concluído".into(), category: Category::Done };
+    deliver(&mut rt, Ev::Transitions { key: KEY.into(), req, list: Ok(vec![Transition { id: "31".into(), name: "Concluir".into(), to: to.clone() }]) });
+    click(&mut rt, "transition-31");
+    assert_eq!(shown(&rt, KEY).status, to);
+    assert_eq!(shown(&rt, TOP).status, epic_status);
+    assert_eq!(rt.state.selected.as_deref(), Some(TOP));
+
+    deliver(&mut rt, changed(KEY, Err("Transição recusada")));
+    assert_eq!(shown(&rt, KEY).status.category, Category::ToDo);
+    click(&mut rt, &trigger);
+    click(&mut rt, "take");
+    assert_eq!(shown(&rt, KEY).assignee, rt.state.me);
+    assert_eq!(rt.state.selected.as_deref(), Some(TOP));
+}

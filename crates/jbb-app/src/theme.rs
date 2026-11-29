@@ -233,6 +233,7 @@ glyph!(
     r#"<path d="M2.5 3.5H13.5L9.3 8.6V12.6L6.7 13.4V8.6Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" fill="none"/>"#
 );
 glyph!(CLOSE, "jbb-close", r#"<path d="M4.5 4.5L11.5 11.5M11.5 4.5L4.5 11.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" fill="none"/>"#);
+glyph!(MORE, "jbb-more", r#"<g fill="currentColor"><circle cx="3.5" cy="8" r="1.2"/><circle cx="8" cy="8" r="1.2"/><circle cx="12.5" cy="8" r="1.2"/></g>"#);
 glyph!(
     REFRESH,
     "jbb-refresh",

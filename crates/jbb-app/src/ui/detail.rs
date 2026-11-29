@@ -1,10 +1,10 @@
 //! The reading pane: one card, typeset for reading, with the few things you do to it in reach.
 
 use jbb_core::board::Board;
-use jbb_core::model::{Card, Category, Detail, User};
+use jbb_core::model::{Card, Category, Detail, Kind, User};
 use jbb_core::time;
 use rune::{El, ScrollSpec, Tx, col, el, icon, memo, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Markdown, MarkdownStyle, Menu, MenuItem, ScrollBar, Spinner, TextArea};
+use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Markdown, MarkdownStyle, Menu, MenuItem, Placement, ScrollBar, Spinner, TextArea};
 
 use jbb_core::inbox::{Snooze, TriageState};
 
@@ -141,55 +141,10 @@ fn head(s: &App, c: &Card, d: Option<&Detail>, l: &Look, layer: &mut Vec<El>) ->
         .child(theme::status_mark(l, c.status.category, 13.0))
         .child(text(c.status.name.clone()).font(k.ty.small_medium).color(k.c.text_base))
         .child(icon(&theme::CHEVRON_DOWN, 12.0).color(k.c.icon_faint));
-    let mut status_menu = Menu::new("status-menu").trigger(status_trigger).open(s.menu == Some(Open::Status)).on_close(|s: &mut App| s.menu = None).label("Mover para");
-    let req = s.status_req(&c.key);
-    let mut choices = false; // anything drawn to choose (see `App::drawn_offer`)
-    match s.transitions.get(&c.key) {
-        Some(ts) if ts.is_empty() => status_menu = status_menu.item(MenuItem::new("Nenhuma transição disponível").disabled(true)),
-        Some(ts) => {
-            choices = true;
-            for t in ts {
-                let (tr, tr_key) = (t.clone(), c.key.clone());
-                let label = if t.name == t.to.name { t.name.clone() } else { format!("{} → {}", t.name, t.to.name) };
-                status_menu = status_menu.item(MenuItem::new(label).lead(theme::status_mark(l, t.to.category, 13.0)).on_select(move |s: &mut App| {
-                    // Meant for this card as it was when asked: nothing if that changed.
-                    if s.offer_holds(&tr_key, req) {
-                        s.transition(&tr);
-                    }
-                }));
-            }
-        }
-        None if s.advancing.contains(&c.key) => status_menu = status_menu.item(MenuItem::new("Aguardando o avanço terminar…").disabled(true)),
-        None if s.unconfirmed(&c.key) => status_menu = status_menu.item(MenuItem::new("Não deu para confirmar onde o card está. Feche e tecle R para tentar de novo.").disabled(true)),
-        None if s.status_waits(&c.key) => status_menu = status_menu.item(MenuItem::new("Aguardando o Jira confirmar onde o card está…").disabled(true)),
-        None => status_menu = status_menu.item(MenuItem::new("Carregando transições…").disabled(true)),
-    }
-    // Later columns of each board that shows the card: reached through as many transitions as
-    // it takes. Columns with no status can't be reached and aren't offered.
-    let boards = s.boards.get(&c.key).map(Vec::as_slice).unwrap_or_default();
-    for (b, name) in boards.iter().zip(board_labels(boards)) {
-        let later = b.later_columns(&c.status.id);
-        if later.is_empty() {
-            continue;
-        }
-        choices = true;
-        status_menu = status_menu.separator().group_label(format!("Avançar até · {name}"));
-        for (i, col) in later {
-            let (key, board, column) = (c.key.clone(), b.clone(), col.name.clone());
-            status_menu = status_menu.item(
-                MenuItem::new(col.name.clone())
-                    .key(format!("advance-{}-{i}", b.id))
-                    .a11y_label(format!("Avançar {} até {} no board {name}, passo a passo", c.key, col.name))
-                    .on_select(move |s: &mut App| {
-                        if s.offer_holds(&key, req) {
-                            s.advance(&key, board.clone(), column.clone());
-                        }
-                    }),
-            );
-        }
-    }
-    if choices && s.menu == Some(Open::Status) {
-        s.drawing_offer.set(req);
+    let status_open = s.menu == Some(Open::Status);
+    let mut status_menu = Menu::new("status-menu").trigger(status_trigger).open(status_open).on_close(|s: &mut App| s.menu = None).label("Mover para");
+    if status_open {
+        status_menu = status_items(status_menu, s, c, false, l);
     }
     let status = status_menu.build(k, layer);
 
@@ -247,6 +202,55 @@ fn head(s: &App, c: &Card, d: Option<&Detail>, l: &Look, layer: &mut Vec<El>) ->
     let stamp = text(format!("{reporter}atualizado {}", crate::ui::list::ago(c.updated()))).font(k.ty.small).color(k.c.text_faint);
     let triage = triage_bar(s, c, l, layer);
     col().key("head").w_full().gap(12.0).child(crumbs).child(title).children(triage).child(props).child(stamp)
+}
+
+fn status_items(mut status_menu: Menu, s: &App, c: &Card, failed: bool, l: &Look) -> Menu {
+    let req = s.status_req(&c.key);
+    let mut choices = false; // anything drawn to choose (see `App::drawn_offer`)
+    match s.transitions.get(&c.key) {
+        Some(ts) if ts.is_empty() => status_menu = status_menu.item(MenuItem::new("Nenhuma transição disponível").disabled(true)),
+        Some(ts) => {
+            choices = true;
+            for t in ts {
+                let (tr, tr_key) = (t.clone(), c.key.clone());
+                let label = if t.name == t.to.name { t.name.clone() } else { format!("{} → {}", t.name, t.to.name) };
+                status_menu = status_menu.item(MenuItem::new(label).key(format!("transition-{}", t.id)).lead(theme::status_mark(l, t.to.category, 13.0)).on_select(move |s: &mut App| s.transition_from_menu(&tr_key, req, &tr)));
+            }
+        }
+        None if s.advancing.contains(&c.key) => status_menu = status_menu.item(MenuItem::new("Aguardando o avanço terminar…").disabled(true)),
+        None if s.unconfirmed(&c.key) => status_menu = status_menu.item(MenuItem::new("Não deu para confirmar onde o card está. Feche e tecle R para tentar de novo.").disabled(true)),
+        None if s.status_waits(&c.key) => status_menu = status_menu.item(MenuItem::new("Aguardando o Jira confirmar onde o card está…").disabled(true)),
+        None if failed => status_menu = status_menu.item(MenuItem::new("Não deu para carregar as transições").disabled(true)),
+        None => status_menu = status_menu.item(MenuItem::new("Carregando transições…").disabled(true)),
+    }
+    // Later columns of each board that shows the card: reached through as many transitions as
+    // it takes. Columns with no status can't be reached and aren't offered.
+    let boards = s.boards.get(&c.key).map(Vec::as_slice).unwrap_or_default();
+    for (b, name) in boards.iter().zip(board_labels(boards)) {
+        let later = b.later_columns(&c.status.id);
+        if later.is_empty() {
+            continue;
+        }
+        choices = true;
+        status_menu = status_menu.separator().group_label(format!("Avançar até · {name}"));
+        for (i, col) in later {
+            let (key, board, column) = (c.key.clone(), b.clone(), col.name.clone());
+            status_menu = status_menu.item(
+                MenuItem::new(col.name.clone())
+                    .key(format!("advance-{}-{i}", b.id))
+                    .a11y_label(format!("Avançar {} até {} no board {name}, passo a passo", c.key, col.name))
+                    .on_select(move |s: &mut App| {
+                        if s.offer_holds(&key, req) {
+                            s.advance(&key, board.clone(), column.clone());
+                        }
+                    }),
+            );
+        }
+    }
+    if choices {
+        s.drawing_offer.set(req);
+    }
+    status_menu
 }
 
 /// How each board reads in the status menu, never twice the same: a board whose name reads like
@@ -352,6 +356,62 @@ fn mini((key, id): (&str, &str), summary: &str, (category, status): (Category, O
         .children(assignee.map(|u| theme::avatar(l, &u.account_id, &u.name, 18.0)))
 }
 
+fn child_actions(s: &App, c: &Card, id: &str, l: &Look, layer: &mut Vec<El>) -> El {
+    let k = &l.k;
+    let label = format!("Ações de {}", c.key);
+    let (key, issue) = (c.key.clone(), id.to_owned());
+    let trigger = IconButton::new(&theme::MORE)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Regular)
+        .help(label.clone())
+        .on_press(move |s: &mut App| s.open_child_actions(&key, &issue))
+        .build(k);
+    let mut menu = Menu::new(format!("child-actions-{}", c.key)).trigger(trigger).label(label).placement(Placement::BottomEnd);
+    let Some(Open::ChildActions { key, id: issue, status_failed }) = &s.menu else { return menu.build(k, layer) };
+    if key != &c.key || issue != id {
+        return menu.build(k, layer);
+    }
+    menu = menu.open(true).on_close(|s: &mut App| s.menu = None);
+    for (label, glyph, link) in [("Copiar chave", &theme::COPY, false), ("Copiar link", &theme::LINK, true)] {
+        let (key, issue) = (key.clone(), issue.clone());
+        menu = menu.item(MenuItem::new(label).lead(icon(glyph, 14.0)).on_select_tx(move |s: &mut App, tx| {
+            if s.child_actions_hold(&key, &issue) {
+                s.menu = None;
+                s.copy_key_of(&key, link, tx);
+            }
+        }));
+    }
+    let (web_key, web_issue) = (key.clone(), issue.clone());
+    menu = menu.item(MenuItem::new("Abrir no Jira").lead(icon(&theme::EXTERNAL, 14.0)).on_select_tx(move |s: &mut App, tx| {
+        if s.child_actions_hold(&web_key, &web_issue) {
+            s.menu = None;
+            s.open_in_browser_for(&web_key, tx);
+        }
+    }));
+    if !id.is_empty() && s.card(key).is_some_and(|card| card.id == id) {
+        let can_take = s.me.as_ref().is_some_and(|me| c.assignee.as_ref().is_none_or(|a| a.account_id != me.account_id));
+        if can_take || c.assignee.is_some() {
+            menu = menu.separator();
+        }
+        if can_take {
+            let (key, issue) = (key.clone(), issue.clone());
+            menu = menu.item(MenuItem::new("Pegar para mim").key("take").on_select(move |s: &mut App| {
+                if let Some(me) = s.me.clone() {
+                    s.assign_child(&key, &issue, Some(me));
+                }
+            }));
+        }
+        if c.assignee.is_some() {
+            let (key, issue) = (key.clone(), issue.clone());
+            menu = menu.item(MenuItem::new("Remover responsável").key("unassign").on_select(move |s: &mut App| s.assign_child(&key, &issue, None)));
+        }
+        menu = status_items(menu.separator().group_label("Mover para"), s, c, *status_failed, l);
+    } else {
+        menu = menu.separator().item(MenuItem::new("Abra o card para acessar as opções de edição").disabled(true));
+    }
+    menu.build(k, layer)
+}
+
 fn reading(s: &App, d: &Detail, l: &Look, layer: &mut Vec<El>) -> El {
     let k = &l.k;
     // The header shows the newest version of the card; the body is as of `d.card`.
@@ -379,7 +439,16 @@ fn reading(s: &App, d: &Detail, l: &Look, layer: &mut Vec<El>) -> El {
         if d.children_partial {
             body = body.child(text("Não deu para ler os filhos agora; a lista pode estar incompleta.").font(k.ty.small).color(k.c.text_faint).wrap());
         }
-        page = page.child(section(l, "sec-children", "Filhos", Some(total))).child(body.child(col().w_full().children(children.iter().map(|x| mini((&x.key, &x.id), &x.summary, (x.status.category, Some(&x.status.name)), None, x.assignee.as_ref(), l)))));
+        let epic = c.kind.kind() == Kind::Epic;
+        let rows = children.into_iter().zip(&d.children).map(|(x, original)| {
+            let link = mini((&x.key, &x.id), &x.summary, (x.status.category, Some(&x.status.name)), None, x.assignee.as_ref(), l);
+            if epic {
+                row().key(format!("epic-child-{}", x.key)).w_full().center_y().gap(4.0).child(link.grow(1.0).shrink().min_w(0.0)).child(child_actions(s, x, &original.id, l, layer))
+            } else {
+                link
+            }
+        });
+        page = page.child(section(l, "sec-children", "Filhos", Some(total))).child(body.child(col().w_full().children(rows)));
     }
     if !d.links.is_empty() {
         page = page.child(section(l, "sec-links", "Vínculos", Some(d.links.len())));

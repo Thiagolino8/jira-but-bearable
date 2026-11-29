@@ -155,10 +155,11 @@ impl Action {
 
 pub const ACTIONS: [Action; 4] = [Action::Refresh, Action::ToggleTheme, Action::Help, Action::SignOut];
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Menu {
     Status,
     Assignee,
+    ChildActions { key: String, id: String, status_failed: bool },
     Filter,
     /// Until when to snooze the selected card of the inbox.
     Snooze,
@@ -865,7 +866,7 @@ impl App {
         if !same {
             self.inbox_left();
         }
-        self.menu = self.menu.filter(|m| same && *m == Menu::Filter);
+        self.menu = self.menu.take().filter(|m| same && *m == Menu::Filter);
         match v.kind {
             ViewKind::Seen => {
                 let seen = self.seen.clone();
@@ -1011,7 +1012,7 @@ impl App {
         self.reopening = None; // another card chosen since: a late answer selects nothing
         if self.selected.as_deref() != Some(key) {
             // The card's menus go with it; the list's filter stays open.
-            self.menu = self.menu.filter(|m| *m == Menu::Filter);
+            self.menu = self.menu.take().filter(|m| *m == Menu::Filter);
             // Each issue keeps its own unsent comment; the same one under another key (an alias)
             // keeps the editor as it is.
             let slot = match self.draft_slot(key) {
@@ -1176,7 +1177,7 @@ impl App {
 
     /// Whether the open status menu of `key` waits on a failed refetch.
     fn still_unconfirmed(&self, key: &str) -> bool {
-        self.menu == Some(Menu::Status) && self.selected.as_deref() == Some(key) && self.unconfirmed(key)
+        self.status_menu_key() == Some(key) && self.unconfirmed(key)
     }
 
     /// What to tell screen readers now (see `tell_unconfirmed`): only if that menu still waits
@@ -1206,28 +1207,76 @@ impl App {
     pub fn open_status_menu(&mut self) {
         let Some(key) = self.selected.clone() else { return };
         self.menu = Some(Menu::Status);
-        let req = self.next_status_req(&key);
+        self.request_status_menu(&key);
+    }
+
+    fn has_epic_child(&self, key: &str, id: &str) -> bool {
+        self.selected.as_deref().and_then(|parent| self.details.get(parent)).is_some_and(|d| {
+            let epic = self.card(&d.card.key).unwrap_or(&d.card);
+            epic.same_issue(&d.card) && epic.kind.kind() == jbb_core::model::Kind::Epic && d.children.iter().any(|c| c.key == key && c.id == id)
+        })
+    }
+
+    pub fn open_child_actions(&mut self, key: &str, id: &str) {
+        if self.drops_keys(self.now) || !self.has_epic_child(key, id) {
+            return;
+        }
+        self.menu = Some(Menu::ChildActions { key: key.to_owned(), id: id.to_owned(), status_failed: false });
+        if self.status_menu_key() == Some(key) {
+            self.request_status_menu(key);
+            if self.unconfirmed(key) {
+                self.tell_unconfirmed(key);
+            }
+        } else {
+            self.status_asked.remove(key);
+        }
+    }
+
+    pub fn child_actions_hold(&self, key: &str, id: &str) -> bool {
+        matches!(&self.menu, Some(Menu::ChildActions { key: open, id: issue, .. }) if open == key && issue == id) && self.has_epic_child(key, id)
+    }
+
+    fn status_menu_key(&self) -> Option<&str> {
+        match self.menu.as_ref()? {
+            Menu::Status => self.selected.as_deref(),
+            Menu::ChildActions { key, id, .. } if !id.is_empty() && self.child_actions_hold(key, id) && self.card(key).is_some_and(|c| c.id == *id) => Some(key),
+            _ => None,
+        }
+    }
+
+    fn request_status_menu(&mut self, key: &str) {
+        let issue = match &mut self.menu {
+            Some(Menu::ChildActions { id, status_failed, .. }) => {
+                *status_failed = false;
+                id.clone()
+            }
+            _ => String::new(),
+        };
+        let req = self.next_status_req(key);
         // What was offered before may be about another status: offered again only when asked.
-        self.transitions.remove(&key);
-        self.boards.remove(&key);
-        self.status_asked.insert(key.clone(), self.card(&key).map(|c| c.status.id.clone()).unwrap_or_default());
-        if self.status_waits(&key) {
+        self.transitions.remove(key);
+        self.boards.remove(key);
+        self.status_asked.insert(key.to_owned(), self.card(key).map(|c| c.status.id.clone()).unwrap_or_default());
+        if self.status_waits(key) {
             return;
         }
         // Transitions first: they're what the menu is mostly for.
-        self.engine.send(Cmd::Transitions { key: key.clone(), req, issue: String::new() });
-        if let Some(c) = self.card(&key) {
-            self.engine.send(Cmd::Columns { key: key.clone(), project: c.project_key.clone(), status: c.status.id.clone(), req });
+        self.engine.send(Cmd::Transitions { key: key.to_owned(), req, issue });
+        if let Some(c) = self.card(key) {
+            self.engine.send(Cmd::Columns { key: key.to_owned(), project: c.project_key.clone(), status: c.status.id.clone(), req });
         }
     }
 
     /// An open status menu whose card now shows another status than the one it asked about
     /// asks again (someone moved the card, a list refresh showed it): nothing stale is offered.
     pub fn recheck_status_menu(&mut self) {
-        if self.menu != Some(Menu::Status) {
+        if let Some(Menu::ChildActions { key, id, .. }) = &self.menu
+            && !self.has_epic_child(key, id)
+        {
+            self.menu = None;
             return;
         }
-        let Some(key) = self.selected.clone() else { return };
+        let Some(key) = self.status_menu_key().map(str::to_owned) else { return };
         self.settle_status_menu(&key, false);
     }
 
@@ -1244,14 +1293,14 @@ impl App {
                 self.toast(format!("{key} mudou de status. Abra o menu de novo para ver as opções atuais."), true);
             }
         } else if moved || ask {
-            self.open_status_menu();
+            self.request_status_menu(key);
         }
     }
 
     /// Whether the open status menu of `key`, as last drawn, showed anything to choose for its
     /// current request (answers taken since aren't on screen yet; see `drawn_offer`).
     fn offers(&self, key: &str) -> bool {
-        self.menu == Some(Menu::Status) && self.status_req(key).is_some_and(|r| self.drawn_offer.get() == Some(r))
+        self.status_menu_key() == Some(key) && self.status_req(key).is_some_and(|r| self.drawn_offer.get() == Some(r))
     }
 
     /// A frame was drawn on screen: what its view offered is what the person sees.
@@ -1278,10 +1327,20 @@ impl App {
     }
 
     /// Whether an option of the status menu, built for `key` under request `req`, still stands:
-    /// the same card selected, the menu open, nothing asked again since (a click queued before
+    /// the same card's menu open, nothing asked again since (a click queued before
     /// the card moved or another card got selected does nothing).
     pub fn offer_holds(&self, key: &str, req: Option<u64>) -> bool {
-        self.selected.as_deref() == Some(key) && self.menu == Some(Menu::Status) && req.is_some() && self.status_req(key) == req
+        self.status_menu_key() == Some(key) && req.is_some() && self.status_req(key) == req && self.card(key).is_some_and(|c| self.status_asked.get(key) == Some(&c.status.id))
+    }
+
+    pub fn transition_from_menu(&mut self, key: &str, req: Option<u64>, transition: &Transition) {
+        if self.offer_holds(key, req) {
+            if self.menu == Some(Menu::Status) {
+                self.transition(transition);
+            } else if let Some(child) = self.card(key).cloned() {
+                self.transition_of(key, transition, Some(&child));
+            }
+        }
     }
 
     fn next_status_req(&mut self, key: &str) -> u64 {
@@ -1375,7 +1434,14 @@ impl App {
 
     pub fn assign_of(&mut self, key: &str, to: Option<User>) {
         let Some(key) = self.change_card_of(key, Field::Assignee(to.clone())) else { return };
-        self.engine.send(Cmd::Assign { key, to });
+        let issue = self.pending[&key].shown.id.clone();
+        self.engine.send(Cmd::Assign { key, issue, to });
+    }
+
+    pub fn assign_child(&mut self, key: &str, id: &str, to: Option<User>) {
+        if self.child_actions_hold(key, id) && self.status_menu_key() == Some(key) {
+            self.assign_of(key, to);
+        }
     }
 
     pub fn take_it(&mut self) {
@@ -1397,8 +1463,12 @@ impl App {
 
     pub fn copy_key(&mut self, link: bool, tx: &mut Tx) {
         let Some(key) = self.selected.clone() else { return };
-        let text = if link { self.cfg.as_ref().map_or(key.clone(), |c| c.browse_url(&key)) } else { key.clone() };
-        tx.copy(text.clone());
+        self.copy_key_of(&key, link, tx);
+    }
+
+    pub fn copy_key_of(&mut self, key: &str, link: bool, tx: &mut Tx) {
+        let text = if link { self.cfg.as_ref().map_or_else(|| key.to_owned(), |c| c.browse_url(key)) } else { key.to_owned() };
+        tx.copy(text);
         self.toast(if link { "Link copiado".into() } else { format!("{key} copiado") }, false);
     }
 
@@ -1431,8 +1501,15 @@ impl App {
     }
 
     pub fn open_in_browser(&mut self, tx: &mut Tx) {
-        let (Some(key), Some(cfg)) = (self.selected.as_ref(), self.cfg.as_ref()) else { return };
-        let _ = tx.open_url(&cfg.browse_url(key));
+        if let Some(key) = self.selected.as_deref() {
+            self.open_in_browser_for(key, tx);
+        }
+    }
+
+    pub fn open_in_browser_for(&self, key: &str, tx: &mut Tx) {
+        if let Some(cfg) = &self.cfg {
+            let _ = tx.open_url(&cfg.browse_url(key));
+        }
     }
 
     /// Says a write of ours was lost (filters, openings): shown over any other failure (which
@@ -2421,7 +2498,7 @@ impl App {
                         let _ = self.take_newer(Ok(card.into_iter().collect()), Source::Cache);
                         // The truth after a change (whichever body was kept): a status menu open
                         // on the card asks again about where it is now.
-                        if settles.is_some() && selected && self.menu == Some(Menu::Status) {
+                        if settles.is_some() && self.status_menu_key() == Some(key.as_str()) {
                             self.settle_status_menu(&key, true);
                         }
                         if let Some(issue) = reopened {
@@ -2451,7 +2528,7 @@ impl App {
                             self.refetch_failed.insert(key.clone());
                             self.refetches_failed.insert((key.clone(), id));
                         }
-                        if matches!(need, Need::Refetch(_)) && self.selected.as_ref() == Some(&key) && self.menu == Some(Menu::Status) {
+                        if matches!(need, Need::Refetch(_)) && self.status_menu_key() == Some(key.as_str()) {
                             self.settle_status_menu(&key, true);
                             // Its wait just came to rest on a failed refetch: told, once.
                             if !was && self.unconfirmed(&key) {
@@ -2474,9 +2551,12 @@ impl App {
                 }
                 Err(e) => {
                     self.moves_failed(&key);
-                    // Only the status menu of that card waits on them; any other menu stays.
-                    if self.menu == Some(Menu::Status) && self.selected.as_deref() == Some(key.as_str()) {
-                        self.menu = None;
+                    if self.status_menu_key() == Some(key.as_str()) {
+                        if let Some(Menu::ChildActions { status_failed, .. }) = &mut self.menu {
+                            *status_failed = true;
+                        } else {
+                            self.menu = None;
+                        }
                     }
                     self.toast(e, true);
                 }
@@ -2493,7 +2573,7 @@ impl App {
                     // menu still waits on them.
                     Some(project) => {
                         self.boards.remove(&key);
-                        if self.menu == Some(Menu::Status) && self.selected.as_deref() == Some(key.as_str()) {
+                        if self.status_menu_key() == Some(key.as_str()) {
                             self.engine.send(Cmd::Columns { key, project, status, req });
                         }
                     }
@@ -2568,7 +2648,7 @@ impl App {
                     // emptied under the keyboard (focus would fall to a neighbouring option). One
                     // reopened during a walk shows none: it waits, and asks once the refetch below
                     // shows where the card is (see `Ev::Detail`).
-                    if self.menu == Some(Menu::Status) && self.selected.as_deref() == Some(key.as_str()) && self.offers(&key) {
+                    if self.offers(&key) {
                         self.menu = None;
                     }
                     self.forget_status(&key);
