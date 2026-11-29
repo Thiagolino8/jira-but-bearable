@@ -108,7 +108,7 @@ pub enum Cmd {
     /// key named then (either empty: unknown).
     Advance { key: String, board: Box<Board>, column: String, from: String, issue: String },
     Comment { key: String, body: String },
-    Assign { key: String, to: Option<User> },
+    Assign { key: String, issue: String, to: Option<User> },
     /// Assigns card `key` to `me` if it is still issue `issue` (empty: not known), "in progress"
     /// and nobody's, as Jira has it now (the board's "take on start"). Answers with an
     /// [`Ev::Taken`].
@@ -1703,8 +1703,9 @@ impl Engine {
                 let result = self.write(id, || client.add_comment(&key, &body).map(drop).map_err(|e| e.to_string()));
                 self.emit_in(id, Ev::Changed { key: key.clone(), change: Change::Comment, what: format!("Comentário enviado em {key}"), result });
             }
-            Cmd::Assign { key, to } => {
-                let result = self.write(id, || client.assign(&key, to.as_ref().map(|u| u.account_id.as_str())).map_err(|e| e.to_string()));
+            Cmd::Assign { key, issue, to } => {
+                let target = if issue.is_empty() { &key } else { &issue };
+                let result = self.write(id, || client.assign(target, to.as_ref().map(|u| u.account_id.as_str())).map_err(|e| e.to_string()));
                 let who = to.map_or_else(|| "ninguém".to_owned(), |u| u.name);
                 self.emit_in(id, Ev::Changed { key: key.clone(), change: Change::Card, what: format!("{key} atribuído a {who}"), result });
             }

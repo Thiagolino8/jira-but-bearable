@@ -791,7 +791,7 @@ impl App {
         }
         let Some(ts) = self.known_moves(key) else { return };
         let into: Vec<Transition> = ts.iter().filter(|t| m.col.holds(&t.to)).cloned().collect();
-        let menu = self.menu;
+        let menu = self.menu.take();
         match into.as_slice() {
             [t] => {
                 self.moving.remove(key);
@@ -895,7 +895,6 @@ impl App {
     /// "in progress" with nobody on it becomes mine, as Jira has it then (its workflow may have
     /// given it someone on the way). Another card's menu stays as it is.
     pub(super) fn move_landed(&mut self, key: &str, ok: bool) {
-        let menu = self.menu;
         if let Some(m) = self.moving.get(key).filter(|m| m.walking).cloned() {
             self.moving.remove(key);
             if !ok {
@@ -914,7 +913,6 @@ impl App {
             self.taking.insert(key.to_owned());
             self.engine.send(Cmd::TakeIfFree { key: key.to_owned(), issue, me: Box::new(me) });
         }
-        self.menu = menu;
     }
 
     /// A [`Cmd::TakeIfFree`] of card `key` ended: if it assigned the card to me (or failed),
@@ -1058,6 +1056,9 @@ impl App {
     pub fn close_board_detail(&mut self, tx: &mut Tx) {
         self.board_detail = false;
         self.board_covered.set(false);
+        if matches!(self.menu, Some(Menu::ChildActions { .. })) {
+            self.menu = None;
+        }
         if let Some(key) = self.selected.clone() {
             self.board_select(&key, true, tx);
         }
