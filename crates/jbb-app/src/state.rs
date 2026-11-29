@@ -24,6 +24,8 @@ pub use inbox::{Inbox, VIEW as INBOX};
 const DETAILS_KEPT: usize = 400;
 /// How many cards of a freshly loaded list get their detail fetched ahead of a click.
 const PREFETCH: usize = 25;
+/// Smaller batches use direct scans, as single-card edits do.
+const INDEX_BATCH_MIN: usize = 8;
 
 pub struct SignIn {
     pub site: TextEdit,
@@ -1578,6 +1580,11 @@ impl App {
                 *c = card.clone();
             }
         }
+        self.spread_seen(card);
+        moved
+    }
+
+    fn spread_seen(&mut self, card: &Card) {
         // "Abertos aqui" by issue: a card moved to another key takes its opening along; another
         // issue that took a key opened here replaces nothing.
         if let Some(c) = self.seen.iter_mut().find(|c| c.same_issue(card)) {
@@ -1602,7 +1609,99 @@ impl App {
             }
             *c = card.clone();
         }
-        moved
+    }
+
+    /// Unique, identified updates can share one pass over the lists. A row without an id takes
+    /// the first update under its key. After that it has the update's id and won't match again.
+    fn spread_distinct<'a>(
+        &mut self,
+        updates: impl Clone + ExactSizeIterator<Item = &'a Card>,
+        replacing: Option<(&str, &[Card])>,
+    ) -> Option<bool> {
+        let mut ids = HashMap::with_capacity(updates.len());
+        for card in updates.clone() {
+            if card.id.is_empty() || ids.insert(card.id.as_str(), card).is_some() {
+                return None;
+            }
+        }
+        if let Some(key) = self.selected.as_deref() {
+            // Selection follows a move before that update touches the lists. If any copy under
+            // the selected key could make it follow, keep the per-card order. A copy arriving
+            // at this key during propagation can't move again: each id occurs only once.
+            let moves = |c: &Card| c.key == key && ids.get(c.id.as_str()).is_some_and(|new| new.key != key);
+            if self.card(key).is_some_and(moves)
+                || self.lists.values().any(|l| l.cards.iter().any(moves))
+                || self.seen.iter().any(moves)
+                || replacing.is_some_and(|(_, cards)| cards.iter().any(moves))
+            {
+                return None;
+            }
+        }
+        let mut moved = false;
+        let mut keys = None;
+        let mut replacement = |c: &Card| {
+            if c.id.is_empty() {
+                keys.get_or_insert_with(|| {
+                    let mut keys = HashMap::with_capacity(updates.len());
+                    for card in updates.clone() {
+                        keys.entry(card.key.as_str()).or_insert(card);
+                    }
+                    keys
+                })
+                .get(c.key.as_str())
+                .copied()
+            } else {
+                ids.get(c.id.as_str()).copied()
+            }
+        };
+        // The incoming list is installed after this pass. Only borrow its updates if they
+        // already match the copies it will install, including any duplicates in the answer.
+        if replacing.is_some_and(|(_, cards)| {
+            cards.iter().any(|c| replacement(c).is_some_and(|new| !std::ptr::eq(new, c) && new != c))
+        }) {
+            return None;
+        }
+        // With selection fixed, the list writes are independent of the inbox and editor.
+        for (id, list) in &mut self.lists {
+            if replacing.is_some_and(|(replaced, _)| replaced == id) {
+                continue;
+            }
+            for c in &mut list.cards {
+                if let Some(new) = replacement(c).filter(|&new| new != c) {
+                    moved |= id == &self.current;
+                    c.clone_from(new);
+                }
+            }
+        }
+        for card in updates {
+            self.inbox_touched(card);
+            self.spread_seen(card);
+        }
+        Some(moved)
+    }
+
+    fn spread_all<'a, T>(&mut self, fresh: &'a [T], card: impl Copy + Fn(&'a T) -> &'a Card) -> bool {
+        if fresh.len() < INDEX_BATCH_MIN {
+            return fresh.iter().map(card).fold(false, |moved, c| self.spread(c) | moved);
+        }
+        if let Some(moved) = self.spread_distinct(fresh.iter().map(card), None) {
+            return moved;
+        }
+        // Keep an exceptional update in order without returning the entire batch to scans.
+        let (earlier, later) = fresh.split_at(fresh.len() / 2);
+        self.spread_all(earlier, card) | self.spread_all(later, card)
+    }
+
+    fn replace_list(&mut self, id: &str, cards: Vec<Card>, fresh: &[usize]) -> bool {
+        if fresh.len() >= INDEX_BATCH_MIN
+            && let Some(moved) = self.spread_distinct(fresh.iter().map(|&i| &cards[i]), Some((id, &cards)))
+        {
+            self.lists.get_mut(id).expect("list being refreshed").cards = cards;
+            return moved;
+        }
+        let updates: Vec<_> = fresh.iter().map(|&i| cards[i].clone()).collect();
+        self.lists.get_mut(id).expect("list being refreshed").cards = cards;
+        self.spread_all(&updates, |c| c)
     }
 
     /// `key` opened in this session before the window had its card.
@@ -1667,9 +1766,9 @@ impl App {
     /// newest version, with a change of ours on top until it's settled — and whether that differs
     /// from what the other places showing the card have (a newer version, or our change settled).
     /// `settles`: the change whose refetch read this card, after Jira accepted it: the truth.
-    fn settle(&mut self, card: Card, settles: Option<u64>, from: Source) -> (Card, bool) {
+    fn settle(&mut self, card: Card, settles: Option<u64>, from: Source, stable_key: bool) -> (Card, bool) {
         let (key, id) = (card.key.clone(), card.id.clone());
-        let out = self.settle_card(card, settles, from);
+        let out = self.settle_card(card, settles, from, stable_key);
         // Any reading may be the first to tell which issue a card opened before the window had it
         // is (a list, before its detail — which may never come): its opening is recorded then.
         if !id.is_empty() && out.0.id == id && self.awaited.contains(&key) {
@@ -1680,7 +1779,7 @@ impl App {
     }
 
     /// [`Self::settle`], but for the opening a reading may complete.
-    fn settle_card(&mut self, mut card: Card, settles: Option<u64>, from: Source) -> (Card, bool) {
+    fn settle_card(&mut self, mut card: Card, settles: Option<u64>, from: Source, stable_key: bool) -> (Card, bool) {
         // Any reading may be the first to tell the selected card's id (a list, before its detail):
         // its comments kept apart by id join the editor then.
         if self.selected.as_ref() == Some(&card.key) && !card.id.is_empty() {
@@ -1694,7 +1793,7 @@ impl App {
         // old one goes, and the places still showing it there take this one (found by id even
         // when another issue has the old key by now).
         let mut moved = false;
-        if !card.id.is_empty() {
+        if !stable_key && !card.id.is_empty() {
             // A late reading from before the issue moved (a newer version is known under its new
             // key): the newer one stands, and the old key goes nowhere.
             if let Some(newer) = self.known.values().find(|c| c.id == card.id && c.key != card.key && c.updated_ms > card.updated_ms) {
@@ -1720,8 +1819,9 @@ impl App {
                 let filled = k.fill_ids(&card);
                 (k.clone(), filled || moved)
             }
+            Some(k) if k.updated_ms == card.updated_ms && *k == card => (card, moved),
             had => {
-                let advanced = moved || had.is_some_and(|k| k.updated_ms < card.updated_ms || (k.updated_ms == card.updated_ms && *k != card));
+                let advanced = moved || had.is_some();
                 self.known.insert(card.key.clone(), card.clone());
                 (card, advanced)
             }
@@ -1780,7 +1880,7 @@ impl App {
                 d.children_from(have);
             }
         }
-        let (card, advanced) = self.settle(d.card.clone(), settles, from);
+        let (card, advanced) = self.settle(d.card.clone(), settles, from, false);
         if older {
             if advanced {
                 self.put_card(&card);
@@ -1802,15 +1902,17 @@ impl App {
     }
 
     /// Settles a list's answer: the cards to show, and those every other place must now show.
-    fn settle_all(&mut self, cards: Result<Vec<Card>, String>, from: Source) -> (Result<Vec<Card>, String>, Vec<Card>) {
+    fn settle_all(&mut self, cards: Result<Vec<Card>, String>, from: Source) -> (Result<Vec<Card>, String>, Vec<usize>) {
         let mut fresh = Vec::new();
         let cards = cards.map(|cards| {
+            let stable = self.stable_keys(&cards);
             cards
                 .into_iter()
-                .map(|c| {
-                    let (shown, advanced) = self.settle(c, None, from);
+                .enumerate()
+                .map(|(i, c)| {
+                    let (shown, advanced) = self.settle(c, None, from, stable.get(i) == Some(&true));
                     if advanced {
-                        fresh.push(shown.clone());
+                        fresh.push(i);
                     }
                     shown
                 })
@@ -1819,13 +1921,37 @@ impl App {
         (cards, fresh)
     }
 
+    /// Prove which ids stay under a single key throughout settling. Lists and seen don't change
+    /// in this phase, and known can only get an id from the batch or from the same key.
+    fn stable_keys(&self, cards: &[Card]) -> Vec<bool> {
+        if cards.len() < INDEX_BATCH_MIN {
+            return Vec::new();
+        }
+        let mut keys = HashMap::with_capacity(cards.len());
+        for c in cards.iter().filter(|c| !c.id.is_empty()) {
+            let key = keys.entry(c.id.as_str()).or_insert(Some(c.key.as_str()));
+            if *key != Some(c.key.as_str()) {
+                *key = None;
+            }
+        }
+        for c in self.known.values().chain(&self.seen).chain(self.lists.values().flat_map(|l| &l.cards)) {
+            if let Some(key) = keys.get_mut(c.id.as_str())
+                && *key != Some(c.key.as_str())
+            {
+                *key = None;
+            }
+        }
+        cards.iter().map(|c| keys.get(c.id.as_str()) == Some(&Some(c.key.as_str()))).collect()
+    }
+
     /// Full readings of cards outside a list: the newer versions go everywhere.
     fn take_newer(&mut self, cards: Result<Vec<Card>, String>, from: Source) -> Result<Vec<Card>, String> {
         let (cards, fresh) = self.settle_all(cards, from);
-        if fresh.iter().fold(false, |moved, c| self.spread(c) | moved) {
+        let Ok(cards) = cards else { return cards };
+        if self.spread_all(&fresh, |&i| &cards[i]) {
             self.rebuild_rows();
         }
-        cards
+        Ok(cards)
     }
 
     /// Forgets everything that belonged to the signed-in account.
@@ -1955,7 +2081,7 @@ impl App {
                         let cards = cards
                             .into_iter()
                             .map(|c| {
-                                let (c, advanced) = self.settle(c, None, Source::Cache);
+                                let (c, advanced) = self.settle(c, None, Source::Cache, false);
                                 if advanced {
                                     self.put_card(&c); // newer than a copy shown elsewhere
                                 }
@@ -2053,16 +2179,18 @@ impl App {
                 let (cards, fresh) = self.settle_all(cards, Source::Jira);
                 let l = self.lists.entry(id.clone()).or_default();
                 l.loading = false;
-                match cards {
+                let moved = match cards {
                     Ok(cards) => {
-                        l.cards = cards;
                         l.jql = jql;
                         l.fetched_ms = time::now_ms();
                         l.error = None;
+                        self.replace_list(&id, cards, &fresh)
                     }
-                    Err(e) => l.error = Some(e),
-                }
-                let moved = fresh.iter().fold(false, |moved, c| self.spread(c) | moved);
+                    Err(e) => {
+                        l.error = Some(e);
+                        false
+                    }
+                };
                 if id == self.current || moved {
                     if first_load && id == self.current {
                         tx.instant();
@@ -2249,7 +2377,7 @@ impl App {
                 // earlier reading put here (a later one may have found more).
                 let mut read = Vec::new();
                 for c in cards {
-                    let (c, advanced) = self.settle(c, None, Source::Cache);
+                    let (c, advanced) = self.settle(c, None, Source::Cache, false);
                     if advanced {
                         self.put_card(&c); // a newer version (another window wrote it): everywhere
                     }
@@ -2424,15 +2552,17 @@ impl App {
                 }
                 let l = self.lists.entry("search".into()).or_default();
                 l.loading = false;
-                match cards {
-                    Ok(c) => {
-                        l.cards = c;
-                        l.error = None;
-                    }
-                    Err(e) => l.error = Some(e),
-                }
                 l.fetched_ms = time::now_ms();
-                let moved = fresh.iter().fold(false, |moved, c| self.spread(c) | moved);
+                let moved = match cards {
+                    Ok(c) => {
+                        l.error = None;
+                        self.replace_list("search", c, &fresh)
+                    }
+                    Err(e) => {
+                        l.error = Some(e);
+                        false
+                    }
+                };
                 if self.current != "search" && moved {
                     self.rebuild_rows();
                 }
@@ -2491,4 +2621,77 @@ impl App {
 fn joined(kept: String, typed: &str) -> String {
     let typed = typed.trim();
     if typed.is_empty() { kept } else { format!("{kept}\n\n{typed}") }
+}
+
+#[cfg(test)]
+mod refresh_tests {
+    use super::*;
+
+    #[test]
+    fn refresh_matches_per_card_propagation() {
+        let mut demo = App::new(Engine::idle());
+        crate::demo::load(&mut demo);
+        let template = &demo.cards()[0];
+        let initial: Vec<_> = (0..16)
+            .map(|i| Card { key: format!("SYN-{i}"), id: i.to_string(), updated_ms: 100, ..template.clone() })
+            .collect();
+        for moved_selection in [false, true] {
+            for from in [Source::Jira, Source::Cache] {
+                let selection = &initial[usize::from(!moved_selection)];
+                let fixture = || {
+                    let mut app = App::new(Engine::idle());
+                    app.opened_here(initial.clone());
+                    app.known = initial.iter().map(|c| (c.key.clone(), c.clone())).collect();
+                    app.opening_unknown(&selection.key);
+                    app.composer = TextEdit::new("rascunho atual");
+                    app.drafts.insert(initial[0].key.clone(), "rascunho antes da troca".into());
+                    app.drafts.insert(format!("#{}", selection.id), "rascunho pelo id".into());
+                    for view in ["mine", "watching"] {
+                        let mut cards = initial.clone();
+                        cards[2].id.clear();
+                        cards.push(cards[2].clone());
+                        app.lists.insert(view.into(), ListState { cards, ..ListState::default() });
+                    }
+                    app
+                };
+                let mut read = initial.clone();
+                read.iter_mut().for_each(|c| c.updated_ms += 1);
+                read[0].key = "OPS-1".into();
+                let mut late = initial[0].clone();
+                late.updated_ms -= 1;
+                read.push(late);
+                let reused = Card { id: "100".into(), updated_ms: 102, ..initial[0].clone() };
+                read.push(reused);
+                let mut partial = initial[3].clone();
+                partial.id.clear();
+                read.push(partial);
+
+                let mut reference = fixture();
+                let (shown, fresh): (Vec<_>, Vec<_>) = read.iter().cloned().map(|c| reference.settle(c, None, from, false)).unzip();
+                let mut moved = false;
+                for (card, fresh) in shown.iter().zip(fresh) {
+                    if fresh {
+                        moved |= reference.spread(card);
+                    }
+                }
+                let mut app = fixture();
+                let (cards, fresh) = app.settle_all(Ok(read), from);
+                let cards = cards.unwrap();
+                assert_eq!(cards, shown);
+                assert_eq!(app.identified, reference.identified);
+                assert_eq!(app.spread_all(&fresh, |&i| &cards[i]), moved);
+                assert_eq!(app.known, reference.known);
+                for (id, list) in &app.lists {
+                    assert_eq!(list.cards, reference.lists[id].cards);
+                }
+                assert_eq!(app.selected, reference.selected);
+                assert_eq!(app.awaited, reference.awaited);
+                assert_eq!(app.detail_loading, reference.detail_loading);
+                assert_eq!(app.opened, reference.opened);
+                assert_eq!(app.seen, reference.seen);
+                assert_eq!(app.drafts, reference.drafts);
+                assert_eq!(app.composer.text, reference.composer.text);
+            }
+        }
+    }
 }
