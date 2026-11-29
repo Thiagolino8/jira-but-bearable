@@ -3,11 +3,14 @@
 //! Markdown, and the handful of changes people make all day (move, comment, assign, edit, create).
 //! It shares the app's credentials and cache, and can bring a card up in the running app.
 
-use std::io::{BufRead, Write};
+use std::borrow::Cow;
+use std::io::{BufRead, BufWriter, Write};
+use std::sync::LazyLock;
 
 use jbb_core::model::{Card, Detail, looks_like_key};
 use jbb_core::{Client, Config, FieldIds, Store, User, ipc, jira, time, views};
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::{Value, json, value::RawValue};
 
 const PROTOCOL: &str = "2025-06-18";
 
@@ -34,73 +37,138 @@ struct Ctx {
 
 type ToolResult = Result<String, String>;
 
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Reply<'a> {
+    Error {
+        error: RpcError<'a>,
+        id: &'a Value,
+        jsonrpc: &'static str,
+    },
+    Success {
+        id: &'a Value,
+        jsonrpc: &'static str,
+        result: Payload<'a>,
+    },
+}
+
+#[derive(Serialize)]
+struct RpcError<'a> {
+    code: i32,
+    message: Cow<'a, str>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged, rename_all_fields = "camelCase")]
+enum Payload<'a> {
+    Initialize {
+        capabilities: Capabilities,
+        instructions: &'static str,
+        protocol_version: &'a str,
+        server_info: ServerInfo,
+    },
+    Ping {},
+    Tools(&'static RawValue),
+    Call {
+        content: [Text; 1],
+        is_error: bool,
+    },
+}
+
+#[derive(Serialize)]
+struct Capabilities {
+    tools: Empty,
+}
+
+#[derive(Serialize)]
+struct Empty {}
+
+#[derive(Serialize)]
+struct ServerInfo {
+    name: &'static str,
+    version: &'static str,
+}
+
+#[derive(Serialize)]
+struct Text {
+    text: String,
+    r#type: &'static str,
+}
+
 fn main() {
     let mut cx = Ctx::default();
     let stdin = std::io::stdin();
-    let mut out = std::io::stdout().lock();
+    let mut out = BufWriter::new(std::io::stdout().lock());
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
         if line.trim().is_empty() {
             continue;
         }
-        let reply = match serde_json::from_str::<Value>(&line) {
-            Ok(msg) => handle(&mut cx, &msg),
-            Err(e) => Some(rpc_error(Value::Null, -32700, &e.to_string())),
+        let msg = serde_json::from_str::<Value>(&line);
+        let reply = match &msg {
+            Ok(msg) => handle(&mut cx, msg),
+            Err(e) => Some(rpc_error(&Value::Null, -32700, e.to_string())),
         };
         if let Some(r) = reply {
-            let _ = writeln!(out, "{r}");
+            if serde_json::to_writer(&mut out, &r).is_ok() {
+                let _ = out.write_all(b"\n");
+            }
             let _ = out.flush();
         }
     }
 }
 
-fn rpc_error(id: Value, code: i32, message: &str) -> Value {
-    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+fn rpc_error<'a>(id: &'a Value, code: i32, message: impl Into<Cow<'a, str>>) -> Reply<'a> {
+    Reply::Error { error: RpcError { code, message: message.into() }, id, jsonrpc: "2.0" }
 }
 
-fn handle(cx: &mut Ctx, msg: &Value) -> Option<Value> {
+fn handle<'a>(cx: &mut Ctx, msg: &'a Value) -> Option<Reply<'a>> {
     if msg.get("jsonrpc").and_then(Value::as_str) != Some("2.0") || !msg.get("method").is_some_and(Value::is_string) {
         // Answers to requests we never send, batches and malformed messages.
-        let id = msg.get("id").filter(|i| i.is_string() || i.is_number()).cloned().unwrap_or(Value::Null);
+        let id = msg.get("id").filter(|i| i.is_string() || i.is_number()).unwrap_or(&Value::Null);
         return (msg.get("result").is_none() && msg.get("error").is_none()).then(|| rpc_error(id, -32600, "requisição JSON-RPC 2.0 inválida"));
     }
     let method = msg["method"].as_str().unwrap_or_default();
     // Notifications (no id) never get an answer and never run a tool.
     let id = match msg.get("id") {
         None => return None,
-        Some(id) if id.is_string() || id.is_number() => id.clone(),
-        Some(_) => return Some(rpc_error(Value::Null, -32600, "`id` precisa ser texto ou número")),
+        Some(id) if id.is_string() || id.is_number() => id,
+        Some(_) => return Some(rpc_error(&Value::Null, -32600, "`id` precisa ser texto ou número")),
     };
     let result = match method {
         "initialize" => {
             let asked = msg["params"]["protocolVersion"].as_str().unwrap_or(PROTOCOL);
             let version = if ["2024-11-05", "2025-03-26", "2025-06-18"].contains(&asked) { asked } else { PROTOCOL };
-            Ok(json!({
-                "protocolVersion": version,
-                "capabilities": { "tools": {} },
-                "serverInfo": { "name": "jira-but-bearable", "version": env!("CARGO_PKG_VERSION") },
-                "instructions": INSTRUCTIONS,
-            }))
+            Payload::Initialize {
+                capabilities: Capabilities { tools: Empty {} },
+                instructions: INSTRUCTIONS,
+                protocol_version: version,
+                server_info: ServerInfo { name: "jira-but-bearable", version: env!("CARGO_PKG_VERSION") },
+            }
         }
-        "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({ "tools": tools() })),
+        "ping" => Payload::Ping {},
+        "tools/list" => {
+            // The schemas and views are fixed for the lifetime of this binary.
+            static TOOLS: LazyLock<Box<RawValue>> = LazyLock::new(|| {
+                serde_json::value::to_raw_value(&json!({ "tools": tools() })).expect("tool schemas are valid JSON")
+            });
+            Payload::Tools(&TOOLS)
+        }
         "tools/call" => match msg["params"]["name"].as_str() {
             Some(name) => {
-                let args = msg["params"].get("arguments").cloned().unwrap_or_else(|| json!({}));
-                let (text, is_error) = match call(cx, name, &args) {
+                let empty_args = json!({});
+                let args = msg["params"].get("arguments").unwrap_or(&empty_args);
+                let (text, is_error) = match call(cx, name, args) {
                     Ok(t) => (t, false),
                     Err(e) => (e, true),
                 };
-                Ok(json!({ "content": [{ "type": "text", "text": text }], "isError": is_error }))
+                Payload::Call { content: [Text { text, r#type: "text" }], is_error }
             }
-            None => Err(json!({ "code": -32602, "message": "falta `params.name`" })),
+            None => return Some(rpc_error(id, -32602, "falta `params.name`")),
         },
-        _ => Err(json!({ "code": -32601, "message": format!("método desconhecido: {method}") })),
+        _ => return Some(rpc_error(id, -32601, format!("método desconhecido: {method}"))),
     };
-    Some(match result {
-        Ok(r) => json!({ "jsonrpc": "2.0", "id": id, "result": r }),
-        Err(e) => json!({ "jsonrpc": "2.0", "id": id, "error": e }),
-    })
+    Some(Reply::Success { id, jsonrpc: "2.0", result })
 }
 
 const INSTRUCTIONS: &str = "Jira para quem faz o trabalho. Comece por jira_list (lista \"mine\") ou jira_search; \
