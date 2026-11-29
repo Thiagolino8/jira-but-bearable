@@ -716,6 +716,26 @@ mod tests {
     }
 
     #[test]
+    fn a_card_left_in_review_moves_to_now_without_a_jira_update() {
+        const DAY: i64 = 86_400_000;
+        let mut i = Inbox::default();
+        let c = card("PAG-8", "8", "Low", NOW - 14 * DAY);
+        let column = inbox::ColumnTime {
+            column: "Revisão".into(), since_ms: NOW + 1 - 15 * DAY / 2, median_ms: 14 * DAY,
+            limit: false, statuses: vec![c.status.id.clone()], board: true,
+        };
+        i.take(data(vec![row(c, Facts { column: Some(column), ..Facts::default() })]), NOW);
+        i.recompute("me", NOW, None, &HashMap::new());
+        assert_eq!(i.bands.band_of("8"), Some(Band::Next));
+        assert_eq!(i.wake_ms, Some(NOW + 1));
+
+        i.recompute("me", NOW + 1, None, &HashMap::new());
+        assert_eq!(i.bands.band_of("8"), Some(Band::Now));
+        assert_eq!(i.scored["8"].0.points, i.weights.now_at);
+        assert!(i.scored["8"].0.has(inbox::Signal::Column));
+    }
+
+    #[test]
     fn a_move_within_the_column_keeps_its_time() {
         let mut i = Inbox::default();
         let mut c = card("PAG-8", "8", "Low", NOW);
