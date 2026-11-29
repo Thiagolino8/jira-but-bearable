@@ -1,0 +1,147 @@
+//! Searches: the project scope the lists run in, the ids of cards changed here that the next
+//! searches read as they are, and the JQL search of the palette.
+
+use super::*;
+use crate::testing::detail_of;
+
+#[test]
+fn the_latest_scope_applies_even_from_a_stale_answer() {
+    let mut rt = demo();
+    let req = rt.state.lists["mine"].req;
+    let jql = rt.state.view("mine").map(|v| v.jql.clone()).unwrap_or_default();
+    let answer = |req, rev, p: &str| Ev::List { id: "mine".into(), jql: jql.clone(), req, cards: Ok(vec![]), projects: Some((rev, vec![p.to_owned()])) };
+    // A refresh superseded by another still rescoped the cache: the window follows.
+    rt.state.engine.emit(answer(req.wrapping_sub(1), 5, "NOVO"));
+    deliver(&mut rt, answer(req, 4, "VELHO"));
+    assert_eq!(rt.state.projects, ["NOVO"]);
+    assert!(rt.state.view("sprint").is_some_and(|v| v.jql.contains("NOVO")));
+    // The old project's sprint is gone, even if the new one never answers.
+    assert!(rt.state.lists["sprint"].cards.is_empty() && rt.state.lists["sprint"].loading);
+}
+
+fn card_changed(key: &str) -> Ev {
+    changed(key, Ok(()))
+}
+
+fn reconciled(rt: &Runtime<App>) -> Vec<u64> {
+    rt.state.lists[&rt.state.current].reconciled.clone()
+}
+
+#[test]
+fn a_card_changed_here_is_read_as_it_is_by_the_next_searches() {
+    let mut rt = demo();
+    // Jira's reading of TOP, with its id.
+    let mut d = detail(&rt, TOP);
+    d.card.id = "10042".into();
+    deliver(&mut rt, from_jira(d));
+    assert!(rt.state.reconcile().is_empty(), "nothing changed here yet");
+    deliver(&mut rt, card_changed(TOP));
+    assert_eq!(rt.state.reconcile(), vec![10042]);
+    // A card cached before ids were kept: its refetch brings the id, and the list asks again.
+    let other = rt.state.cards().iter().find(|c| c.key != TOP).cloned().expect("another card");
+    deliver(&mut rt, card_changed(&other.key));
+    assert_eq!(rt.state.reconcile(), vec![10042]);
+    let before = rt.state.lists[&rt.state.current].req;
+    deliver(&mut rt, refetch(detail_of(Card { id: "10043".into(), updated_ms: other.updated_ms + 1_000, ..other.clone() }), 0));
+    assert_eq!(rt.state.reconcile(), vec![10042, 10043]);
+    assert!(rt.state.lists[&rt.state.current].req > before, "the open list asked again");
+    // A walk reads the id of a card cached without one: in the first request already.
+    let third = rt.state.cards().iter().find(|c| c.key != TOP && c.key != other.key).cloned().expect("a third card");
+    rt.state.engine.emit(Ev::Walked { key: third.key.clone(), status: None, issue: "10044".into() });
+    deliver(&mut rt, card_changed(&third.key));
+    assert_eq!(reconciled(&rt), vec![10042, 10043, 10044]);
+    // An id known in the same batch as another change: the list asked once, with it.
+    deliver(&mut rt, card_changed(&other.key));
+    let before = rt.state.lists[&rt.state.current].req;
+    deliver(&mut rt, card_changed(TOP));
+    assert_eq!(rt.state.lists[&rt.state.current].req, before + 1);
+}
+
+#[test]
+fn an_embedded_child_gives_its_id_to_the_searches() {
+    let mut rt = demo();
+    let mut d = detail(&rt, TOP);
+    let child = d.children[0].key.clone();
+    deliver(&mut rt, card_changed(&child));
+    assert!(rt.state.reconcile().is_empty());
+    // Its parent's reading: the search for children failed, only the embedded copy has it.
+    d.children[0].updated_ms = 0;
+    d.children[0].id = "10077".into();
+    d.full_children = 0;
+    d.children_partial = true;
+    deliver(&mut rt, from_jira(d));
+    assert_eq!(rt.state.reconcile(), vec![10077]);
+    // One the search left out (moved meanwhile) still gives the id its parent embedded.
+    let gone = detail(&rt, TOP).children[1].key.clone();
+    deliver(&mut rt, card_changed(&gone));
+    let mut whole = detail(&rt, TOP);
+    whole.children.retain(|c| c.key != gone);
+    whole.children_partial = false;
+    whole.embedded_ids = vec![(gone, "10078".into())];
+    deliver(&mut rt, from_jira(whole));
+    assert_eq!(rt.state.reconcile(), vec![10077, 10078]);
+}
+
+/// ":status = Revisão" searched from the palette, and Jira's answer: the cards of "Meus cards".
+fn searched(rt: &mut Runtime<App>) -> Vec<Card> {
+    palette(rt, ":status = Revisão");
+    press(rt, Key::Enter, Mods::default());
+    assert_eq!(rt.state.current, "search");
+    let cards = rt.state.lists["mine"].cards.clone();
+    let seq = rt.state.jql_seq();
+    deliver(rt, Ev::Jql { seq, cards: Ok(cards.clone()) });
+    cards
+}
+
+#[test]
+fn a_refresh_asks_the_search_again_and_keeps_the_selection() {
+    let mut rt = demo();
+    let cards = searched(&mut rt);
+    press(&mut rt, Key::Down, Mods::default());
+    let chosen = rt.state.selected.clone();
+    assert!(chosen.is_some());
+    // A refresh (as after advancing a card) asks the same query again, as a new search.
+    let before = rt.state.jql_seq();
+    rt.state.refresh();
+    assert_eq!(rt.state.jql_seq(), before + 1);
+    assert!(rt.state.lists["search"].loading);
+    let seq = rt.state.jql_seq();
+    deliver(&mut rt, Ev::Jql { seq, cards: Ok(cards) });
+    assert_eq!(rt.state.selected, chosen, "the card stays selected");
+}
+
+#[test]
+fn a_failed_search_says_so() {
+    let mut rt = demo();
+    searched(&mut rt);
+    rt.state.refresh();
+    let seq = rt.state.jql_seq();
+    deliver(&mut rt, Ev::Jql { seq, cards: Err("rede".into()) });
+    assert_eq!(notice(&rt), said("Não deu para buscar: rede", true));
+}
+
+#[test]
+fn a_card_changed_elsewhere_has_the_search_ask_again_once_back() {
+    let mut rt = demo();
+    searched(&mut rt);
+    go_to(&mut rt, "mine");
+    deliver(&mut rt, card_changed(TOP));
+    let before = rt.state.jql_seq();
+    // The search is the last list: one back from the first.
+    typed(&mut rt, "1[");
+    assert_eq!(rt.state.current, "search");
+    assert_eq!(rt.state.jql_seq(), before + 1);
+}
+
+#[test]
+fn a_new_query_asks_once_even_with_the_search_stale() {
+    let mut rt = demo();
+    searched(&mut rt);
+    go_to(&mut rt, "mine");
+    deliver(&mut rt, card_changed(TOP));
+    let before = rt.state.jql_seq();
+    palette(&mut rt, ":status = Feito");
+    press(&mut rt, Key::Enter, Mods::default());
+    assert_eq!(rt.state.current, "search");
+    assert_eq!(rt.state.jql_seq(), before + 1);
+}

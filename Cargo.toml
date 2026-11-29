@@ -9,7 +9,9 @@ license = "MIT"
 
 [workspace.dependencies]
 jbb-core = { path = "crates/jbb-core" }
-rune = { git = "https://github.com/anomalyco/rune", rev = "4918969f04dce020f63b34e024368a86e5e1857d" }
+# Match Rune's default features except embedded-fonts. The desktop supplies fonts through AppSpec.
+# Recheck this list when updating the Rune revision.
+rune = { git = "https://github.com/anomalyco/rune", rev = "4918969f04dce020f63b34e024368a86e5e1857d", default-features = false, features = ["accessibility", "dbus", "hunspell", "metal-backend", "ogg-audio", "svg"] }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "4918969f04dce020f63b34e024368a86e5e1857d" }
 rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "4918969f04dce020f63b34e024368a86e5e1857d" }
 serde = { version = "1", features = ["derive"] }
@@ -30,5 +32,8 @@ lto = "thin"
 codegen-units = 4
 strip = true
 
+# Dependencies optimized so the app stays fluid in debug builds, but without debug info: it
+# weighed most of their build, link and disk, and their frames are rarely stepped through.
 [profile.dev.package."*"]
 opt-level = 2
+debug = false

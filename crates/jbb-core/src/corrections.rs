@@ -87,29 +87,18 @@ mod tests {
     use super::*;
     use crate::model::{IssueType, ParentRef, Status};
     use crate::settings::LinkRule;
+    use crate::test_support;
 
     fn kind(name: &str, subtask: bool) -> IssueType {
-        IssueType { id: String::new(), name: name.into(), subtask, level: if subtask { -1 } else { 0 } }
+        IssueType { subtask, level: if subtask { -1 } else { 0 }, ..test_support::issue_type("", name) }
     }
 
     fn card(key: &str, kind: IssueType, parent: Option<&str>) -> Card {
         Card {
-            key: key.into(),
             id: format!("id-{key}"),
-            summary: String::new(),
-            status: Status { id: "1".into(), name: "A fazer".into(), category: Category::ToDo },
             kind,
-            priority: None,
-            priority_id: String::new(),
-            assignee: None,
-            reporter: None,
-            project_key: "PAG".into(),
-            project_id: "1".into(),
-            project_name: "Pagamentos".into(),
             parent: parent.map(|k| ParentRef { id: format!("id-{k}"), key: k.into(), summary: String::new() }),
-            labels: vec![],
-            created_ms: 0,
-            updated_ms: 0,
+            ..test_support::card(key)
         }
     }
 
@@ -167,7 +156,30 @@ mod tests {
         // PAG-10 moved to another parent since the child list was read.
         let children = [card("PAG-5", kind("Bug", true), Some("PAG-1")), done_sub, card("PAG-7", kind("Bug", false), Some("PAG-1")), card("PAG-10", kind("Bug", true), Some("PAG-11"))];
         let parent = card("PAG-1", kind("História", false), None);
-        let got: Vec<(String, bool)> = rules().of_parent(&parent, &[open, closed, not_bug], &children).into_iter().map(|b| (b.key, b.done)).collect();
-        assert_eq!(got, [("PAG-2".into(), false), ("PAG-3".into(), true), ("PAG-5".into(), false), ("PAG-6".into(), true)]);
+        assert_eq!(rules().of_parent(&parent, &[open, closed, not_bug], &children), [
+            Bond { issue_id: "id-PAG-2".into(), key: "PAG-2".into(), via: Via::Link("1".into()), done: false },
+            Bond { issue_id: "id-PAG-3".into(), key: "PAG-3".into(), via: Via::Link("2".into()), done: true },
+            Bond { issue_id: "id-PAG-5".into(), key: "PAG-5".into(), via: Via::Parent, done: false },
+            Bond { issue_id: "id-PAG-6".into(), key: "PAG-6".into(), via: Via::Parent, done: true },
+        ]);
+    }
+
+    #[test]
+    fn parent_matching_uses_id_across_key_changes_and_key_when_ids_are_missing() {
+        for (name, parent_id, ref_id, ref_key, matches) in [
+            ("old key", "41", "41", "OLD-1", true),
+            ("reused key", "41", "99", "PAG-1", false),
+            ("legacy reference", "41", "", "PAG-1", true),
+            ("legacy parent", "", "41", "PAG-1", true),
+            ("different keys without ids", "", "", "OLD-1", false),
+        ] {
+            let parent = Card { id: parent_id.into(), ..card("PAG-1", kind("Story", false), None) };
+            let sub = Card {
+                parent: Some(ParentRef { id: ref_id.into(), key: ref_key.into(), summary: String::new() }),
+                ..card("PAG-8", kind("Bug", true), None)
+            };
+            let expected = matches.then(|| Bond { issue_id: sub.id.clone(), key: sub.key.clone(), via: Via::Parent, done: false });
+            assert_eq!(rules().of_parent(&parent, &[], &[sub]), expected.into_iter().collect::<Vec<_>>(), "{name}");
+        }
     }
 }

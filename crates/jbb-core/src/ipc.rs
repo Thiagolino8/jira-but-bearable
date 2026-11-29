@@ -34,9 +34,13 @@ fn read_line(s: &std::os::unix::net::UnixStream) -> io::Result<String> {
     let deadline = Instant::now() + TIMEOUT;
     let mut line = Vec::new();
     let mut buf = [0u8; 128];
+    let too_long = || io::Error::new(io::ErrorKind::InvalidData, "linha longa demais");
     while !line.contains(&b'\n') {
+        if line.len() > MAX_LINE {
+            return Err(too_long());
+        }
         let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() || line.len() > MAX_LINE {
+        if left.is_zero() {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "linha incompleta"));
         }
         s.set_read_timeout(Some(left))?;
@@ -46,6 +50,10 @@ fn read_line(s: &std::os::unix::net::UnixStream) -> io::Result<String> {
         }
     }
     let end = line.iter().position(|b| *b == b'\n').unwrap_or(line.len());
+    // The last read may have brought the end of a line longer than allowed.
+    if end > MAX_LINE {
+        return Err(too_long());
+    }
     String::from_utf8(line[..end].to_vec()).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "linha não é UTF-8"))
 }
 
@@ -157,9 +165,35 @@ mod tests {
 
     #[test]
     fn only_well_formed_keys_open() {
-        assert_eq!(Message::parse("open pag-12\n"), Some(Message::Open("PAG-12".into())));
-        assert_eq!(Message::parse("open ../../x"), None);
-        assert_eq!(Message::parse("open"), None);
-        assert_eq!(Message::parse("rm -rf"), None);
+        for (line, expected) in [
+            ("open pag-12\n", Some(Message::Open("PAG-12".into()))),
+            ("open ../../x", None),
+            ("open", None),
+            ("rm -rf", None),
+        ] {
+            assert_eq!(Message::parse(line), expected, "{line:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    fn read_sent(input: &[u8]) -> io::Result<String> {
+        let (mut sender, receiver) = std::os::unix::net::UnixStream::pair().unwrap();
+        sender.write_all(input).unwrap();
+        sender.shutdown(std::net::Shutdown::Write).unwrap();
+        read_line(&receiver)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ipc_reader_takes_the_first_line_up_to_512_bytes_and_requires_a_terminator() {
+        let max = "x".repeat(512);
+        assert_eq!(read_sent(format!("{max}\n").as_bytes()).unwrap(), max);
+        assert_eq!(read_sent(b"open PAG-1\nignored\n").unwrap(), "open PAG-1");
+        assert_eq!(read_sent(b"open PAG-1").unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(read_sent(b"\xff\n").unwrap_err().kind(), io::ErrorKind::InvalidData);
+        // Over the limit, whether the newline comes in the read that crosses it or after.
+        for over in [format!("{max}x\n"), format!("{max}{max}\n")] {
+            assert_eq!(read_sent(over.as_bytes()).unwrap_err().kind(), io::ErrorKind::InvalidData, "{}", over.len());
+        }
     }
 }

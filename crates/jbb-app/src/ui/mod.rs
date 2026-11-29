@@ -1,6 +1,7 @@
 //! The window: sign-in, or the three panes (lists, cards, the open card) with the palette, help
 //! and toasts above them.
 
+mod board;
 mod capture;
 mod detail;
 mod list;
@@ -13,6 +14,11 @@ use rune_kit::{ControlSize, Keybind};
 
 use crate::state::{App, ViewKind};
 use crate::theme::{self, Look};
+
+/// The open card's panel beside the board, at its narrowest and widest.
+const BOARD_DETAIL_W: (f32, f32) = (320.0, 560.0);
+/// The least the board keeps beside that panel: its header's title, switch and tools.
+const BOARD_MIN_W: f32 = 400.0;
 
 pub fn dark(s: &App, cx: &Cx<App>) -> bool {
     s.dark.unwrap_or_else(|| cx.system_dark())
@@ -37,12 +43,43 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         return rune_kit::root(framed(col().key("starting").w_full()), Vec::new());
     }
     let mut layer: Vec<El> = Vec::new();
-    let main = row()
-        .key("panes")
-        .w_full()
-        .h_full()
-        .child(list::pane(s, l, &mut layer))
-        .child(detail::pane(s, l, &mut layer));
+    let main = if s.on_board() {
+        // The open card beside the board, in a panel of its own that slides in.
+        // Under half the room, and never all of it, so the board stays in sight.
+        let room = cx.layout_size("panes").map_or(1088.0, |[w, _]| w);
+        let width = (room * 0.45).clamp(BOARD_DETAIL_W.0.min(room * 0.6), BOARD_DETAIL_W.1);
+        // Too little room left for the board beside it: the panel takes the board's place until
+        // closed (the keyboard too: see `main::on_key`).
+        let open = s.board_detail && s.selected.is_some();
+        let covered = open && room - width < BOARD_MIN_W;
+        s.board_covered.set(covered);
+        let side = open.then(|| {
+            let panel = if covered { col().w_full() } else { col().w(width) };
+            panel
+                .key("board-detail")
+                .h_full()
+                .min_h(0.0)
+                .fill(l.paper)
+                .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_weak)
+                .transition(rune::Transition::offset(48.0, 0.0).combined(rune::Transition::opacity()))
+                .child(
+                    row().key("board-detail-bar").w_full().h(40.0).px(10.0).center_y().fill(l.paper).child(rune::el().grow(1.0)).child(
+                        rune_kit::IconButton::new(&theme::CLOSE)
+                            .variant(rune_kit::IconButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Small)
+                            .help("Fechar (Esc)")
+                            .on_press_tx(|s: &mut App, tx| s.close_board_detail(tx))
+                            .build(k)
+                            .key("board-detail-close"),
+                    ),
+                )
+                .child(detail::pane(s, l, &mut layer))
+        });
+        let board = (!covered).then(|| board::pane(s, l, cx, &mut layer));
+        row().key("panes").w_full().h_full().children(board).children(side)
+    } else {
+        row().key("panes").w_full().h_full().child(list::pane(s, l, &mut layer)).child(detail::pane(s, l, &mut layer))
+    };
     let search = row()
         .key("open-search")
         .h(28.0)
@@ -75,6 +112,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         .build(k);
     overlays::palette(s, l, &mut layer);
     overlays::help(s, l, &mut layer);
+    board::choice(s, l, &mut layer);
     // The form's fields scroll within what the window has room for (as last laid out).
     let room = cx.layout_size("panes").map_or(840.0, |[_, h]| h);
     capture::view(s, l, room, &mut layer);

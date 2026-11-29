@@ -62,12 +62,8 @@ enum Found {
 /// that issue's newest copy; one known only by its key, the card under that key.
 fn shown_visits(cache: &Store, visits: &[jbb_core::state_db::Visit]) -> Vec<Card> {
     let mut cards: Vec<Card> = Vec::new();
-    for visit in visits {
-        let card = match &visit.issue_id {
-            Some(id) => cache.card_by_id(id),
-            None => cache.card(&visit.key),
-        };
-        if let Some(c) = card.filter(|c| !cards.iter().any(|x| x.same_issue(c) || x.key == c.key)) {
+    for c in cache.cards_for(visits.iter().map(|v| (v.key.as_str(), v.issue_id.as_deref()))) {
+        if !cards.iter().any(|x| x.same_issue(&c) || x.key == c.key) {
             cards.push(c);
         }
         if cards.len() >= SEEN_SHOWN {
@@ -75,6 +71,14 @@ fn shown_visits(cache: &Store, visits: &[jbb_core::state_db::Visit]) -> Vec<Card
         }
     }
     cards
+}
+
+/// The card a write was meant for, as the window showed it: the issue (by id) and its status
+/// (by id), each empty when not known.
+#[derive(Clone, Debug, Default)]
+pub struct Was {
+    pub issue: String,
+    pub status: String,
 }
 
 #[derive(Debug, Clone)]
@@ -90,17 +94,28 @@ pub enum Cmd {
     /// Jira has since given to another issue never opens that one.
     Detail { key: String, id: String, need: Need },
     /// `req` numbers the asking (see `App::status_req`): only the latest one's answer counts.
-    Transitions { key: String, req: u64 },
-    Transition { key: String, id: String, to: String },
+    /// With `issue` (an id; empty: none), that issue's, whatever key it has now.
+    Transitions { key: String, req: u64, issue: String },
+    /// Takes transition `id` of card `key`; with `was`, of that issue (by id, whatever key it has
+    /// now) once Jira says it's still in that status.
+    Transition { key: String, id: String, to: String, was: Option<Box<Was>> },
     /// The boards that show the card and map its current status (their columns cached per
     /// session and project).
     Columns { key: String, project: String, status: String, req: u64 },
     /// Moves the card one transition at a time until it reaches column `column` of `board` (as
     /// the menu showed it), read afresh from Jira first: if it changed since, nothing moves.
-    /// `from`: the status id the window showed when the person chose (empty: unknown).
-    Advance { key: String, board: Box<Board>, column: String, from: String },
+    /// `from`: the status id the window showed when the person chose, and `issue` the issue the
+    /// key named then (either empty: unknown).
+    Advance { key: String, board: Box<Board>, column: String, from: String, issue: String },
     Comment { key: String, body: String },
     Assign { key: String, to: Option<User> },
+    /// Assigns card `key` to `me` if it is still issue `issue` (empty: not known), "in progress"
+    /// and nobody's, as Jira has it now (the board's "take on start"). Answers with an
+    /// [`Ev::Taken`].
+    TakeIfFree { key: String, issue: String, me: Box<User> },
+    /// Which of the issues `ids` board `board`'s filter (`predicate`) picks.
+    /// `seq` numbers the asking: an answer counts for the cards it's still the latest ask of.
+    BoardMembers { board: u64, predicate: String, ids: Vec<String>, seq: u64 },
     /// Palette search in the cache, then in Jira.
     Local { seq: u64, query: String },
     Remote { seq: u64, query: String },
@@ -146,6 +161,12 @@ pub enum Cmd {
     SaveFilters { slug: String, view: String, edit: Box<Edit>, account: u64 },
     /// Reads account `slug`'s filters, after any save of it still waiting. `account` as above.
     LoadFilters { slug: String, account: u64 },
+    /// The boards of project `project`, for the board view's columns.
+    ProjectBoards { project: String },
+    /// Reads the board view's preferences (`kanban::load`).
+    LoadBoardPrefs,
+    /// Makes a change to them on disk.
+    SaveBoardPrefs(crate::kanban::Edit),
 }
 
 /// Why a detail is fetched.
@@ -229,6 +250,20 @@ pub enum Ev {
     /// A [`Cmd::SaveFilters`] of account `slug` failed: the literal error, for the log.
     FiltersNotSaved { account: u64 },
     FiltersLoaded { account: u64, saved: Result<Saved, String> },
+    /// A [`Cmd::ProjectBoards`] answered.
+    /// `epoch`: [`Engine::boards_epoch`] when they were read.
+    /// `complete`: every board was read (else some couldn't be, and are missing).
+    /// `statuses`: every status of the project (empty when they couldn't be read).
+    /// `read_at`: when Jira was read for `boards` (a cached reading keeps its own time).
+    ProjectBoards { project: String, boards: Result<Vec<Board>, String>, statuses: Vec<Status>, epoch: u64, read_at: std::time::Instant, complete: bool },
+    /// A [`Cmd::TakeIfFree`] ended: whether it assigned the card.
+    Taken { key: String, result: Result<bool, String> },
+    /// A [`Cmd::BoardMembers`] answered: of the ids asked, those `settled` are members of filter
+    /// `predicate` if `picked` (both empty when the search failed).
+    BoardMembers { predicate: String, seq: u64, picked: HashSet<String>, settled: HashSet<String> },
+    BoardPrefs(Result<crate::kanban::Prefs, String>),
+    /// The board's preferences couldn't be written: they hold in this window only.
+    BoardPrefsNotSaved,
     /// Another process (the CLI, the MCP server) asked the window for something.
     External(jbb_core::ipc::Message),
 }
@@ -257,12 +292,17 @@ struct Queues {
     disk_busy: bool,
     /// Filters writes that failed since the start (see [`Engine::disk_settled`]).
     disk_failed: usize,
+    /// Board preferences not saved (see [`Lost::board`]).
+    board_failed: usize,
     /// Openings that couldn't be recorded, since the start.
     visits_lost: usize,
     /// Readings and triages of the inbox that couldn't be recorded, since the start.
     marks_lost: usize,
     /// The latest board discovery asked for, run by one worker at a time.
     columns: Option<Job>,
+    /// Projects' boards (one reading per project) and boards' cards asked for by the board view,
+    /// run in the same slot after the open card's discovery.
+    projects: VecDeque<Job>,
     discovering: bool,
     /// The latest inbox reading asked for, and whether one is running.
     gather: Option<Job>,
@@ -352,6 +392,8 @@ pub struct Lost {
     pub visits: usize,
     /// Readings and triages of the inbox not recorded.
     pub marks: usize,
+    /// Changes to the board's preferences not saved.
+    pub board: usize,
 }
 
 /// What a worker takes besides a session's job: the account's and the disk's own work.
@@ -493,11 +535,17 @@ impl Engine {
         match job.cmd {
             Cmd::Load | Cmd::SignIn(_) | Cmd::Forget => q.account.push_back(job.cmd),
             // Each edit in turn: one is a change, not the whole list, so none can stand for another.
-            Cmd::SaveFilters { .. } | Cmd::LoadFilters { .. } => q.disk.push_back(job.cmd),
+            Cmd::SaveFilters { .. } | Cmd::LoadFilters { .. } | Cmd::LoadBoardPrefs | Cmd::SaveBoardPrefs(_) => q.disk.push_back(job.cmd),
             // Board discovery waits behind what was asked for now (the transitions themselves),
             // runs on one worker at a time, and a newer one replaces any still waiting: only the
             // open card's matters.
             Cmd::Columns { .. } => q.columns = Some(job),
+            Cmd::ProjectBoards { ref project } => {
+                let p = project.clone();
+                q.projects.retain(|j| !matches!(&j.cmd, Cmd::ProjectBoards { project } if *project == p));
+                q.projects.push_back(job);
+            }
+            Cmd::BoardMembers { .. } => q.projects.push_back(job),
             Cmd::Inbox { .. } => q.gather = Some(job),
             // The one it replaces never runs: the window asks again when it shows that card.
             Cmd::Prs { .. } => {
@@ -512,6 +560,13 @@ impl Engine {
             Cmd::Local { .. } => {
                 q.local.clear();
                 q.local.push_back(job);
+            }
+            // The window takes only the answer to a list's latest request: an older one still
+            // waiting would only spend a worker and the budget.
+            Cmd::List { ref id, .. } => {
+                let list = id.clone();
+                q.now.retain(|j| !matches!(&j.cmd, Cmd::List { id, .. } if *id == list));
+                q.now.push_back(job);
             }
             Cmd::Remote { .. } | Cmd::Jql { .. } => {
                 let same = std::mem::discriminant(&job.cmd);
@@ -678,6 +733,7 @@ impl Engine {
         q.now.clear();
         q.later.clear();
         q.columns = None;
+        q.projects.clear();
         q.prs = None;
         q.unseen.clear(); // no detail of that session will come to complete them
         Some(now)
@@ -792,8 +848,10 @@ impl Engine {
             Cmd::List { id: list, jql, req, .. } => Ev::List { id: list, jql, req, cards: Err(error), projects: None },
             Cmd::Detail { need: Need::Prefetch, .. } => return, // not worth an error on screen
             Cmd::Detail { key, need, .. } => Ev::Detail { key, detail: Err(error), cached: false, need, read: None },
-            Cmd::Transitions { key, req } => Ev::Transitions { key, req, list: Err(error) },
+            Cmd::Transitions { key, req, .. } => Ev::Transitions { key, req, list: Err(error) },
             Cmd::Columns { key, status, req, .. } => Ev::Columns { key, req, status, boards: Vec::new(), epoch: self.boards_epoch() },
+            Cmd::TakeIfFree { key, .. } => Ev::Taken { key, result: Err(error) },
+            Cmd::BoardMembers { predicate, seq, .. } => Ev::BoardMembers { predicate, seq, picked: HashSet::new(), settled: HashSet::new() },
             Cmd::Transition { key, .. } | Cmd::Advance { key, .. } | Cmd::Assign { key, .. } => Ev::Changed { key, change: Change::Card, what: String::new(), result: Err(error) },
             Cmd::Comment { key, .. } => Ev::Changed { key, change: Change::Comment, what: String::new(), result: Err(error) },
             Cmd::Remote { seq, .. } => Ev::Remote { seq, cards: Err(error) },
@@ -805,6 +863,7 @@ impl Engine {
             Cmd::Capture { draft, project, .. } => Ev::Captured { draft, project, sent: capture::Sent::Refused(error) },
             Cmd::Confirm { draft, project, .. } => Ev::Captured { draft, project, sent: capture::Sent::Unsure(error) },
             Cmd::CaptureParent { key } => Ev::CaptureParent { key, card: Err(error) },
+            Cmd::ProjectBoards { project } => Ev::ProjectBoards { project, boards: Err(error), statuses: Vec::new(), epoch: self.boards_epoch(), read_at: std::time::Instant::now(), complete: false },
             _ => return, // nothing waits on it
         };
         self.emit_in(id, ev);
@@ -834,7 +893,7 @@ impl Engine {
         if !q.disk.is_empty() || !q.visits.is_empty() || q.disk_busy {
             return None;
         }
-        Some(Lost { filters: q.disk_failed, visits: q.visits_lost, marks: q.marks_lost })
+        Some(Lost { filters: q.disk_failed, visits: q.visits_lost, marks: q.marks_lost, board: q.board_failed })
     }
 
     /// Prefetching that hasn't started yet is dropped: the person moved on.
@@ -867,7 +926,7 @@ impl Engine {
     /// `seen`: the last status read from Jira, or that Jira accepted a move to. `issue`: the card's
 /// id, once read.
     #[expect(clippy::too_many_arguments, reason = "the fields of `Cmd::Advance`, borrowed")]
-    fn advance(&self, id: u64, client: &Client, key: &str, shown: &Board, column: &str, from: &str, seen: &mut Option<Status>, issue: &mut String) -> Result<usize, String> {
+    fn advance(&self, id: u64, client: &Client, key: &str, shown: &Board, column: &str, (from, was): (&str, &str), seen: &mut Option<Status>, issue: &mut String) -> Result<usize, String> {
         let log = |what: &str, e: &dyn std::fmt::Display, last: &str| {
             eprintln!("jbb: avanço de {key}: {what}: {e}");
             format!("{key}: não deu para {what} no Jira (último status confirmado: {last})")
@@ -890,6 +949,9 @@ impl Engine {
         let Some(target) = board.columns.iter().position(|c| c.name == column && !c.statuses.is_empty()) else {
             return Err(format!("{key}: a coluna {column} não existe mais em {} ou não tem status", board.name));
         };
+        // The issue the key named when the person chose (else when first read): every read and
+        // move goes to it by id, whatever key it has meanwhile.
+        let mut at = if was.is_empty() { key.to_owned() } else { was.to_owned() };
         let mut visited = HashSet::new();
         let mut expected: Option<Status> = None;
         let mut steps = 0;
@@ -915,7 +977,10 @@ impl Engine {
             if steps > 0 {
                 same_board(&last)?;
             }
-            let (status, read_id) = client.status_of(key).map_err(|e| log("ler o status", &e, &last))?;
+            let (status, read_id) = client.status_of(&at).map_err(|e| log("ler o status", &e, &last))?;
+            if !read_id.is_empty() {
+                at.clone_from(&read_id);
+            }
             *issue = read_id;
             *seen = Some(status.clone());
             last.clone_from(&status.name); // `last` names what `seen` holds, always
@@ -942,7 +1007,7 @@ impl Engine {
             if self.generation() != id {
                 return Err(ended(&last));
             }
-            let available = client.transitions(key).map_err(|e| log("ler as transições", &e, &last))?;
+            let available = client.transitions(&at).map_err(|e| log("ler as transições", &e, &last))?;
             let t = match next_step(&board, current, target, &available, &visited) {
                 Step::Go(t) => t,
                 Step::Stuck => return Err(format!("{key} parou em {last}: nenhuma transição disponível leva a {column}")),
@@ -958,7 +1023,7 @@ impl Engine {
                     return Err(ended(&last));
                 }
                 same_board(&last)?;
-                let (now, _) = client.status_of(key).map_err(|e| log("ler o status", &e, &last))?;
+                let (now, _) = client.status_of(&at).map_err(|e| log("ler o status", &e, &last))?;
                 *seen = Some(now.clone());
                 last.clone_from(&now.name);
                 // Checked after that read, the last wait before the move: a sign-out during it
@@ -972,7 +1037,7 @@ impl Engine {
                         n => format!("{key} foi para {} por outra mudança depois de {n} {} do avanço; parei antes do próximo", now.name, if n == 1 { "passo" } else { "passos" }),
                     });
                 }
-                client.transition(key, &t.id).map_err(|e| log(&format!("mover para {}", t.to.name), &e, &last))?;
+                client.transition(&at, &t.id).map_err(|e| log(&format!("mover para {}", t.to.name), &e, &last))?;
                 *seen = Some(t.to.clone());
                 // Jira took the move: that's where it is, whatever fails next.
                 last.clone_from(&t.to.name);
@@ -986,20 +1051,22 @@ impl Engine {
     /// (see `forget_board`) must not come back from a reading made before: that reading starts
     /// over. On failure none: the menu just lacks "Avançar até", asked again next time.
     fn discover(&self, client: &Client, id: u64, project: String) -> Vec<Board> {
-        self.read_boards(client, id, project).map(|(b, _)| b).unwrap_or_default()
+        self.read_boards(client, id, project).map(|(b, ..)| b).unwrap_or_default()
     }
 
-    /// [`Engine::discover`], telling a failure (`None`) and whether the list is complete.
-    fn read_boards(&self, client: &Client, id: u64, project: String) -> Option<(Vec<Board>, bool)> {
+    /// [`Engine::discover`], telling a failure (`None`), whether the list is complete, and when
+    /// the reading started (kept with the cached copy).
+    fn read_boards(&self, client: &Client, id: u64, project: String) -> Option<(Vec<Board>, bool, std::time::Instant)> {
         for _ in 0..3 {
             let epoch = self.boards_epoch.load(Ordering::SeqCst);
+            let started = std::time::Instant::now();
             let (boards, complete) = client.project_boards(&project, &|| self.generation() == id).ok()?;
             let mut cache = lock(&self.boards);
             if self.boards_epoch.load(Ordering::SeqCst) == epoch {
                 if complete {
-                    cache.insert((id, project), (std::time::Instant::now(), boards.clone()));
+                    cache.insert((id, project), (started, boards.clone()));
                 }
-                return Some((boards, complete));
+                return Some((boards, complete, started));
             }
         }
         None
@@ -1031,6 +1098,13 @@ impl Engine {
     }
 
     /// As an advance does on finding board `board` changed.
+    /// Whether a command like `cmd` waits to run (no worker takes it on an idle engine).
+    #[cfg(test)]
+    pub fn waits(&self, mut cmd: impl FnMut(&Cmd) -> bool) -> bool {
+        let q = lock(&self.queues);
+        q.now.iter().chain(&q.projects).any(|j| cmd(&j.cmd))
+    }
+
     #[cfg(test)]
     pub fn forget_board_now(&self, board: u64) {
         self.forget_board(self.generation(), board);
@@ -1086,8 +1160,8 @@ impl Engine {
                     if q.discovering {
                         return q.later.pop_front();
                     }
-                    let job = q.columns.take().or_else(|| q.later.pop_front());
-                    q.discovering = job.as_ref().is_some_and(|j| matches!(j.cmd, Cmd::Columns { .. }));
+                    let job = q.columns.take().or_else(|| q.projects.pop_front()).or_else(|| q.later.pop_front());
+                    q.discovering = job.as_ref().is_some_and(|j| matches!(j.cmd, Cmd::Columns { .. } | Cmd::ProjectBoards { .. } | Cmd::BoardMembers { .. }));
                     job
                 }),
             };
@@ -1125,13 +1199,31 @@ impl Engine {
                     self.disk_done(false);
                     continue;
                 }
+                Err(Own::Cmd(Cmd::LoadBoardPrefs)) => {
+                    self.emit(Ev::BoardPrefs(crate::kanban::load().map_err(|e| e.to_string())));
+                    self.disk_done(false);
+                    continue;
+                }
+                Err(Own::Cmd(Cmd::SaveBoardPrefs(edit))) => {
+                    // Counted apart from the filters: told on closing as what it is.
+                    let failed = crate::kanban::save(&edit).err();
+                    if let Some(e) = &failed {
+                        eprintln!("jbb: não deu para guardar as preferências do quadro: {e}");
+                        lock(&self.queues).board_failed += 1;
+                    }
+                    self.disk_done(false);
+                    if failed.is_some() {
+                        self.emit(Ev::BoardPrefsNotSaved);
+                    }
+                    continue;
+                }
                 Err(Own::Cmd(account)) => {
                     self.account(account);
                     continue;
                 }
             };
             // A discovery frees its slot however it ends (run, or dropped with its session).
-            let _slot = matches!(cmd, Cmd::Columns { .. }).then(|| Discovery(&self));
+            let _slot = matches!(cmd, Cmd::Columns { .. } | Cmd::ProjectBoards { .. } | Cmd::BoardMembers { .. }).then(|| Discovery(&self));
             let _gathering = matches!(cmd, Cmd::Inbox { .. }).then(|| Gathering(&self));
             let _searching = matches!(cmd, Cmd::Prs { .. }).then(|| SearchingPrs(&self));
             let (cfg, client) = match self.session.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
@@ -1424,16 +1516,21 @@ impl Engine {
                 }
                 let s = store.as_ref();
                 let projects = s.map(Store::projects).unwrap_or_default();
+                let filters: Vec<Filter> = s.and_then(|s| s.get("filters")).unwrap_or_default();
+                // The favourite filters' lists too: opening one shows its last answer at once, as
+                // the built-in ones.
                 let lists = views::VIEWS
                     .iter()
-                    .filter_map(|v| s?.list(v.id, &views::jql_for(v, &projects.1)).map(|(c, at)| (v.id.to_owned(), c, at)))
+                    .map(|v| (v.id.to_owned(), views::jql_for(v, &projects.1)))
+                    .chain(filters.iter().map(|f| (crate::state::filter_view(f), f.jql.clone())))
+                    .filter_map(|(view, jql)| s?.list(&view, &jql).map(|(c, at)| (view, c, at)))
                     .collect();
                 self.emit_in(
                     id,
                     Ev::Booted {
                         me: s.and_then(|s| s.get("me")),
                         lists,
-                        filters: s.and_then(|s| s.get("filters")).unwrap_or_default(),
+                        filters,
                         projects,
                         capture_project: s.and_then(|s| s.get(CAPTURE_PROJECT)),
                     },
@@ -1532,12 +1629,21 @@ impl Engine {
                 }
                 self.emit_in(id, Ev::Detail { key, detail: detail.map(Box::new), cached: false, need, read });
             }
-            Cmd::Transitions { key, req } => {
-                let list = client.transitions(&key).map_err(|e| e.to_string());
+            Cmd::Transitions { key, req, issue } => {
+                let list = client.transitions(if issue.is_empty() { &key } else { &issue }).map_err(|e| e.to_string());
                 self.emit_in(id, Ev::Transitions { key, req, list });
             }
-            Cmd::Transition { key, id: transition, to } => {
-                let result = self.write(id, || client.transition(&key, &transition).map_err(|e| e.to_string()));
+            Cmd::Transition { key, id: transition, to, was } => {
+                let result = self.write(id, || {
+                    let target = was.as_ref().map_or(key.as_str(), |w| if w.issue.is_empty() { key.as_str() } else { w.issue.as_str() });
+                    if let Some(was) = was.as_ref().filter(|w| !w.status.is_empty()) {
+                        let (now, _) = client.status_of(target).map_err(|e| e.to_string())?;
+                        if now.id != was.status {
+                            return Err(format!("{key} está em {} no Jira, não onde estava; nada foi movido", now.name));
+                        }
+                    }
+                    client.transition(target, &transition).map_err(|e| e.to_string())
+                });
                 self.emit_in(id, Ev::Changed { key: key.clone(), change: Change::Card, what: format!("{key} → {to}"), result });
             }
             Cmd::Columns { key, project, status, req } => {
@@ -1552,10 +1658,39 @@ impl Engine {
                 let boards = boards.into_iter().filter(|b| b.column_of(&status).is_some()).collect();
                 self.emit_in(id, Ev::Columns { key, req, status, boards, epoch });
             }
-            Cmd::Advance { key, board, column, from } => {
+            Cmd::ProjectBoards { project } => {
+                let epoch = self.boards_epoch.load(Ordering::SeqCst);
+                const FRESH: std::time::Duration = std::time::Duration::from_secs(300);
+                let cached = lock(&self.boards).get(&(id, project.clone())).filter(|(at, _)| at.elapsed() < FRESH).map(|(at, b)| (b.clone(), true, *at));
+                let read = match cached {
+                    Some(b) => Ok(b),
+                    None => self.read_boards(client, id, project.clone()).ok_or_else(|| format!("Não deu para ler os boards de {project}")),
+                };
+                let complete = read.as_ref().is_ok_and(|(_, c, _)| *c);
+                let read_at = read.as_ref().map_or_else(|_| std::time::Instant::now(), |(_, _, at)| *at);
+                let statuses = client.project_statuses(&project).unwrap_or_else(|e| {
+                    eprintln!("jbb: status de {project}: {e}");
+                    Vec::new()
+                });
+                self.emit_in(id, Ev::ProjectBoards { project, boards: read.map(|(b, ..)| b), statuses, epoch, read_at, complete });
+            }
+            Cmd::BoardMembers { board, predicate, ids, seq } => {
+                let (picked, settled) = match client.members(&predicate, &ids) {
+                    Ok(m) => {
+                        let settled = m.settled.into_iter().chain(m.picked.iter().cloned()).collect();
+                        (m.picked, settled)
+                    }
+                    Err(e) => {
+                        eprintln!("jbb: cards do board {board}: {e}");
+                        (HashSet::new(), HashSet::new())
+                    }
+                };
+                self.emit_in(id, Ev::BoardMembers { predicate, seq, picked, settled });
+            }
+            Cmd::Advance { key, board, column, from, issue: was } => {
                 let mut seen = None;
                 let mut issue = String::new();
-                let result = self.advance(id, client, &key, &board, &column, &from, &mut seen, &mut issue);
+                let result = self.advance(id, client, &key, &board, &column, (&from, &was), &mut seen, &mut issue);
                 self.emit_in(id, Ev::Walked { key: key.clone(), status: seen, issue });
                 let what = match &result {
                     Ok(0) => format!("{key} já está em {column}"),
@@ -1572,6 +1707,17 @@ impl Engine {
                 let result = self.write(id, || client.assign(&key, to.as_ref().map(|u| u.account_id.as_str())).map_err(|e| e.to_string()));
                 let who = to.map_or_else(|| "ninguém".to_owned(), |u| u.name);
                 self.emit_in(id, Ev::Changed { key: key.clone(), change: Change::Card, what: format!("{key} atribuído a {who}"), result });
+            }
+            Cmd::TakeIfFree { key, issue, me } => {
+                let result = self.write(id, || {
+                    let target = if issue.is_empty() { key.as_str() } else { issue.as_str() };
+                    let (status, _, assigned) = client.status_and_assigned(target).map_err(|e| e.to_string())?;
+                    if assigned || status.category != jbb_core::model::Category::InProgress {
+                        return Ok(false);
+                    }
+                    client.assign(target, Some(&me.account_id)).map(|()| true).map_err(|e| e.to_string())
+                });
+                self.emit_in(id, Ev::Taken { key, result });
             }
             Cmd::Prs { key, project, summary } => {
                 let found = cfg_of(self, id).ok_or_else(|| "Sessão encerrada".to_owned()).and_then(|cfg| {
@@ -1631,7 +1777,7 @@ impl Engine {
                 }
                 self.emit_in(id, Ev::Jql { seq, cards });
             }
-            Cmd::Load | Cmd::SignIn(_) | Cmd::Forget | Cmd::SaveFilters { .. } | Cmd::LoadFilters { .. } | Cmd::Seen { .. } | Cmd::Identified { .. } | Cmd::KeepPrs { .. } | Cmd::MarkRead { .. } | Cmd::Triage { .. } | Cmd::Narrow { .. } => unreachable!("account and disk commands never reach `run`"),
+            Cmd::Load | Cmd::SignIn(_) | Cmd::Forget | Cmd::SaveFilters { .. } | Cmd::LoadFilters { .. } | Cmd::Seen { .. } | Cmd::Identified { .. } | Cmd::KeepPrs { .. } | Cmd::MarkRead { .. } | Cmd::Triage { .. } | Cmd::Narrow { .. } | Cmd::LoadBoardPrefs | Cmd::SaveBoardPrefs(_) => unreachable!("account and disk commands never reach `run`"),
         }
     }
 }
@@ -1688,14 +1834,57 @@ fn verified(cfg: Config) -> Result<Config, String> {
 
 #[cfg(test)]
 mod tests {
+    use jbb_core::state_db::Visit;
+
     use super::*;
+
+    /// The cache with `cards`, each issue `id` under `key` at version `ms`.
+    fn cache(cards: &[(&str, &str, i64)]) -> Store {
+        let mut s = Store::memory().expect("a store in memory");
+        let cards: Vec<Card> = cards.iter().map(|&(key, id, ms)| Card { id: id.into(), updated_ms: ms, ..crate::testing::card(key) }).collect();
+        s.put_cards(&cards).expect("stored");
+        s
+    }
+
+    fn visit(id: Option<&str>, key: &str) -> Visit {
+        Visit { issue_id: id.map(Into::into), key: key.into(), at_ms: 0, rev: 0 }
+    }
+
+    fn keys(cards: Vec<Card>) -> Vec<String> {
+        cards.into_iter().map(|c| c.key).collect()
+    }
+
+    #[test]
+    fn openings_show_each_issue_once_as_the_cache_has_it_newest() {
+        // Issue 1 moved from PAG-1 to OPS-1; PAG-3 opened before its id was known.
+        let cache = cache(&[("PAG-1", "1", 10), ("OPS-1", "1", 20), ("PAG-2", "2", 10), ("PAG-3", "3", 10)]);
+        let visits = [
+            visit(Some("1"), "PAG-1"), // its newest copy, under the new key
+            visit(None, "PAG-3"),      // by key
+            visit(Some("1"), "OPS-1"), // the same issue again
+            visit(None, "OPS-1"),      // and by its key
+            visit(Some("9"), "PAG-9"), // not in the cache
+            visit(Some("2"), "PAG-2"),
+        ];
+        assert_eq!(keys(shown_visits(&cache, &visits)), ["OPS-1", "PAG-3", "PAG-2"]);
+    }
+
+    #[test]
+    fn openings_shown_stop_at_the_ones_kept() {
+        let cards: Vec<(String, String)> = (1..=SEEN_SHOWN + 5).map(|i| (format!("PAG-{i}"), i.to_string())).collect();
+        let cache = cache(&cards.iter().map(|(k, id)| (k.as_str(), id.as_str(), 1)).collect::<Vec<_>>());
+        let visits: Vec<Visit> = cards.iter().map(|(k, id)| visit(Some(id), k)).collect();
+        let shown = keys(shown_visits(&cache, &visits));
+        assert_eq!(shown.len(), SEEN_SHOWN);
+        assert_eq!(shown.first().map(String::as_str), Some("PAG-1"));
+    }
 
     #[test]
     fn an_ended_session_takes_its_work_and_its_answers_with_it() {
         let e = Engine::idle();
         e.begin_session(Config::default(), true);
         let id = e.generation();
-        e.send(Cmd::Transition { key: "A-1".into(), id: "1".into(), to: "Feito".into() });
+        e.send(Cmd::Transition { key: "A-1".into(), id: "1".into(), to: "Feito".into(), was: None });
         e.emit_in(id, Ev::Me(User { account_id: "a".into(), name: "A".into() }));
         e.sign_out();
         assert!(lock(&e.queues).now.is_empty(), "queued work of the old session is gone");
@@ -1704,6 +1893,17 @@ mod tests {
         e.emit(Ev::SignedOut(Ok(())));
         let evs = e.drain();
         assert_eq!(evs.len(), 1, "only the session-less event survives: {evs:?}");
+    }
+
+    #[test]
+    fn a_newer_request_of_a_list_replaces_one_still_waiting() {
+        let e = Engine::idle();
+        let list = |id: &str, req| Cmd::List { id: id.into(), jql: "x".into(), req, reconcile: Vec::new() };
+        e.send(list("mine", 1));
+        e.send(list("sprint", 2));
+        e.send(list("mine", 3));
+        let reqs: Vec<(String, u64)> = lock(&e.queues).now.iter().filter_map(|j| if let Cmd::List { id, req, .. } = &j.cmd { Some((id.clone(), *req)) } else { None }).collect();
+        assert_eq!(reqs, [("sprint".to_owned(), 2), ("mine".to_owned(), 3)]);
     }
 
     #[test]

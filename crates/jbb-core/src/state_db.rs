@@ -494,28 +494,13 @@ fn to_ms(stamp: i64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Category, IssueType, Status};
+    use crate::test_support;
 
     fn card(key: &str, id: &str) -> Card {
-        Card {
-            key: key.into(),
-            id: id.into(),
-            summary: String::new(),
-            status: Status { id: "1".into(), name: "To Do".into(), category: Category::ToDo },
-            kind: IssueType { id: "1".into(), name: "Task".into(), subtask: false, level: 0 },
-            priority: None,
-            priority_id: String::new(),
-            assignee: None,
-            reporter: None,
-            project_key: "PAG".into(),
-            project_id: "1".into(),
-            project_name: "Pagamentos".into(),
-            parent: None,
-            labels: vec![],
-            created_ms: 0,
-            updated_ms: 0,
-        }
+        Card { id: id.into(), ..test_support::card(key) }
     }
+
+    const LEGACY_ISSUE: &str = "CREATE TABLE issue (key TEXT PRIMARY KEY, card TEXT, seen INTEGER);";
 
     fn plain(db: &StateDb, n: usize) -> Vec<(Option<String>, String, i64)> {
         db.visits(n).unwrap().into_iter().map(|v| (v.issue_id, v.key, v.at_ms)).collect()
@@ -563,6 +548,30 @@ mod tests {
     }
 
     #[test]
+    fn two_handles_share_budget_and_reject_an_obsolete_triage_update() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("acct").join("state.sqlite3");
+        let mut a = StateDb::open(&path, None).unwrap();
+        let mut b = StateDb::open(&path, None).unwrap();
+        for db in [&mut a, &mut b] {
+            assert_eq!(db.take_budget(150_000, 4, Spender::General).unwrap(), None);
+        }
+        assert_eq!(a.take_budget(150_000, 4, Spender::General).unwrap(), None);
+        assert_eq!(b.take_budget(150_000, 4, Spender::General).unwrap(), Some(30));
+        assert_eq!(b.take_budget(150_000, 4, Spender::Reserved).unwrap(), None);
+        assert_eq!(a.take_budget(150_000, 4, Spender::Reserved).unwrap(), Some(30));
+
+        let triage = Triage { state: TriageState::Muted, until_ms: None, at_version_ms: 3, set_ms: 4, had: 3 };
+        a.set_triage("6", Some(&triage)).unwrap();
+        let read = b.triages().unwrap().remove("6").unwrap();
+        assert_eq!(read, triage);
+        let changed = Triage { set_ms: 5, ..triage };
+        a.set_triage("6", Some(&changed)).unwrap();
+        assert!(!b.narrow_triage("6", &read, 1).unwrap());
+        assert_eq!(b.triages().unwrap()["6"], changed);
+    }
+
+    #[test]
     fn a_triage_is_narrowed_only_as_it_was_seen() {
         let mut db = StateDb::memory().unwrap();
         let t = Triage { state: TriageState::Muted, until_ms: None, at_version_ms: 3, set_ms: 4, had: 3 };
@@ -585,13 +594,14 @@ mod tests {
         db.visit(Some("6"), "PAG-6", 30).unwrap();
         db.visit(Some("7"), "PAG-7", 20).unwrap();
         db.visit(Some("6"), "PAG-6", 10).unwrap();
-        assert_eq!(keys(&db), ["PAG-6", "PAG-7"]);
+        assert_eq!(plain(&db, 10), [(Some("6".into()), "PAG-6".into(), 30), (Some("7".into()), "PAG-7".into(), 20)]);
         // Moved to another project: the same card, under its new key.
         db.visit(Some("7"), "OPS-1", 40).unwrap();
-        assert_eq!(keys(&db), ["OPS-1", "PAG-6"]);
+        let moved = [(Some("7".into()), "OPS-1".into(), 40), (Some("6".into()), "PAG-6".into(), 30)];
+        assert_eq!(plain(&db, 10), moved);
         // A late write of an older visit under the old key changes neither key nor time.
         db.visit(Some("7"), "PAG-7", 35).unwrap();
-        assert_eq!(plain(&db, 1)[0], (Some("7".into()), "OPS-1".into(), 40));
+        assert_eq!(plain(&db, 10), moved);
     }
 
     #[test]
@@ -602,7 +612,7 @@ mod tests {
         assert_eq!(db.provisional(10).unwrap().into_iter().map(|v| v.key).collect::<Vec<_>>(), ["PAG-1", "PAG-2"]);
         // Opened again, now with its id: one visit, the later time.
         db.visit(Some("100"), "PAG-1", 30).unwrap();
-        assert_eq!(plain(&db, 10)[0], (Some("100".into()), "PAG-1".into(), 50));
+        assert_eq!(plain(&db, 10), [(Some("100".into()), "PAG-1".into(), 50), (None, "PAG-2".into(), 20)]);
         // Found by its old key under a new one.
         db.resolve("PAG-2", "200", "OPS-9").unwrap();
         assert!(db.provisional(10).unwrap().is_empty());
@@ -620,16 +630,16 @@ mod tests {
 
     #[test]
     fn a_new_state_imports_the_old_cache_visits_in_milliseconds() {
-        let dir = std::env::temp_dir().join(format!("jbb-state-import-{}", std::process::id()));
-        config::private_dir(&dir).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
         let legacy = dir.join("old.sqlite3");
         let old = Connection::open(&legacy).unwrap();
-        old.execute_batch("CREATE TABLE issue (rid INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE, updated INTEGER NOT NULL, card TEXT NOT NULL, detail TEXT, seen INTEGER);").unwrap();
+        old.execute_batch(LEGACY_ISSUE).unwrap();
         let put = |key: &str, id: &str, seen: Option<i64>| {
-            old.execute("INSERT INTO issue (key, updated, card, seen) VALUES (?1, 0, ?2, ?3)", params![key, serde_json::to_string(&card(key, id)).unwrap(), seen]).unwrap();
+            old.execute("INSERT INTO issue (key, card, seen) VALUES (?1, ?2, ?3)", params![key, serde_json::to_string(&card(key, id)).unwrap(), seen]).unwrap();
         };
         put("PAG-1", "100", Some(1_700_000_000_000_000));
-        put("PAG-2", "", Some(1_700_000_001_000_000));
+        old.execute("INSERT INTO issue VALUES ('PAG-2', '{', 1700000001000000)", []).unwrap();
         // The same millisecond as PAG-2, a few microseconds later: on top of it.
         put("PAG-4", "", Some(1_700_000_001_000_400));
         put("PAG-3", "300", None);
@@ -648,25 +658,80 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(std::fs::metadata(&legacy).unwrap().permissions().mode() & 0o777, 0o644, "the old file is only read");
         }
-        // Resolving a key keeps the visit's place.
         db.resolve("PAG-4", "400", "PAG-4").unwrap();
-        assert_eq!(db.visits(10).unwrap().iter().map(|v| v.key.as_str()).collect::<Vec<_>>(), ["PAG-4", "PAG-2", "PAG-1"]);
-        drop(db);
-        // Opened again: nothing imported twice.
-        let mut db = StateDb::open(&path, Some(&legacy)).unwrap();
         db.visit(Some("900"), "PAG-9", 1).unwrap();
-        assert_eq!(db.visits(10).unwrap().len(), 4);
-        // A state of a newer schema is refused.
-        db.conn.pragma_update(None, "user_version", STEPS.len() as i64 + 1).unwrap();
+        let expected = [
+            (Some("400".into()), "PAG-4".into(), 1_700_000_001_000),
+            (None, "PAG-2".into(), 1_700_000_001_000),
+            (Some("100".into()), "PAG-1".into(), 1_700_000_000_000),
+            (Some("900".into()), "PAG-9".into(), 1),
+        ];
+        assert_eq!(plain(&db, 10), expected);
+        drop(db);
+        Connection::open(&legacy).unwrap().execute("INSERT INTO issue VALUES ('PAG-8', '{}', 1700000002000000)", []).unwrap();
+        let db = StateDb::open(&path, Some(&legacy)).unwrap();
+        assert_eq!(plain(&db, 10), expected, "new visits in the legacy cache are not imported again");
+    }
+
+    #[test]
+    fn a_future_state_schema_is_refused_with_its_visits_intact() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("acct").join("state.sqlite3");
+        let mut db = StateDb::open(&path, None).unwrap();
+        db.visit(Some("9"), "PAG-9", 1).unwrap();
+        let future = STEPS.len() as i64 + 1;
+        db.conn.pragma_update(None, "user_version", future).unwrap();
         drop(db);
         assert!(StateDb::open(&path, None).err().is_some_and(|e| e.contains("mais novo")));
-        let _ = std::fs::remove_dir_all(&dir);
+        let db = StateDb { conn: Connection::open(&path).unwrap() };
+        assert_eq!(db.conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), future);
+        assert_eq!(plain(&db, 10), [(Some("9".into()), "PAG-9".into(), 1)]);
+    }
+
+    #[test]
+    fn opens_v1_state_and_preserves_visits_and_the_revision_counter() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("acct").join("state.sqlite3");
+        std::fs::create_dir(path.parent().unwrap()).unwrap();
+        let v1 = Connection::open(&path).unwrap();
+        v1.execute_batch("
+            CREATE TABLE visit (
+                issue_id TEXT UNIQUE, key TEXT NOT NULL, at_ms INTEGER NOT NULL,
+                rev INTEGER NOT NULL DEFAULT 0, misses INTEGER NOT NULL DEFAULT 0, missed_ms INTEGER
+            );
+            CREATE UNIQUE INDEX visit_provisional ON visit (key) WHERE issue_id IS NULL;
+            CREATE TABLE counter (name TEXT PRIMARY KEY, value INTEGER NOT NULL);
+            INSERT INTO visit (issue_id, key, at_ms, rev) VALUES ('6', 'PAG-6', 40, 7), (NULL, 'PAG-7', 20, 8);
+            INSERT INTO counter VALUES ('rev', 41);
+            PRAGMA user_version = 1;
+        ").unwrap();
+        drop(v1);
+
+        let mut db = StateDb::open(&path, None).unwrap();
+        let visits = [
+            Visit { issue_id: Some("6".into()), key: "PAG-6".into(), at_ms: 40, rev: 7 },
+            Visit { issue_id: None, key: "PAG-7".into(), at_ms: 20, rev: 8 },
+        ];
+        assert_eq!(db.conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), STEPS.len() as i64);
+        assert_eq!(db.visits(10).unwrap(), visits);
+        db.visit(Some("6"), "OPS-1", 50).unwrap();
+        assert_eq!(db.visits(10).unwrap(), [
+            Visit { issue_id: Some("6".into()), key: "OPS-1".into(), at_ms: 50, rev: 42 },
+            visits[1].clone(),
+        ]);
+        db.mark_read("6", 9, None).unwrap();
+        assert_eq!(db.reads().unwrap()["6"], Read { version_ms: 9, frontier: Frontier::default() });
+        let triage = Triage { state: TriageState::Muted, until_ms: None, at_version_ms: 9, set_ms: 10, had: 0 };
+        db.set_triage("6", Some(&triage)).unwrap();
+        assert_eq!(db.triages().unwrap()["6"], triage);
+        assert_eq!(db.take_budget(150_000, 1, Spender::Reserved).unwrap(), None);
+        assert_eq!(db.take_budget(150_000, 1, Spender::Reserved).unwrap(), Some(30));
     }
 
     #[test]
     fn an_old_cache_without_visits_imports_nothing_and_a_broken_one_waits() {
-        let dir = std::env::temp_dir().join(format!("jbb-state-import-bad-{}", std::process::id()));
-        config::private_dir(&dir).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
         let legacy = dir.join("old.sqlite3");
         Connection::open(&legacy).unwrap().execute_batch("CREATE TABLE issue (key TEXT);").unwrap();
         assert!(StateDb::open(&dir.join("a").join("state.sqlite3"), Some(&legacy)).unwrap().visits(5).unwrap().is_empty());
@@ -677,7 +742,15 @@ mod tests {
         assert!(StateDb::open(&path, Some(&junk)).is_err());
         let raw = Connection::open(&path).unwrap();
         assert_eq!(raw.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(raw.query_row("SELECT count(*) FROM sqlite_master WHERE name = 'visit'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        drop(raw);
+        std::fs::remove_file(&junk).unwrap();
+        let repaired = Connection::open(&junk).unwrap();
+        repaired.execute_batch(LEGACY_ISSUE).unwrap();
+        repaired.execute("INSERT INTO issue VALUES ('PAG-2', '{}', 1700000000)", []).unwrap();
+        drop(repaired);
+        let db = StateDb::open(&path, Some(&junk)).unwrap();
+        assert_eq!(plain(&db, 5), [(None, "PAG-2".into(), 1_700_000_000_000)]);
     }
 
     #[test]
@@ -702,10 +775,14 @@ mod tests {
         let mut db = StateDb::memory().unwrap();
         db.visit(Some("1"), "PAG-1", 10).unwrap();
         let read = db.visits(1).unwrap().remove(0);
-        assert!(!db.missed(&read, DAY).unwrap());
-        // Another pass the same day counts nothing.
-        assert!(!db.missed(&read, DAY + 1).unwrap());
-        assert!(!db.missed(&read, 2 * DAY).unwrap());
+        for day in 1..MISSES {
+            assert!(!db.missed(&read, day * DAY).unwrap());
+            assert!(!db.missed(&read, day * DAY + 1).unwrap());
+            assert_eq!(db.visits(10).unwrap(), std::slice::from_ref(&read));
+        }
+        assert!(db.missed(&read, MISSES * DAY).unwrap());
+        assert!(!db.missed(&read, MISSES * DAY + 1).unwrap());
+        assert!(db.visits(10).unwrap().is_empty());
         // Opened again meanwhile (permission back): a 404 read before it changes nothing.
         db.visit(Some("1"), "PAG-1", 20).unwrap();
         // The reopening took a new row (the old one, gone, had the highest revision): its revision
@@ -728,24 +805,25 @@ mod tests {
 
     #[test]
     fn the_import_sees_commits_still_in_the_old_cache_wal_and_writes_nothing_there() {
-        let dir = std::env::temp_dir().join(format!("jbb-state-import-wal-{}", std::process::id()));
-        config::private_dir(&dir).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
         let legacy = dir.join("old.sqlite3");
         let old = Connection::open(&legacy).unwrap();
-        old.execute_batch("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; CREATE TABLE issue (key TEXT, card TEXT, seen INTEGER);").unwrap();
+        old.execute_batch("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;").unwrap();
+        old.execute_batch(LEGACY_ISSUE).unwrap();
         old.execute("INSERT INTO issue VALUES ('PAG-5', ?1, 1700000000000000)", [serde_json::to_string(&card("PAG-5", "500")).unwrap()]).unwrap();
-        let files = || {
-            let mut f: Vec<(String, u64)> = std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.path().is_file()).map(|e| (e.file_name().to_string_lossy().into_owned(), e.metadata().unwrap().len())).collect();
-            f.sort();
-            f
+        // Every file beside the old cache (its database, WAL and -shm, anything left there), by
+        // name, with its bytes. The new state goes in a folder of its own.
+        let contents = || {
+            let mut files: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap()).filter(|e| e.file_type().unwrap().is_file()).map(|e| (std::fs::read(e.path()).unwrap(), e.file_name().into_string().unwrap())).collect();
+            files.sort_by(|a, b| a.1.cmp(&b.1));
+            files
         };
-        let before = files();
-        assert!(before.iter().any(|(n, _)| n.ends_with("-wal")), "the commit waits in the WAL");
+        let before = contents();
+        assert!(before.iter().any(|(bytes, n)| n.ends_with("-wal") && !bytes.is_empty()), "the commit waits in the WAL");
         let db = StateDb::open(&dir.join("acct").join("state.sqlite3"), Some(&legacy)).unwrap();
-        assert_eq!(keys(&db), ["PAG-5"]);
-        assert_eq!(files(), before, "the old cache's files are untouched");
-        drop(old);
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(plain(&db, 10), [(Some("500".into()), "PAG-5".into(), 1_700_000_000_000)]);
+        assert_eq!(contents(), before, "the old cache's files are untouched");
     }
 
     #[test]

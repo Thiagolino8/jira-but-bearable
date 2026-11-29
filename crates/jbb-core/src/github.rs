@@ -228,7 +228,7 @@ mod tests {
         assert_eq!(branch("PAG-1214", "Pix: QR code expira antes do tempo mostrado na tela"), "PAG-1214-pix-qr-code-expira-antes-do-tempo");
         assert_eq!(branch("PAG-7", "Ação já concluída — revisão"), "PAG-7-acao-ja-concluida-revisao");
         assert_eq!(branch("PAG-8", "!!!"), "PAG-8");
-        assert!(branch("PAG-9", &"a".repeat(60)).len() <= "PAG-9-".len() + 40);
+        assert_eq!(branch("PAG-9", &"a".repeat(60)), format!("PAG-9-{}", "a".repeat(40)));
     }
 
     #[test]
@@ -265,8 +265,17 @@ mod tests {
 
     #[test]
     fn reads_what_gh_answers() {
-        let raw = r#"[{"number":5,"title":"PAG-1 x","state":"OPEN","isDraft":true,"reviewDecision":"","statusCheckRollup":null,"url":"u","headRefName":"PAG-1-x"}]"#;
+        let raw = r#"[{"number":5,"title":"PAG-1 x","state":"OPEN","isDraft":true,"reviewDecision":"APPROVED","statusCheckRollup":[{"status":"COMPLETED","conclusion":"SUCCESS"}],"url":"https://github.com/org/pagamentos/pull/5","headRefName":"PAG-1-x"},{"number":6,"title":"PAG-2 y","state":"MERGED","isDraft":false,"reviewDecision":"","statusCheckRollup":null,"url":"https://github.com/org/pagamentos/pull/6","headRefName":"PAG-2-y"}]"#;
         let prs: Vec<Pr> = serde_json::from_str(raw).unwrap();
-        assert_eq!((prs[0].state_label(), prs[0].review_label(), prs[0].checks()), ("Rascunho", None, Checks::None));
+        assert_eq!(prs, [Pr {
+            is_draft: true,
+            review_decision: Some("APPROVED".into()),
+            status_check_rollup: Some(vec![Check { status: Some("COMPLETED".into()), conclusion: Some("SUCCESS".into()), state: None }]),
+            ..pr(5, "PAG-1 x", "PAG-1-x", "OPEN")
+        // What gh says with no review and no checks yet: an empty decision and a null rollup.
+        }, Pr { review_decision: Some(String::new()), ..pr(6, "PAG-2 y", "PAG-2-y", "MERGED") }]);
+        let labels = |p: &Pr| (p.state_label(), p.review_label(), p.checks());
+        assert_eq!(labels(&prs[0]), ("Rascunho", Some("Aprovado"), Checks::Passing));
+        assert_eq!(labels(&prs[1]), ("Mesclado", None, Checks::None));
     }
 }

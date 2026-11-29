@@ -288,3 +288,33 @@ glyph!(
     "jbb-moon",
     r#"<path d="M13 9.6A5.4 5.4 0 1 1 6.4 3A4.4 4.4 0 0 0 13 9.6Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" fill="none"/>"#
 );
+glyph!(
+    BOARD,
+    "jbb-board",
+    r#"<rect x="2" y="2.5" width="3.4" height="11" rx="1" stroke="currentColor" stroke-width="1.2" fill="none"/><rect x="6.3" y="2.5" width="3.4" height="7.5" rx="1" stroke="currentColor" stroke-width="1.2" fill="none"/><rect x="10.6" y="2.5" width="3.4" height="9.2" rx="1" stroke="currentColor" stroke-width="1.2" fill="none"/>"#
+);
+glyph!(
+    LIST,
+    "jbb-list",
+    r#"<path d="M5.5 4H13.5M5.5 8H13.5M5.5 12H13.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/><circle cx="2.8" cy="4" r="0.9" fill="currentColor"/><circle cx="2.8" cy="8" r="0.9" fill="currentColor"/><circle cx="2.8" cy="12" r="0.9" fill="currentColor"/>"#
+);
+glyph!(
+    COLUMNS,
+    "jbb-columns",
+    r#"<rect x="2.2" y="2.8" width="11.6" height="10.4" rx="1.6" stroke="currentColor" stroke-width="1.2" fill="none"/><path d="M6.1 2.8V13.2M9.9 2.8V13.2" stroke="currentColor" stroke-width="1.2"/>"#
+);
+glyph!(
+    LANES,
+    "jbb-lanes",
+    r#"<rect x="2.2" y="2.8" width="11.6" height="10.4" rx="1.6" stroke="currentColor" stroke-width="1.2" fill="none"/><path d="M2.2 6.3H13.8M2.2 9.7H13.8" stroke="currentColor" stroke-width="1.2"/>"#
+);
+glyph!(
+    BOLT,
+    "jbb-bolt",
+    r#"<path d="M8.8 1.8L3.8 8.9H7.6L7 14.2L12.2 7.1H8.4Z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" fill="none"/>"#
+);
+glyph!(
+    CHEVRON_LEFT,
+    "jbb-chevron-left",
+    r#"<path d="M9.5 4.5L6 8L9.5 11.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#
+);

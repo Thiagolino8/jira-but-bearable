@@ -18,6 +18,10 @@ rune-theme-opencode.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
+[dev-dependencies]
+jbb-core = { workspace = true, features = ["test-support"] }
+tempfile = "3"
+
 # Installers and packages (`cargo packager --release`, run from the workspace root). The
 # window's app id, `jira-but-bearable`, ties the window to the desktop entry on Linux.
 [package.metadata.packager]
