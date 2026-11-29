@@ -1047,6 +1047,33 @@ mod tests {
     }
 
     #[test]
+    fn filter_choices_update_after_an_edit_and_a_list_refresh() {
+        use filters::Dim;
+
+        let mut rt = demo();
+        let at = rt.state.filter_at();
+        let status = rt.state.filter_choices(Dim::Status)[0].clone();
+        let initial_assignees = rt.state.filter_choices(Dim::Assignee).to_vec();
+        rt.state.toggle_filter(&at, Dim::Status, &status);
+        assert!(rt.state.filter_choices(Dim::Status)[0].checked);
+        assert_eq!(rt.state.filter_choices(Dim::Assignee), initial_assignees);
+        assert_eq!(rt.state.rows.iter().filter(|row| matches!(row, state::Row::Card(_))).count(), status.count);
+
+        rt.state.refresh();
+        let list = rt.state.list().unwrap();
+        let (jql, req) = (list.jql.clone(), list.req);
+        let mut cards = list.cards.clone();
+        cards[0].updated_ms += 1_000;
+        cards[0].assignee = None;
+        rt.state.engine.emit(Ev::List { id: "mine".into(), jql, req, cards: Ok(cards), projects: None });
+        rt.frame(0.1);
+
+        assert_ne!(rt.state.filter_choices(Dim::Assignee), initial_assignees);
+        assert!(rt.state.filter_choices(Dim::Status)[0].checked);
+        assert_eq!(rt.state.rows.iter().filter(|row| matches!(row, state::Row::Card(_))).count(), status.count);
+    }
+
+    #[test]
     fn failures_keep_their_order_around_the_filters_warning() {
         let mut rt = demo();
         let text = |rt: &Runtime<App>| rt.state.toast.as_ref().map(|t| t.text.clone());

@@ -1,6 +1,7 @@
 //! The app's state and everything that changes it: events from the engine, and the actions a
 //! key, a click or the palette can take. Views only read this.
 
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
@@ -297,6 +298,7 @@ pub struct App {
     pub lists: HashMap<String, ListState>,
     pub rows: Vec<Row>,
     pub rows_version: u64,
+    filter_choices: [OnceCell<Vec<Choice>>; Dim::ALL.len()],
     pub selected: Option<String>,
     pub details: HashMap<String, Detail>,
     detail_order: VecDeque<String>,
@@ -445,6 +447,7 @@ impl App {
             lists: HashMap::new(),
             rows: Vec::new(),
             rows_version: 0,
+            filter_choices: Default::default(),
             selected: None,
             details: HashMap::new(),
             detail_order: VecDeque::new(),
@@ -617,6 +620,11 @@ impl App {
     }
 
     pub fn rebuild_rows(&mut self) {
+        self.filter_choices = Default::default();
+        self.rebuild_filtered_rows();
+    }
+
+    fn rebuild_filtered_rows(&mut self) {
         if self.in_inbox() {
             self.rows = self.inbox_rows();
             self.rows_version += 1;
@@ -645,6 +653,12 @@ impl App {
     /// The open list's filters, if any are set.
     pub fn filter(&self) -> Option<&Filters> {
         self.list_filters.get(&self.current)
+    }
+
+    pub fn filter_choices(&self, dim: Dim) -> &[Choice] {
+        self.filter_choices[dim as usize].get_or_init(|| {
+            crate::filters::choices(self.cards(), dim, self.filter().unwrap_or(&Filters::default()))
+        })
     }
 
     /// The list (and account) the filters on screen belong to: a control built for them acts only
@@ -677,7 +691,12 @@ impl App {
         } else {
             self.list_filters.insert(self.current.clone(), f);
         }
-        self.rebuild_rows();
+        // Choice counts are over the full list and depend only on this dimension's picks.
+        match &e {
+            Edit::Change { dim, .. } | Edit::Clear(dim) => self.filter_choices[*dim as usize] = OnceCell::new(),
+            Edit::ClearAll => self.filter_choices = Default::default(),
+        }
+        self.rebuild_filtered_rows();
         self.save_filter(e);
     }
 
@@ -1837,6 +1856,7 @@ impl App {
         self.changed_unknown.clear();
         self.issue_ids.clear();
         self.rows.clear();
+        self.filter_choices = Default::default();
         self.rows_version += 1;
         self.selected = None;
         self.details.clear();

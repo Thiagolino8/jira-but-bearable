@@ -34,25 +34,27 @@ impl Dim {
 
     /// The card's value for this dimension: Jira's id, which survives renames, or the name for
     /// a card cached before ids were kept. "None" (no assignee, no priority) is the empty id.
-    pub fn key(self, c: &Card) -> Key {
-        let or = |id: &str, name: &str| if id.is_empty() { Key::Name(name.to_owned()) } else { Key::Id(id.to_owned()) };
+    fn key(self, c: &Card) -> Key<&str> {
+        fn id_or_name<'a>(id: &'a str, name: &'a str) -> Key<&'a str> {
+            if id.is_empty() { Key::Name(name) } else { Key::Id(id) }
+        }
         match self {
-            Dim::Kind => or(&c.kind.id, &c.kind.name),
-            Dim::Status => or(&c.status.id, &c.status.name),
-            Dim::Assignee => Key::Id(c.assignee.as_ref().map_or_else(String::new, |u| u.account_id.clone())),
-            Dim::Priority => c.priority.as_deref().map_or_else(|| Key::Id(String::new()), |p| or(&c.priority_id, p)),
-            Dim::Project => or(&c.project_id, &c.project_key),
+            Dim::Kind => id_or_name(&c.kind.id, &c.kind.name),
+            Dim::Status => id_or_name(&c.status.id, &c.status.name),
+            Dim::Assignee => Key::Id(c.assignee.as_ref().map_or("", |u| u.account_id.as_str())),
+            Dim::Priority => c.priority.as_deref().map_or(Key::Id(""), |p| id_or_name(&c.priority_id, p)),
+            Dim::Project => id_or_name(&c.project_id, &c.project_key),
         }
     }
 
     /// What the first version stored for the card (the name, the project key), still accepted.
-    fn name(self, c: &Card) -> Option<String> {
+    fn name(self, c: &Card) -> Option<&str> {
         match self {
-            Dim::Kind => Some(c.kind.name.clone()),
-            Dim::Status => Some(c.status.name.clone()),
+            Dim::Kind => Some(&c.kind.name),
+            Dim::Status => Some(&c.status.name),
             Dim::Assignee => None,
-            Dim::Priority => c.priority.clone(),
-            Dim::Project => Some(c.project_key.clone()),
+            Dim::Priority => c.priority.as_deref(),
+            Dim::Project => Some(&c.project_key),
         }
     }
 
@@ -70,10 +72,19 @@ impl Dim {
 }
 
 /// A value of a dimension: Jira's id, or (older cards and filters) the name.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Key {
-    Id(String),
-    Name(String),
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Key<T = String> {
+    Id(T),
+    Name(T),
+}
+
+impl Key<&str> {
+    fn owned(self) -> Key {
+        match self {
+            Key::Id(s) => Key::Id(s.to_owned()),
+            Key::Name(s) => Key::Name(s.to_owned()),
+        }
+    }
 }
 
 impl Key {
@@ -118,11 +129,11 @@ impl Chosen {
     }
 
     fn matches(&self, d: Dim, c: &Card) -> bool {
-        let by_name = d.name(c).is_some_and(|n| self.names.contains(&n));
+        let by_name = d.name(c).is_some_and(|n| self.names.contains(n));
         match d.key(c) {
-            Key::Id(id) => self.ids.contains_key(&id) || by_name,
+            Key::Id(id) => self.ids.contains_key(id) || by_name,
             // A card cached without its id: by name, or by the name a chosen id's cards went by.
-            Key::Name(n) => by_name || self.ids.values().any(|p| p.name.as_ref() == Some(&n)),
+            Key::Name(n) => by_name || self.ids.values().any(|p| p.name.as_deref() == Some(n)),
         }
     }
 }
@@ -269,16 +280,23 @@ pub struct Choice {
 /// it can still be unchecked). Labels that would read the same get told apart.
 pub fn choices(cards: &[Card], d: Dim, f: &Filters) -> Vec<Choice> {
     let chosen = f.0.get(&d);
-    let mut by: BTreeMap<Key, Choice> = BTreeMap::new();
-    // The chosen ids whose cards went by name `n`.
-    let aliases = |s: &Chosen, n: &str| -> Vec<(Key, String)> { s.ids.iter().filter(|(_, p)| p.name.as_deref() == Some(n)).map(|(id, p)| (Key::Id(id.clone()), p.label.clone())).collect() };
-    let mut add = |key: Key, label: String, c: &Card| {
-        // What the option edits: its own id or name, never a match through another.
-        let checked = chosen.is_some_and(|s| match &key {
-            Key::Id(id) => s.ids.contains_key(id),
-            Key::Name(n) => s.names.contains(n),
+    let mut by: BTreeMap<Key<&str>, Choice> = BTreeMap::new();
+    let mut add = |key, label: Option<&str>, c: &Card| {
+        let choice = by.entry(key).or_insert_with(|| {
+            // What the option edits: its own id or name, never a match through another.
+            let checked = chosen.is_some_and(|s| match key {
+                Key::Id(id) => s.ids.contains_key(id),
+                Key::Name(n) => s.names.contains(n),
+            });
+            Choice {
+                key: key.owned(),
+                label: label.map_or_else(|| d.display(c), str::to_owned),
+                count: 0,
+                checked,
+                name: d.name(c).map(str::to_owned),
+                project: c.project_key.clone(),
+            }
         });
-        let choice = by.entry(key.clone()).or_insert_with(|| Choice { key, label, count: 0, checked, name: d.name(c), project: c.project_key.clone() });
         choice.count += 1;
     };
     // Each card under every chosen option that lets it through (its id; its name, chosen as such
@@ -288,41 +306,43 @@ pub fn choices(cards: &[Card], d: Dim, f: &Filters) -> Vec<Choice> {
     let mut by_old_name = Vec::new();
     for c in cards {
         let own = d.key(c);
-        let mut under = Vec::new();
-        let mut aliased = false;
+        let mut added = false;
         if let Some(s) = chosen {
-            match &own {
-                Key::Id(id) if s.ids.contains_key(id) => under.push(own.clone()),
-                Key::Id(_) => {}
+            match own {
+                Key::Id(id) => {
+                    if s.ids.contains_key(id) {
+                        add(Key::Id(id), None, c);
+                        added = true;
+                    }
+                }
                 Key::Name(n) => {
-                    let a = aliases(s, n);
-                    aliased = !a.is_empty();
-                    by_old_name.extend(a.into_iter().map(|(k, l)| (k, l, c)));
+                    for (id, p) in s.ids.iter().filter(|(_, p)| p.name.as_deref() == Some(n)) {
+                        by_old_name.push((Key::Id(id.as_str()), p.label.as_str(), c));
+                        added = true;
+                    }
                 }
             }
-            if let Some(n) = d.name(c).filter(|n| s.names.contains(n)) {
-                under.push(Key::Name(n));
+            if let Some(n) = d.name(c).filter(|&n| s.names.contains(n)) {
+                add(Key::Name(n), None, c);
+                added = true;
             }
         }
-        if under.is_empty() && !aliased {
-            under.push(own);
-        }
-        for key in under {
-            add(key, d.display(c), c);
+        if !added {
+            add(own, None, c);
         }
     }
     for (key, label, c) in by_old_name {
-        add(key, label, c);
+        add(key, Some(label), c);
     }
     let mut orphans = Vec::new();
     if let Some(s) = chosen {
         for (id, p) in &s.ids {
-            if !by.contains_key(&Key::Id(id.clone())) {
+            if !by.contains_key(&Key::Id(id.as_str())) {
                 orphans.push(Choice { key: Key::Id(id.clone()), label: p.label.clone(), count: 0, checked: true, name: p.name.clone(), project: String::new() });
             }
         }
         for n in &s.names {
-            let shown = by.values().any(|c| c.name.as_ref() == Some(n) || c.key == Key::Name(n.clone()));
+            let shown = by.contains_key(&Key::Name(n.as_str())) || by.values().any(|c| c.name.as_ref() == Some(n));
             if !shown {
                 orphans.push(Choice { key: Key::Name(n.clone()), label: n.clone(), count: 0, checked: true, name: None, project: String::new() });
             }
@@ -389,8 +409,8 @@ fn empty_label(d: Dim) -> String {
 }
 
 /// "Status: Em andamento, A fazer" for a chip, naming values as the list's cards do.
-pub fn summary(cards: &[Card], d: Dim, f: &Filters) -> String {
-    let names: Vec<String> = choices(cards, d, f).into_iter().filter(|c| c.checked).map(|c| c.label).collect();
+pub fn summary(d: Dim, choices: &[Choice]) -> String {
+    let names: Vec<&str> = choices.iter().filter(|c| c.checked).map(|c| c.label.as_str()).collect();
     format!("{}: {}", d.label(), names.join(", "))
 }
 
@@ -588,7 +608,7 @@ mod tests {
         assert_eq!((&who[0].key, who[0].label.as_str(), who[0].count), (&Key::Id(String::new()), "Sem responsável", 2));
         assert_eq!(who[1].label, "Caio Moreira");
         pick(&cards, Dim::Status, &mut f, "A fazer");
-        assert_eq!(summary(&cards, Dim::Status, &f), "Status: A fazer, Bloqueado");
+        assert_eq!(summary(Dim::Status, &choices(&cards, Dim::Status, &f)), "Status: A fazer, Bloqueado");
     }
 
     #[test]

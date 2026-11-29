@@ -93,8 +93,8 @@ pub fn pane(s: &App, l: &'static Look, layer: &mut Vec<El>) -> El {
 /// dimension, each a checkbox.
 fn filter_menu(s: &App, l: &Look, layer: &mut Vec<El>) -> El {
     let k = &l.k;
-    let f = s.filter().cloned().unwrap_or_default();
-    let active = !f.is_empty();
+    let f = s.filter();
+    let active = f.is_some_and(|f| !f.is_empty());
     let trigger = IconButton::new(&theme::FUNNEL)
         .variant(if active { IconButtonVariant::Ghost } else { IconButtonVariant::GhostMuted })
         .control_size(ControlSize::Small)
@@ -104,20 +104,24 @@ fn filter_menu(s: &App, l: &Look, layer: &mut Vec<El>) -> El {
         .key("filter-button");
     // The dot that says filters are on: inside the button (the menu's trigger keeps its role).
     let trigger = if active { trigger.child(el().absolute(18.0, 3.0).w(6.0).h(6.0).radius(3.0).fill(l.accent).a11y_hidden()) } else { trigger };
-    let mut menu = Menu::new("filter-menu").trigger(trigger).open(s.menu == Some(Open::Filter)).on_close(|s: &mut App| s.menu = None).label("Filtrar lista").min_width(240.0);
-    let cards = s.cards();
+    let open = s.menu == Some(Open::Filter);
+    let mut menu = Menu::new("filter-menu").trigger(trigger).open(open).on_close(|s: &mut App| s.menu = None).label("Filtrar lista").min_width(240.0);
+    if !open {
+        return menu.build(k, layer);
+    }
     let at = s.filter_at();
     let mut any = false;
     for d in Dim::ALL {
-        let choices = filters::choices(cards, d, &f);
+        let choices = s.filter_choices(d);
         // A dimension every card shares narrows nothing, unless it's already chosen.
-        if choices.len() < 2 && !f.narrows(d) {
+        if choices.len() < 2 && !f.is_some_and(|f| f.narrows(d)) {
             continue;
         }
         any = true;
         menu = menu.group_label(d.label());
         for c in choices {
             let at = at.clone();
+            let c = c.clone();
             menu = menu.item(
                 MenuItem::new(c.label.clone())
                     .key(format!("filter-{d:?}-{}", c.key))
@@ -144,7 +148,6 @@ fn filter_menu(s: &App, l: &Look, layer: &mut Vec<El>) -> El {
 fn active_filters(s: &App, l: &Look) -> Option<El> {
     let k = &l.k;
     let f = s.filter()?;
-    let cards = s.cards();
     let at = s.filter_at();
     let chips = f.dims().map(|d| {
         let at = at.clone();
@@ -159,7 +162,7 @@ fn active_filters(s: &App, l: &Look) -> Option<El> {
             .border(1.0, k.c.border_weak)
             .fill(k.c.layer_01)
             .max_w(WIDTH - 32.0)
-            .child(text(filters::summary(cards, d, f)).font(k.ty.small).color(k.c.text_base).truncate().shrink().min_w(0.0))
+            .child(text(filters::summary(d, s.filter_choices(d))).font(k.ty.small).color(k.c.text_base).truncate().shrink().min_w(0.0))
             .child(
                 IconButton::new(&theme::CLOSE)
                     .variant(IconButtonVariant::GhostMuted)
