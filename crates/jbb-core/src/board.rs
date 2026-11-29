@@ -7,6 +7,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::Transition;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoardSummary {
+    pub id: u64,
+    pub name: String,
+}
+
 /// One column of a board: the workflow statuses mapped to it, by id.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Column {

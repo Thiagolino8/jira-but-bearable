@@ -8,7 +8,7 @@ use rune_kit::{ControlSize, IconButton, IconButtonVariant, Menu, MenuItem, Scrol
 use super::list;
 use crate::filters::{Dim, Key};
 use crate::kanban::{Col, Columns, Lane, Lanes, Layout};
-use crate::state::{App, BOARD_PAD, Menu as Open};
+use crate::state::{App, BOARD_PAD, BoardCatalog, Menu as Open};
 use crate::theme::{self, Look};
 
 pub const COL_W: f32 = 280.0;
@@ -90,20 +90,13 @@ fn header(s: &App, lay: &Layout, l: &Look, layer: &mut Vec<El>) -> El {
         Some(x) if x.fetched_ms > 0 => text(format!("atualizado {}", list::ago(x.fetched_ms.div_euclid(1000)))).font(k.ty.small).color(k.c.text_faint).key("board-status"),
         _ => el().key("board-status"),
     };
-    let source = match &lay.board {
-        Some((_, name)) => format!("Board {name}"),
-        None => match s.view_prefs().columns {
-            Columns::Board => "Por status (board ainda não lido)".to_owned(),
-            c => c.label().to_owned(),
-        },
-    };
     let top = row()
         .w_full()
         .gap(8.0)
         .center_y()
         .child(text(view.map_or(String::new(), |v| v.title.clone())).font(k.ty.body_medium).color(k.c.text_strong).truncate().shrink().min_w(60.0))
         .child(text(count).font(l.mono(11.0)).color(k.c.text_faint))
-        .child(chip(l, &source).key("board-source").shrink().min_w(0.0))
+        .child(board_picker(s, lay, l, layer))
         .child(el().grow(1.0))
         .child(switch(s, l));
     // People and hidden count give way (faded at the edge) so the tools stay in reach.
@@ -123,6 +116,14 @@ fn header(s: &App, lay: &Layout, l: &Look, layer: &mut Vec<El>) -> El {
                 .child(text("Mostrar").font(k.ty.small_medium).color(l.accent)),
         );
     }
+    let prefs = s.view_prefs();
+    let board_notice = if prefs.columns != Columns::Board {
+        None
+    } else if lay.board.is_some() {
+        (prefs.picked.is_some() && s.board_filter_unknown()).then_some("Filtro do board indisponível")
+    } else {
+        prefs.picked.map(|id| if s.picked_board_loading(id) { "Carregando colunas…" } else { "Colunas indisponíveis" })
+    };
     let under = row()
         .w_full()
         .gap(10.0)
@@ -130,6 +131,7 @@ fn header(s: &App, lay: &Layout, l: &Look, layer: &mut Vec<El>) -> El {
         .child(who)
         .child(el().grow(1.0))
         .child(status)
+        .children(board_notice.map(|label| text(label).font(k.ty.small).color(k.c.text_muted).truncate().shrink().min_w(0.0)))
         .child(columns_menu(s, lay, l, layer))
         .child(lanes_menu(s, l, layer))
         .child(auto_menu(s, l, layer))
@@ -137,9 +139,65 @@ fn header(s: &App, lay: &Layout, l: &Look, layer: &mut Vec<El>) -> El {
     col().key("board-header").w_full().px(20.0).pt(14.0).pb(12.0).gap(10.0).child(top).child(under).children(list::active_filters(s, l))
 }
 
-fn chip(l: &Look, t: &str) -> El {
+fn board_picker(s: &App, lay: &Layout, l: &Look, layer: &mut Vec<El>) -> El {
     let k = &l.k;
-    row().h(22.0).px(8.0).center_y().radius(k.radius.md).fill(k.c.layer_02).child(text(t.to_owned()).font(k.ty.small).color(k.c.text_muted).truncate().max_w(240.0))
+    let picked = s.view_prefs().picked;
+    let open = s.menu == Some(Open::BoardPicker);
+    let boards = match &s.board_catalog {
+        BoardCatalog::Ready { boards, .. } => boards.as_slice(),
+        _ => &[],
+    };
+    let name = match picked {
+        Some(id) => boards.iter().find(|b| b.id == id).map(|b| b.name.clone()).or_else(|| s.list_board().map(|b| b.name.clone())).unwrap_or_else(|| format!("Board #{id}")),
+        None => lay.board.as_ref().map_or_else(|| "Board do Jira".to_owned(), |(_, name)| name.clone()),
+    };
+    let trigger = row()
+        .key("board-picker")
+        .h(28.0)
+        .px(8.0)
+        .gap(6.0)
+        .center_y()
+        .shrink()
+        .min_w(0.0)
+        .radius(k.radius.md)
+        .fill(k.c.layer_02)
+        .cursor(rune::Cursor::Pointer)
+        .role("button")
+        .label(format!("Selecionar board do Jira · {name}"))
+        .on_press(|s: &mut App| s.open_menu(Open::BoardPicker))
+        .child(icon(&theme::BOARD, 14.0).color(k.c.icon_muted))
+        .child(text(name).font(k.ty.small_medium).color(k.c.text_muted).truncate().shrink().min_w(0.0).max_w(180.0))
+        .child(icon(&theme::CHEVRON_DOWN, 12.0).color(k.c.icon_muted));
+    let mut menu = Menu::new("board-picker-menu")
+        .trigger(trigger)
+        .open(open)
+        .on_close(|s: &mut App| s.menu = None)
+        .label("Board do Jira")
+        .min_width(260.0);
+    if open {
+        menu = menu.item(MenuItem::new("Automático").key("board-pick-auto").checked(picked.is_none()).on_select(|s: &mut App| {
+            s.pick_automatic_board();
+            s.menu = None;
+        }));
+        menu = menu.separator();
+        match &s.board_catalog {
+            BoardCatalog::Idle | BoardCatalog::Loading => menu = menu.item(MenuItem::new("Carregando boards…").disabled(true)),
+            BoardCatalog::Failed(error) => {
+                menu = menu.item(MenuItem::new("Tentar carregar os boards de novo").description(error.clone()).on_select(|s: &mut App| s.ask_board_catalog()));
+            }
+            BoardCatalog::Ready { .. } if boards.is_empty() => menu = menu.item(MenuItem::new("Nenhum board disponível").disabled(true)),
+            BoardCatalog::Ready { .. } => {
+                for b in boards {
+                    let id = b.id;
+                    menu = menu.item(MenuItem::new(b.name.clone()).key(format!("board-pick-{id}")).badge(format!("#{id}")).checked(picked == Some(id)).on_select(move |s: &mut App| {
+                        s.pick_board(id);
+                        s.menu = None;
+                    }));
+                }
+            }
+        }
+    }
+    menu.build(k, layer)
 }
 
 /// The people with cards on the board, as avatars: a press shows only theirs (with another,
@@ -197,18 +255,6 @@ fn columns_menu(s: &App, lay: &Layout, l: &Look, layer: &mut Vec<El>) -> El {
             s.set_columns(c);
             s.menu = None;
         }));
-    }
-    let boards = s.list_boards();
-    if boards.len() > 1 || (boards.len() == 1 && current != Columns::Board) {
-        menu = menu.separator().group_label("Board do Jira");
-        for b in boards {
-            let id = b.id;
-            let on = current == Columns::Board && lay.board.as_ref().is_some_and(|(x, _)| *x == id);
-            menu = menu.item(MenuItem::new(b.name.clone()).key(format!("board-pick-{id}")).checked(on).badge(b.columns.len().to_string()).on_select(move |s: &mut App| {
-                s.pick_board(id);
-                s.menu = None;
-            }));
-        }
     }
     let folded: Vec<&Col> = lay.cols.iter().filter(|c| s.folded(c)).collect();
     menu = menu.separator().item(MenuItem::new("Dobrar a coluna do card").key("board-fold").shortcut("X").disabled(s.selected.is_none()).on_select_tx(|s: &mut App, tx| {

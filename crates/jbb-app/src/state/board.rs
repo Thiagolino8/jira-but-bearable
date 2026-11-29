@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
-use jbb_core::board::Board;
+use jbb_core::board::{Board, BoardSummary};
 use jbb_core::model::{Card, Transition};
 use rune::{Drag, Phase, Tx};
 
@@ -73,8 +73,7 @@ pub struct Move {
     board: Option<BoardCopy>,
     /// To a column further right.
     forward: bool,
-    /// The project most of the list it was made on is in: until the board's filter answers, a
-    /// card of another is left out by the board.
+    /// The project whose cards may be assumed to belong before the board's filter answers.
     project: Option<String>,
     /// A walk is on its way; its `Ev::Changed` ends the move.
     walking: bool,
@@ -82,14 +81,28 @@ pub struct Move {
     choosing: bool,
 }
 
-/// A Jira board as one reading of a project's boards had it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) enum BoardSource {
+    Project(String),
+    Picked(u64),
+}
+
+#[derive(Default)]
+pub enum BoardCatalog {
+    #[default]
+    Idle,
+    Loading,
+    Ready { boards: Vec<BoardSummary>, until: f64 },
+    Failed(String),
+}
+
+/// A Jira board as one reading had it.
 #[derive(Clone, Debug)]
 pub struct BoardCopy {
     board: Board,
     /// The boards epoch it was read in (see `Engine::board_forgotten_since`).
     epoch: u64,
-    /// The project read.
-    project: String,
+    source: BoardSource,
     /// When Jira was read for it (none: not known).
     read_at: Option<Instant>,
 }
@@ -162,6 +175,8 @@ impl App {
         self.project_statuses.clear();
         self.rereads.clear();
         self.board_copies.clear();
+        self.board_catalog = BoardCatalog::Idle;
+        self.unavailable_picks.clear();
     }
 
     /// The project most of the open list's cards are in.
@@ -173,64 +188,95 @@ impl App {
         count.into_iter().max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(a.0))).map(|(p, _)| p.to_owned())
     }
 
-    /// The open list's project boards, as last read.
-    pub fn list_boards(&self) -> &[Board] {
-        self.main_project().and_then(|p| self.project_boards.get(&p)).map_or(&[][..], |(b, _)| b.as_slice())
+    pub fn ask_board_catalog(&mut self) {
+        if matches!(&self.board_catalog, BoardCatalog::Loading)
+            || matches!(&self.board_catalog, BoardCatalog::Ready { until, .. } if self.now < *until)
+        {
+            return;
+        }
+        self.board_catalog = BoardCatalog::Loading;
+        self.engine.send(Cmd::BoardCatalog);
     }
 
-    /// The Jira board whose columns the open list takes: the one picked for it (found among its
-    /// project's boards, whatever the list holds now), else the one of the list's project that
-    /// shows the most of its cards.
+    pub(super) fn board_catalog_arrived(&mut self, boards: Result<Vec<BoardSummary>, String>) {
+        self.board_catalog = match boards {
+            Ok(boards) => BoardCatalog::Ready { boards, until: self.now + BOARDS_FRESH },
+            Err(error) => BoardCatalog::Failed(error),
+        };
+    }
+
+    pub fn picked_board_loading(&self, id: u64) -> bool {
+        self.boards_asked.get(&BoardSource::Picked(id)) == Some(&None)
+    }
+
+    /// The Jira board picked for the list, or the project board that shows the most cards.
     pub fn list_board(&self) -> Option<&Board> {
         self.list_board_read().map(|(b, ..)| b)
     }
 
     /// [`App::list_board`] as the newest reading of it has it (see [`App::newest_copy`]), with
-    /// that reading's project, epoch and time.
-    fn list_board_read(&self) -> Option<(&Board, &str, u64, Option<Instant>)> {
+    /// that reading's source, epoch and time.
+    fn list_board_read(&self) -> Option<(&Board, BoardSource, u64, Option<Instant>)> {
         let v = self.kanban.views.get(&self.current);
         if let Some(id) = v.and_then(|v| v.picked) {
-            let project = v.and_then(|v| v.picked_project.clone()).or_else(|| self.main_project());
-            if let Some(p) = project.filter(|p| self.project_boards.get(p).is_some_and(|(bs, _)| bs.iter().any(|b| b.id == id))) {
-                return self.newest_copy(id, &p);
+            if self.unavailable_picks.contains(&id) {
+                return None;
             }
+            return self.newest_copy(id, &BoardSource::Picked(id)).or_else(|| {
+                let project = v.and_then(|v| v.picked_project.clone()).or_else(|| self.main_project())?;
+                self.newest_copy(id, &BoardSource::Project(project))
+            });
         }
         // Each of the project's boards judged as it is now, not as this reading had it.
         let main = self.main_project()?;
         let (bs, _) = self.project_boards.get(&main)?;
         let cards = self.cards();
-        let shows = |id: u64| self.newest_copy(id, &main).map_or(0, |(b, ..)| cards.iter().filter(|c| b.shows(&c.status.id)).count());
+        let source = BoardSource::Project(main);
+        let shows = |id: u64| self.newest_copy(id, &source).map_or(0, |(b, ..)| cards.iter().filter(|c| b.shows(&c.status.id)).count());
         let id = bs.iter().enumerate().max_by_key(|(i, b)| (shows(b.id), std::cmp::Reverse(*i))).map(|(_, b)| b.id)?;
-        self.newest_copy(id, &main)
+        self.newest_copy(id, &source)
     }
 
     /// Board `id` as the latest reading that brought it has it (a board of several projects is
     /// read with each, and one may know it remapped before another; a reading in part that left
     /// it out says nothing), else as `project`'s boards have it.
-    fn newest_copy(&self, id: u64, project: &str) -> Option<(&Board, &str, u64, Option<Instant>)> {
-        if let Some(c) = self.board_copies.get(&id).and_then(|by| by.values().max_by_key(|c| (c.read_at, c.project == project))) {
-            return Some((&c.board, c.project.as_str(), c.epoch, c.read_at));
+    fn newest_copy(&self, id: u64, source: &BoardSource) -> Option<(&Board, BoardSource, u64, Option<Instant>)> {
+        if let Some(c) = self.board_copies.get(&id).and_then(|by| by.values().max_by_key(|c| (c.read_at, &c.source == source))) {
+            return Some((&c.board, c.source.clone(), c.epoch, c.read_at));
         }
+        let BoardSource::Project(project) = source else { return None };
         let (p, (bs, e)) = self.project_boards.get_key_value(project)?;
-        bs.iter().find(|b| b.id == id).map(|b| (b, p.as_str(), *e, None))
+        bs.iter().find(|b| b.id == id).map(|b| (b, BoardSource::Project(p.clone()), *e, None))
     }
 
-    /// The projects whose boards the open board takes columns from: the list's, and the picked
-    /// board's.
-    fn board_projects(&self) -> Vec<String> {
-        let picked = self.kanban.views.get(&self.current).and_then(|v| v.picked.and(v.picked_project.clone()));
-        let mut ps: Vec<String> = self.main_project().into_iter().chain(picked).collect();
-        ps.dedup();
-        ps
+    fn board_sources(&self) -> impl Iterator<Item = BoardSource> + use<> {
+        let picked = self.kanban.views.get(&self.current).and_then(|v| v.picked);
+        self.main_project().map(BoardSource::Project).into_iter().chain(picked.map(BoardSource::Picked))
     }
 
-    /// Asks for the open board's project boards when the board would use them: once, then again
-    /// when the last reading is old, failed or came in part.
+    fn membership_project(&self, main: Option<String>) -> Option<String> {
+        let Some(v) = self.kanban.views.get(&self.current) else { return main };
+        let Some(id) = v.picked else { return main };
+        self.known_board_project(id, main).or_else(|| v.picked_project.clone())
+    }
+
+    fn known_board_project(&self, id: u64, project: Option<String>) -> Option<String> {
+        project.filter(|p| {
+            self.project_boards.get(p).is_some_and(|(boards, _)| boards.iter().any(|b| b.id == id))
+                || self.board_copies.get(&id).is_some_and(|copies| copies.contains_key(&BoardSource::Project(p.clone())))
+        })
+    }
+
+    pub fn board_filter_unknown(&self) -> bool {
+        self.list_board().is_some_and(|b| b.filter_id.is_none()) && self.membership_project(self.main_project()).is_none()
+    }
+
+    /// Reads the open board's sources again when the last reading is old, failed or incomplete.
     pub fn ask_boards(&mut self) {
         if !self.on_board() {
             return;
         }
-        for p in self.board_projects() {
+        for p in self.board_sources() {
             let due = match self.boards_asked.get(&p) {
                 None => true,
                 Some(Some(at)) => self.now >= *at,
@@ -345,11 +391,10 @@ impl App {
         // The board shown was found changed in Jira (by an advance, say): read again now, not
         // when its reading is due.
         // Once per finding (a reading that fails waits for its retry).
-        if let Some((b, p, e, _)) = self.list_board_read()
-            && self.engine.board_forgotten_since(b.id, e.max(self.rereads.get(p).copied().unwrap_or_default()))
+        if let Some((b, source, e, _)) = self.list_board_read()
+            && self.engine.board_forgotten_since(b.id, e.max(self.rereads.get(&source).copied().unwrap_or_default()))
         {
-            let p = p.to_owned();
-            self.reread_boards(&p);
+            self.reread_boards(source);
         }
         let mut next = self.next_board_ask();
         if next.is_some_and(|at| now >= at) {
@@ -364,7 +409,7 @@ impl App {
     /// When the open board next reads its boards, or asks again about a card of the list its
     /// filter left unanswered.
     fn next_board_ask(&self) -> Option<f64> {
-        let boards = self.board_projects().into_iter().filter_map(|p| self.boards_asked.get(&p).copied().flatten());
+        let boards = self.board_sources().filter_map(|source| self.boards_asked.get(&source).copied().flatten());
         let pending = (!self.members_asked.is_empty() && self.view_prefs().columns == Columns::Board)
             .then(|| self.list_board()?.predicate())
             .flatten()
@@ -375,24 +420,47 @@ impl App {
         boards.chain(retry).min_by(f64::total_cmp)
     }
 
-    fn read_boards(&mut self, project: String) {
-        self.boards_asked.insert(project.clone(), None);
-        self.engine.send(Cmd::ProjectBoards { project });
+    fn read_boards(&mut self, source: BoardSource) {
+        self.boards_asked.insert(source.clone(), None);
+        let cmd = match source {
+            BoardSource::Project(project) => Cmd::ProjectBoards { project },
+            BoardSource::Picked(board) => Cmd::BoardConfig { board },
+        };
+        self.engine.send(cmd);
     }
 
     /// Project `project`'s boards as Jira had them at `read_at` (read whole: `complete`).
-    pub(super) fn boards_arrived(&mut self, project: String, boards: Result<Vec<Board>, String>, statuses: Vec<jbb_core::model::Status>, (epoch, read_at): (u64, Instant), complete: bool) {
+    pub(super) fn boards_arrived(&mut self, project: String, boards: Result<Vec<Board>, String>, statuses: Vec<jbb_core::model::Status>, read: (u64, Instant), complete: bool) {
         if !statuses.is_empty() {
             self.project_statuses.insert(project.clone(), statuses);
         }
+        self.board_reads_arrived(BoardSource::Project(project), boards, read, complete);
+    }
+
+    pub(super) fn board_config_arrived(&mut self, id: u64, board: Result<Option<Board>, String>, read: (u64, Instant)) {
+        self.board_reads_arrived(BoardSource::Picked(id), board.map(|b| b.into_iter().collect()), read, true);
+    }
+
+    fn board_reads_arrived(&mut self, source: BoardSource, boards: Result<Vec<Board>, String>, (epoch, read_at): (u64, Instant), complete: bool) {
         match boards {
             // A board was found changed while these were read: they may hold it as it was.
-            Ok(_) if epoch != self.engine.boards_epoch() => self.read_boards(project),
+            Ok(_) if epoch != self.engine.boards_epoch() => self.read_boards(source),
             // Older than what's here.
-            Ok(_) if self.project_boards.get(&project).is_some_and(|(_, e)| *e > epoch) => {}
+            Ok(_) if matches!(&source, BoardSource::Project(project) if self.project_boards.get(project).is_some_and(|(_, e)| *e > epoch)) => {}
             Ok(b) => {
-                let again = if complete { BOARDS_FRESH } else { BOARDS_RETRY };
-                self.boards_asked.insert(project.clone(), Some(self.now + again));
+                let missing = match source {
+                    BoardSource::Picked(id) if b.is_empty() => {
+                        self.unavailable_picks.insert(id);
+                        Some(id)
+                    }
+                    BoardSource::Picked(id) => {
+                        self.unavailable_picks.remove(&id);
+                        None
+                    }
+                    BoardSource::Project(_) => None,
+                };
+                let again = if complete && missing.is_none() { BOARDS_FRESH } else { BOARDS_RETRY };
+                self.boards_asked.insert(source.clone(), Some(self.now + again));
                 // A move still deciding is called off when its board comes back remapped, read
                 // with its copy's project or later than its copy (an older copy another project
                 // still holds says nothing), or gone from its copy's project read whole: it may no
@@ -403,8 +471,8 @@ impl App {
                     .filter(|(_, m)| {
                         !m.walking
                             && m.board.as_ref().is_some_and(|c| match b.iter().find(|x| x.id == c.board.id) {
-                                Some(now) => *now != c.board && (c.project == project || c.read_at.is_none_or(|t| read_at > t)),
-                                None => complete && c.project == project,
+                                Some(now) => *now != c.board && (c.source == source || c.read_at.is_none_or(|t| read_at > t)),
+                                None => (complete && c.source == source) || (missing == Some(c.board.id) && c.read_at.is_none_or(|t| read_at > t)),
                             })
                     })
                     .map(|(k, _)| k.clone())
@@ -417,28 +485,29 @@ impl App {
                 // made before dropped.
                 let read: Vec<String> = b.iter().filter_map(Board::predicate).collect();
                 self.doubt_members(|p| read.iter().any(|r| r == p));
-                // Each board's copy as this project reads it, unless it read one later already. One
-                // this project no longer has, read whole, goes: only its copy (others' stand).
+                // Each board's copy from this source. A complete reading removes its missing copies.
                 for x in &b {
                     let by = self.board_copies.entry(x.id).or_default();
-                    if by.get(&project).is_none_or(|c| c.read_at.is_none_or(|t| read_at >= t)) {
-                        by.insert(project.clone(), BoardCopy { board: x.clone(), epoch, project: project.clone(), read_at: Some(read_at) });
+                    if by.get(&source).is_none_or(|c| c.read_at.is_none_or(|t| read_at >= t)) {
+                        by.insert(source.clone(), BoardCopy { board: x.clone(), epoch, source: source.clone(), read_at: Some(read_at) });
                     }
                 }
                 if complete {
                     for (id, by) in &mut self.board_copies {
                         if !b.iter().any(|x| x.id == *id) {
-                            by.remove(&project);
+                            by.remove(&source);
                         }
                     }
                     self.board_copies.retain(|_, by| !by.is_empty());
                 }
-                self.project_boards.insert(project, (b, epoch));
+                if let BoardSource::Project(project) = source {
+                    self.project_boards.insert(project, (b, epoch));
+                }
                 self.ask_members();
             }
             Err(e) => {
                 eprintln!("jbb: {e}");
-                self.boards_asked.insert(project, Some(self.now + BOARDS_RETRY));
+                self.boards_asked.insert(source, Some(self.now + BOARDS_RETRY));
             }
         }
     }
@@ -451,13 +520,14 @@ impl App {
     pub fn board_layout(&self) -> Layout {
         let moving: HashMap<String, String> = self.moving.iter().map(|(k, m)| (k.clone(), m.col.id.clone())).collect();
         let project = self.main_project();
+        let membership_project = self.membership_project(project.clone());
         let board = self.list_board();
         let input = kanban::Input {
             prefs: self.view_prefs(),
             board,
             members: board.and_then(Board::predicate).and_then(|p| self.board_members.get(&p)),
             statuses: project.as_deref().and_then(|p| self.project_statuses.get(p)).map_or(&[][..], Vec::as_slice),
-            project: project.as_deref(),
+            project: membership_project.as_deref(),
             done_since: self.kanban.hide_old_done.then(|| (self.clock)() / 1000 - kanban::OLD_DONE_DAYS * 86_400),
             me: self.me.as_ref().map(|u| u.account_id.as_str()),
             moving: &moving,
@@ -548,10 +618,16 @@ impl App {
         self.edit_prefs(Edit::HideOldDone(on));
     }
 
-    /// Takes board `id` (one of [`App::list_boards`]) columns for the open list.
+    /// Takes board `id`'s columns for the open list.
     pub fn pick_board(&mut self, id: u64) {
-        self.edit_view(ViewEdit::Pick(id, self.main_project()));
-        self.ask_members();
+        let project = self.known_board_project(id, self.main_project());
+        self.edit_view(ViewEdit::Pick(id, project));
+        self.ask_boards();
+    }
+
+    pub fn pick_automatic_board(&mut self) {
+        self.edit_view(ViewEdit::AutoBoard);
+        self.ask_boards();
     }
 
     /// Folds column `id` of the open list down to its count, or opens it again.
@@ -671,6 +747,10 @@ impl App {
     /// Jira board's columns on the way (`Prefs::walk`). Shown there at once.
     pub fn move_to(&mut self, key: &str, l: &Layout, to: usize, tx: &mut Tx) {
         let Some(col) = l.cols.get(to).cloned() else { return };
+        if l.board.is_none() && self.view_prefs().columns == Columns::Board && self.view_prefs().picked.is_some() {
+            self.toast("As colunas do board escolhido ainda não estão disponíveis".into(), true);
+            return;
+        }
         if !col.takes_cards() {
             self.toast(format!("“{}” mostra cards fora do board; não dá para mover para lá", col.title), true);
             return;
@@ -692,8 +772,8 @@ impl App {
         if let Some((b, p, e, _)) = self.list_board_read().filter(|(b, ..)| l.board.as_ref().is_some_and(|(id, _)| *id == b.id))
             && self.engine.board_forgotten_since(b.id, e)
         {
-            let (name, p) = (b.name.clone(), p.to_owned());
-            self.reread_boards(&p);
+            let name = b.name.clone();
+            self.reread_boards(p);
             self.toast(format!("O board {name} mudou no Jira; relendo as colunas. Tente de novo em instantes"), true);
             return;
         }
@@ -715,24 +795,22 @@ impl App {
         let req = self.ask_moves(key);
         // The copy shown, with the reading it came from (the list's project's or the picked
         // board's, not necessarily the card's).
-        let board = self.list_board_read().filter(|(b, ..)| l.board.as_ref().is_some_and(|(id, _)| *id == b.id)).map(|(b, p, epoch, read_at)| BoardCopy { board: b.clone(), epoch, project: p.to_owned(), read_at });
-        self.moving.insert(key.to_owned(), Move { col, req, card, board, forward: from.is_some_and(|f| to > f), project: self.main_project(), walking: false, choosing: false });
+        let board = self.list_board_read().filter(|(b, ..)| l.board.as_ref().is_some_and(|(id, _)| *id == b.id)).map(|(b, source, epoch, read_at)| BoardCopy { board: b.clone(), epoch, source, read_at });
+        let project = self.membership_project(self.main_project());
+        self.moving.insert(key.to_owned(), Move { col, req, card, board, forward: from.is_some_and(|f| to > f), project, walking: false, choosing: false });
         self.resolve_move(key);
     }
 
-    /// Whether the board shown leaves card `key` out (shown "Fora do board" whatever its status,
-    /// so no column of the board takes it): its filter doesn't pick it, or, until that's known,
-    /// it's of another project than the list's.
+    /// Whether the card is shown under "Fora do board" regardless of status.
     fn off_board(&self, key: &str) -> bool {
-        self.card(key).is_some_and(|c| self.left_out(c, self.list_board().and_then(Board::predicate).as_deref(), self.main_project().as_deref()))
+        self.card(key).is_some_and(|c| self.left_out(c, self.list_board().and_then(Board::predicate).as_deref(), self.membership_project(self.main_project()).as_deref()))
     }
 
-    /// Whether a board by filter `filter`, shown for a list mostly of project `project`, leaves
-    /// card `c` out: the filter doesn't pick it, or, until that's known, it's of another project.
+    /// Uses the board's filter when known and the associated project as the fallback.
     fn left_out(&self, c: &Card, filter: Option<&str>, project: Option<&str>) -> bool {
         match filter.and_then(|p| self.member_in(p, c)) {
             Some(member) => !member,
-            None => project.is_some_and(|p| p != c.project_key),
+            None => project.is_none_or(|p| p != c.project_key),
         }
     }
 
@@ -768,8 +846,8 @@ impl App {
 
     /// Move `m`'s board turned out changed: the boards it was read with are read again.
     fn forget_board_of(&mut self, m: &Move) {
-        let p = m.board.as_ref().map_or_else(|| m.card.project_key.clone(), |c| c.project.clone());
-        self.reread_boards(&p);
+        let source = m.board.as_ref().map_or_else(|| BoardSource::Project(m.card.project_key.clone()), |c| c.source.clone());
+        self.reread_boards(source);
     }
 
     /// Whether a card moved now would become mine (`Prefs::take_on_start`), once it lands "in
@@ -881,13 +959,13 @@ impl App {
         self.next_choice();
     }
 
-    /// Project `p`'s boards may have changed: read again, unless already on their way. The copies
+    /// The source's boards may have changed: read again, unless already on their way. The copies
     /// here stay meanwhile: a move on one found changed is called off by itself (see
     /// [`App::board_gone`]), and moves on the others go on.
-    fn reread_boards(&mut self, p: &str) {
-        self.rereads.insert(p.to_owned(), self.engine.boards_epoch());
-        if self.boards_asked.get(p) != Some(&None) {
-            self.read_boards(p.to_owned());
+    fn reread_boards(&mut self, source: BoardSource) {
+        self.rereads.insert(source.clone(), self.engine.boards_epoch());
+        if self.boards_asked.get(&source) != Some(&None) {
+            self.read_boards(source);
         }
     }
 

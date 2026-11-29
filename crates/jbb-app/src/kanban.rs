@@ -77,7 +77,7 @@ pub struct ViewPrefs {
     pub collapsed: BTreeSet<String>,
     /// The Jira board whose columns it takes (else the one that shows the most of its cards).
     pub picked: Option<u64>,
-    /// The project `picked` is a board of: its boards are read for it whatever the list holds.
+    /// A known project of `picked`, used until the board's filter answers.
     pub picked_project: Option<String>,
 }
 
@@ -127,6 +127,7 @@ pub enum ViewEdit {
     Fold(String, bool),
     /// Board `0`, of project `1`, picked (its columns taken).
     Pick(u64, Option<String>),
+    AutoBoard,
 }
 
 impl Edit {
@@ -144,6 +145,10 @@ impl Edit {
                         v.picked = Some(*board);
                         v.picked_project.clone_from(project);
                         v.columns = Columns::Board;
+                    }
+                    ViewEdit::AutoBoard => {
+                        v.picked = None;
+                        v.picked_project = None;
                     }
                 }
             }
@@ -251,8 +256,7 @@ pub struct Input<'a> {
     pub members: Option<&'a HashMap<String, (bool, i64)>>,
     /// Every status of the project, when known: a column each by status, the empty ones too.
     pub statuses: &'a [Status],
-    /// The list's project: until the board's filter is known to pick a card, those of others are
-    /// off it, whatever their status.
+    /// The project whose cards can be assumed to belong until the board's filter answers.
     pub project: Option<&'a str>,
     /// Done cards last updated before this (Unix seconds) are left off.
     pub done_since: Option<i64>,
@@ -304,7 +308,7 @@ pub fn layout(cards: &[Card], shown: &[usize], input: &Input<'_>) -> Layout {
         }
         if board.is_some() {
             let member = input.members.and_then(|m| m.get(&c.id)).filter(|(_, at)| *at == c.updated_ms).map(|(m, _)| *m);
-            if !member.unwrap_or_else(|| input.project.is_none_or(|p| p == c.project_key)) {
+            if !member.unwrap_or_else(|| input.project.is_some_and(|p| p == c.project_key)) {
                 return None;
             }
         }

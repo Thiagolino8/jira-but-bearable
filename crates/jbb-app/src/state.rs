@@ -21,7 +21,7 @@ mod capture;
 mod inbox;
 #[cfg(test)]
 mod tests;
-pub use board::{BOARD_PAD, Dragging, Move, MoveChoice};
+pub use board::{BOARD_PAD, BoardCatalog, Dragging, Move, MoveChoice};
 pub use capture::Capture;
 pub use inbox::{Inbox, VIEW as INBOX};
 
@@ -162,6 +162,7 @@ pub enum Menu {
     Filter,
     /// Until when to snooze the selected card of the inbox.
     Snooze,
+    BoardPicker,
     /// The board's columns, lanes and automations.
     BoardColumns,
     BoardLanes,
@@ -485,20 +486,20 @@ pub struct App {
     members_unchecked: HashMap<String, HashSet<String>>,
     /// The last ask of `members_asked`.
     members_seq: u64,
-    /// By board id, then project: each Jira board as the latest reading of that project that
-    /// brought it has it.
-    board_copies: HashMap<u64, HashMap<String, board::BoardCopy>>,
-    /// By project: the boards epoch when its boards were last read again for one found changed.
-    rereads: HashMap<String, u64>,
+    board_copies: HashMap<u64, HashMap<board::BoardSource, board::BoardCopy>>,
+    /// The boards epoch when a source was last reread for a board found changed.
+    rereads: HashMap<board::BoardSource, u64>,
     /// Every status of each project, as last read with its boards.
     project_statuses: HashMap<String, Vec<jbb_core::model::Status>>,
     /// Other cards' choices, asked one at a time after it.
     choices_waiting: Vec<MoveChoice>,
     /// Each project's Jira boards (by key) as last read, with the boards epoch of that reading.
     pub project_boards: HashMap<String, (Vec<Board>, u64)>,
-    /// Projects whose boards were asked for in this session: when they are read again (`None`:
+    /// Sources asked for in this session: when they are read again (`None`:
     /// on their way).
-    boards_asked: HashMap<String, Option<f64>>,
+    boards_asked: HashMap<board::BoardSource, Option<f64>>,
+    pub board_catalog: board::BoardCatalog,
+    unavailable_picks: HashSet<u64>,
     /// Moves to another column still deciding how to get there, by card.
     pub moving: HashMap<String, Move>,
     /// The request, status and issue (by id) the board last asked a card's transitions for.
@@ -611,6 +612,8 @@ impl App {
             project_statuses: HashMap::new(),
             project_boards: HashMap::new(),
             boards_asked: HashMap::new(),
+            board_catalog: board::BoardCatalog::default(),
+            unavailable_picks: HashSet::new(),
             moving: HashMap::new(),
             move_asks: HashMap::new(),
             take_after: HashMap::new(),
@@ -1198,6 +1201,10 @@ impl App {
                 if let Some(key) = self.selected.clone().filter(|k| self.unconfirmed(k)) {
                     self.tell_unconfirmed(&key);
                 }
+            }
+            Menu::BoardPicker => {
+                self.menu = Some(m);
+                self.ask_board_catalog();
             }
             m => self.menu = Some(m),
         }
@@ -2756,6 +2763,8 @@ impl App {
                 }
             }
             Ev::ProjectBoards { project, boards, statuses, epoch, read_at, complete } => self.boards_arrived(project, boards, statuses, (epoch, read_at), complete),
+            Ev::BoardCatalog(boards) => self.board_catalog_arrived(boards),
+            Ev::BoardConfig { id, board, epoch, read_at } => self.board_config_arrived(id, board, (epoch, read_at)),
             Ev::Taken { key, result } => self.taken(key, result),
             Ev::BoardMembers { predicate, seq, picked, settled } => self.members_arrived(&predicate, seq, &picked, settled),
             Ev::BoardPrefs(prefs) => self.board_prefs_arrived(prefs),
