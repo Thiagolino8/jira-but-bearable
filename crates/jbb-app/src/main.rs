@@ -369,7 +369,17 @@ mod tests {
     fn demo() -> Runtime<App> {
         let mut app = App::new(Engine::idle());
         scene_demo(&mut app);
-        let mut rt = Runtime::new(app, ui::view, (1320.0, 840.0), Env { system_dark: true, scale: 1.0 });
+        let text = rune::text::TextSystem::new(
+            rune_theme_opencode::FONTS,
+            rune_theme_opencode::FAMILIES,
+        );
+        let mut rt = Runtime::with_text(
+            app,
+            ui::view,
+            (1320.0, 840.0),
+            Env { system_dark: true, scale: 1.0 },
+            text,
+        );
         rt.poll = Some(poll);
         rt.on_key = Some(on_key);
         rt.frame(0.0);
