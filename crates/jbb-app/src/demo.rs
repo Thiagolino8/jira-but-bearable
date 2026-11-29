@@ -205,7 +205,7 @@ fn inbox(now: i64, mine: &[Card], grabs: &[Card], rafa: &User) -> InboxData {
     let row = |key: &str, facts: Facts| Row { card: find(key), facts, found: Vec::new(), partial: false };
     let mut review = row(
         "PAG-1209",
-        Facts { column: Some(ColumnTime { column: "Em revisão".into(), since_ms: now - 14 * DAY, median_ms: 4 * DAY, limit: false, statuses: Vec::new(), board: true }), ..Facts::default() },
+        Facts { column: Some(ColumnTime { column: "Em revisão".into(), since_ms: now - 5 * DAY, median_ms: 4 * DAY, limit: false, statuses: Vec::new(), board: true }), ..Facts::default() },
     );
     review.found = vec![Comment {
         id: "31".into(),

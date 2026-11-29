@@ -14,6 +14,7 @@ use crate::time;
 
 const DAY_MS: i64 = 86_400_000;
 const HOUR_MS: i64 = 3_600_000;
+const COLUMN_MAX_STEPS: i64 = 4;
 
 /// What each signal is worth, and where the bands start: `[inbox]` in `settings.toml`.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -28,7 +29,7 @@ pub struct Weights {
     pub comment: i32,
     /// On top of `comment`, when it mentions me.
     pub mention: i32,
-    /// Per step of time in the column: 2×, 3× and 4× (or more) the median.
+    /// Per step of time in the column: 2× through 5× the median (or half the fixed limit).
     pub column_step: i32,
     pub blocks: i32,
     pub flag: i32,
@@ -180,8 +181,7 @@ impl Weights {
         None
     }
 
-    /// The time in a column past which a card counts as slow when the column has too few cards
-    /// to tell a median: 5 d in progress, 3 d in a review column, none otherwise.
+    /// The latest a card starts counting as slow: 5 d in progress, 3 d in a review column.
     pub fn fixed_limit(&self, column: &str, category: Category) -> Option<i64> {
         let column = column.trim().to_lowercase();
         if self.review_columns.iter().any(|c| c.trim().to_lowercase() == column) {
@@ -318,10 +318,14 @@ pub struct ColumnTime {
 }
 
 impl ColumnTime {
-    /// The time each step counts by: the median, or half the fixed limit (so the first step,
-    /// twice it, is the limit).
-    fn unit(&self) -> i64 {
-        if self.limit { self.median_ms / 2 } else { self.median_ms }
+    /// The step size and the fixed limit, if used. The first step is twice the step size.
+    fn benchmark(&self, weights: &Weights, category: Category) -> (i64, Option<i64>) {
+        let limit = if self.limit {
+            Some(self.median_ms)
+        } else {
+            weights.fixed_limit(&self.column, category).filter(|ms| self.median_ms <= 0 || ms / 2 < self.median_ms)
+        };
+        (limit.map_or(self.median_ms, |ms| ms / 2), limit)
     }
 }
 
@@ -509,14 +513,12 @@ pub fn score(card: &Card, f: &Facts, w: &Weights, now_ms: i64, tz: &Zone) -> Sco
             add(Signal::Mention, w.mention, format!("{} te mencionou", first_name(&m.author)));
         }
     }
-    if let Some(col) = &f.column
-        && col.unit() > 0
-    {
+    if let Some(col) = &f.column {
+        let (unit, limit) = col.benchmark(w, card.status.category);
         let spent = (now_ms - col.since_ms).max(0);
-        let times = spent / col.unit();
-        if times >= 2 {
-            let steps = (times - 1).min(3) as i32;
-            let why = if col.limit { format!("limite de {}", days_label(col.median_ms)) } else { format!("{times}× a mediana") };
+        if let Some(times) = spent.checked_div(unit).filter(|&times| times >= 2) {
+            let steps = (times - 1).min(COLUMN_MAX_STEPS) as i32;
+            let why = limit.map_or_else(|| format!("{times}× a mediana"), |ms| format!("limite de {}", days_label(ms)));
             add(Signal::Column, w.column_step * steps, format!("{} em {} ({why})", days_label(spent), col.column));
         }
     }
@@ -574,16 +576,16 @@ fn first_name(name: &str) -> &str {
 }
 
 /// The moments after `now_ms` at which `card`'s score changes with no new data: my question's
-/// working hours running out, the column crossing 2×, 3× and 4× its median, the reopening leaving its 7 days, the sprint's last two
-/// days, and the local midnights the due date counts by (the next one is enough: each day is
-/// recounted then).
+/// working hours running out, the column passing a scoring threshold, the reopening leaving its
+/// 7 days, the sprint's last two days, and the next local midnight for the due date.
 pub fn turns(card: &Card, f: &Facts, w: &Weights, now_ms: i64, tz: &Zone) -> Vec<i64> {
     let mut out = vec![tz.at(tz.day(now_ms) + 1, 0)];
     out.extend(f.asked.as_ref().and_then(|a| w.work_after(a.at_ms, WAIT_MS, tz)));
-    if let Some(col) = &f.column
-        && col.unit() > 0
-    {
-        out.extend((2..=4).map(|k| col.since_ms + k * col.unit()));
+    if let Some(col) = &f.column {
+        let (unit, _) = col.benchmark(w, card.status.category);
+        if unit > 0 {
+            out.extend((2..=COLUMN_MAX_STEPS + 1).map(|k| col.since_ms + k * unit));
+        }
     }
     out.extend(f.reopened_ms.map(|at| at + 7 * DAY_MS));
     if card.status.category == Category::ToDo
@@ -1406,7 +1408,9 @@ mod tests {
             ("menção", card("", Category::InProgress), Facts { comment: Some(NewComment { author: "Ana Lima".into(), at_ms: NOW - 2 * HOUR_MS, mention: Some(Mention { author: "Ana Lima".into(), at_ms: NOW - 2 * HOUR_MS }) }), ..Facts::default() }, 45, vec![why(Signal::Comment, 25, "Ana comentou há 2 h"), why(Signal::Mention, 20, "Ana te mencionou")]),
             ("coluna 1×", card("", Category::InProgress), Facts { column: Some(col(1)), ..Facts::default() }, 0, vec![]),
             ("coluna 2×", card("", Category::InProgress), Facts { column: Some(col(2)), ..Facts::default() }, 10, vec![why(Signal::Column, 10, "2 d em Code Review (2× a mediana)")]),
-            ("coluna 14×", card("", Category::InProgress), Facts { column: Some(col(14)), ..Facts::default() }, 30, vec![why(Signal::Column, 30, "14 d em Code Review (14× a mediana)")]),
+            ("coluna 4×", card("", Category::InProgress), Facts { column: Some(col(4)), ..Facts::default() }, 30, vec![why(Signal::Column, 30, "4 d em Code Review (4× a mediana)")]),
+            ("coluna 14×", card("", Category::InProgress), Facts { column: Some(col(14)), ..Facts::default() }, 40, vec![why(Signal::Column, 40, "14 d em Code Review (14× a mediana)")]),
+            ("mediana acima do limite", card("", Category::InProgress), Facts { column: Some(ColumnTime { median_ms: 14 * DAY_MS, ..col(8) }), ..Facts::default() }, 40, vec![why(Signal::Column, 40, "8 d em Code Review (limite de 3 d)")]),
             ("bloqueia", card("", Category::InProgress), Facts { blocks: vec!["PAG-1180".into()], ..Facts::default() }, 15, vec![why(Signal::Blocks, 15, "Bloqueia PAG-1180")]),
             ("flag", card("", Category::InProgress), Facts { flagged: true, ..Facts::default() }, 15, vec![why(Signal::Flag, 15, "Com impedimento")]),
             ("reaberto", card("", Category::InProgress), Facts { reopened_ms: Some(NOW - DAY_MS - HOUR_MS), ..Facts::default() }, 20, vec![why(Signal::Reopened, 20, "Reaberto ontem")]),
@@ -1979,13 +1983,13 @@ mod tests {
         let sprint = Facts { sprint_end_ms: Some(NOW + 3 * DAY_MS), ..Facts::default() };
         for (name, category, facts, other_turns) in [
             ("local midnight alone", Category::ToDo, Facts::default(), vec![]),
-            ("column steps before or at now have passed", Category::ToDo, Facts { column: Some(column.clone()), ..Facts::default() }, vec![NOW + DAY_MS]),
+            ("column steps before or at now have passed", Category::ToDo, Facts { column: Some(column.clone()), ..Facts::default() }, vec![NOW + DAY_MS, NOW + 2 * DAY_MS]),
             ("column, reopening and sprint end together", Category::ToDo, Facts {
-                column: Some(column.clone()), reopened_ms: Some(NOW - DAY_MS), sprint_end_ms: Some(NOW + 4 * DAY_MS), ..Facts::default()
-            }, vec![NOW + DAY_MS, NOW + 6 * DAY_MS, NOW + 2 * DAY_MS, NOW + 4 * DAY_MS]),
+                column: Some(column.clone()), reopened_ms: Some(NOW - DAY_MS), sprint_end_ms: Some(NOW + 5 * DAY_MS), ..Facts::default()
+            }, vec![NOW + DAY_MS, NOW + 2 * DAY_MS, NOW + 3 * DAY_MS, NOW + 5 * DAY_MS, NOW + 6 * DAY_MS]),
             ("fixed limit is the first column step", Category::ToDo, Facts {
                 column: Some(ColumnTime { since_ms: NOW, limit: true, ..column }), ..Facts::default()
-            }, vec![NOW + DAY_MS, NOW + DAY_MS + DAY_MS / 2, NOW + 2 * DAY_MS]),
+            }, vec![NOW + DAY_MS, NOW + 3 * DAY_MS / 2, NOW + 2 * DAY_MS, NOW + 5 * DAY_MS / 2]),
             ("reopening expires after seven days", Category::ToDo, Facts { reopened_ms: Some(NOW - DAY_MS), ..Facts::default() }, vec![NOW + 6 * DAY_MS]),
             ("sprint end becomes urgent two days before it ends", Category::ToDo, sprint.clone(), vec![NOW + DAY_MS, NOW + 3 * DAY_MS]),
             ("a started card ignores sprint end", Category::InProgress, sprint, vec![]),
