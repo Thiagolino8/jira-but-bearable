@@ -63,6 +63,31 @@ fn the_palette_never_shows_results_of_an_earlier_query() {
 }
 
 #[test]
+fn the_palette_keeps_keyboard_focus_during_search_with_a_draft() {
+    let mut rt = demo();
+    press(&mut rt, Key::Command('n'), ctrl());
+    typed(&mut rt, "Meu rascunho");
+
+    palette(&mut rt, "pix");
+    let first = seq(&rt);
+    advance(&mut rt, 0.3);
+    assert!(rt.state.palette.as_ref().is_some_and(|p| p.remote_sent && p.remote_pending));
+    typed(&mut rt, " e");
+    deliver(&mut rt, Ev::Remote { seq: first, cards: Ok(vec![testing::card("PAG-1")]) });
+    assert!(rt.state.palette.as_ref().is_some_and(|p| p.remote_pending && p.remote.is_empty()));
+    typed(&mut rt, "storno");
+    let p = rt.state.palette.as_ref().expect("the palette open");
+    assert_eq!(p.input.text, "pix estorno");
+    assert!(p.input.focused);
+
+    press(&mut rt, Key::Escape, Mods::default());
+    assert!(rt.state.palette.is_none() && rt.state.capture_open());
+    typed(&mut rt, " de teste");
+    let draft = rt.state.capture.as_ref().expect("the draft");
+    assert_eq!(draft.texts["summary"].text, "Meu rascunho de teste");
+}
+
+#[test]
 fn the_palette_keeps_room_for_what_only_jira_found() {
     let mut rt = demo();
     palette(&mut rt, "zz");

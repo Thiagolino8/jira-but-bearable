@@ -63,6 +63,29 @@ fn ctrl_n_asks_for_the_types_and_fields_of_the_selected_card_s_project() {
 }
 
 #[test]
+fn a_project_lookup_starts_at_the_deadline_and_the_field_stays_editable() {
+    let mut rt = runtime(|s| {
+        scene_demo(s);
+        s.selected = None;
+        s.capture_project = None;
+    });
+    rt.key(KeyEvent { key: Key::Command('n'), mods: ctrl() });
+    advance(&mut rt, 0.0);
+    // When the final edit is at 0.3, subtracting it at 0.7 rounds to less than 0.4.
+    rt.key(KeyEvent { key: Key::Text("PAG".into()), mods: Mods::default() });
+    advance(&mut rt, 0.3);
+    assert_eq!(draft(&rt).project.text, "PAG");
+    assert!(draft(&rt).kinds.is_none());
+    advance(&mut rt, 0.4);
+    assert!(matches!(&draft(&rt).kinds, Some((p, None)) if p == "PAG"));
+
+    typed(&mut rt, "S");
+    deliver(&mut rt, Ev::CaptureKinds { project: "PAG".into(), kinds: Ok(("100".into(), Vec::new())) });
+    assert_eq!(draft(&rt).project.text, "PAGS");
+    assert!(draft(&rt).project.focused && draft(&rt).kinds().is_none());
+}
+
+#[test]
 fn ctrl_enter_from_a_select_checks_required_fields() {
     let mut rt = demo();
     capture_with_fields(&mut rt);

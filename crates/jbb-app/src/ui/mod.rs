@@ -110,12 +110,12 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         .pane_motion(PaneMotion::new().spring(rune::Spring::new(0.28, 0.0)))
         .reduced_motion(cx.is_reduced_motion())
         .build(k);
-    overlays::palette(s, l, &mut layer);
     overlays::help(s, l, &mut layer);
     board::choice(s, l, &mut layer);
     // The form's fields scroll within what the window has room for (as last laid out).
     let room = cx.layout_size("panes").map_or(840.0, |[_, h]| h);
     capture::view(s, l, room, &mut layer);
+    overlays::palette(s, l, &mut layer);
     overlays::toast(s, l, &mut layer);
     // Keys already on their way when an event closed a menu act as nothing, before Rune's own
     // handling (Space on the trigger focus went back to, Tab) gets them.

@@ -23,8 +23,8 @@ pub struct Capture {
     /// The draft's id, kept in the card it creates (see `capture::PROPERTY`).
     pub id: String,
     pub project: TextEdit,
-    /// When the project or the parent was last edited: Jira is asked once it rests.
-    pub edited: f64,
+    /// When Jira may be asked about the edited project or parent.
+    pub lookup_due: f64,
     /// The project whose id and types were asked for.
     pub kinds: Asked<String, (String, Vec<Kind>)>,
     /// The chosen type's id.
@@ -63,7 +63,7 @@ impl Capture {
             open: true,
             id,
             project,
-            edited: f64::NEG_INFINITY,
+            lookup_due: f64::NEG_INFINITY,
             kinds: None,
             kind: String::new(),
             fields: None,
@@ -176,10 +176,9 @@ impl App {
 
     /// A field the project or a parent depends on changed: Jira is asked once it rests.
     pub fn capture_edited(&mut self, tx: &mut Tx) {
-        let now = tx.clock();
         if let Some(c) = self.capture.as_mut() {
-            c.edited = now;
-            tx.wake_at(now + REST);
+            c.lookup_due = tx.clock() + REST;
+            tx.wake_at(c.lookup_due);
         }
     }
 
@@ -193,10 +192,12 @@ impl App {
 
     /// Asks Jira for what the form needs and doesn't have: the project's types once it rests, the
     /// chosen type's fields, the parent typed.
-    pub fn capture_tick(&mut self) {
-        let now = self.now;
+    pub fn capture_tick(&mut self, tx: &mut Tx) {
         let Some(c) = self.capture.as_mut().filter(|c| c.open) else { return };
-        let rested = now - c.edited >= REST;
+        let rested = self.now >= c.lookup_due;
+        if !rested {
+            tx.wake_at(c.lookup_due);
+        }
         let project = c.project_key();
         if rested && jira::project_key(&project).is_ok() && c.kinds.as_ref().is_none_or(|(p, _)| *p != project) {
             c.kinds = Some((project.clone(), None));
