@@ -17,6 +17,7 @@ use jbb_core::ipc::Message;
 use crate::engine::{Change, Cmd, Engine, Ev, Made, Need, Read};
 use crate::filters::{Choice, Dim, Edit, Filters, Saved};
 
+mod appearance;
 mod board;
 mod bulk;
 mod capture;
@@ -24,6 +25,7 @@ mod fields;
 mod inbox;
 #[cfg(test)]
 mod tests;
+pub use appearance::{Draft, Role, ThemesScreen};
 pub use board::{BOARD_PAD, BoardCatalog, Dragging, Move, MoveChoice};
 pub use bulk::{Bulk, cards};
 pub use capture::Capture;
@@ -164,6 +166,7 @@ pub enum Action {
     Refresh,
     UseSystemTheme,
     InvertSystemTheme,
+    Themes,
     Help,
     SignOut,
 }
@@ -174,6 +177,7 @@ impl Action {
             Action::Refresh => "Recarregar lista",
             Action::UseSystemTheme => "Tema — Padrão do sistema",
             Action::InvertSystemTheme => "Tema — Inverter padrão do sistema",
+            Action::Themes => "Tema — Escolher ou criar temas",
             Action::Help => "Atalhos de teclado",
             Action::SignOut => "Sair desta conta",
         }
@@ -181,21 +185,14 @@ impl Action {
     pub fn shortcut(self) -> &'static str {
         match self {
             Action::Refresh => "R",
-            Action::UseSystemTheme | Action::InvertSystemTheme => "",
+            Action::UseSystemTheme | Action::InvertSystemTheme | Action::Themes => "",
             Action::Help => "?",
             Action::SignOut => "",
         }
     }
 }
 
-pub const ACTIONS: [Action; 5] = [Action::Refresh, Action::UseSystemTheme, Action::InvertSystemTheme, Action::Help, Action::SignOut];
-
-#[derive(Clone, Copy)]
-pub enum ThemeMode {
-    System,
-    InvertedSystem,
-    SnapshotLight,
-}
+pub const ACTIONS: [Action; 6] = [Action::Refresh, Action::UseSystemTheme, Action::InvertSystemTheme, Action::Themes, Action::Help, Action::SignOut];
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Menu {
@@ -608,7 +605,13 @@ pub struct App {
     projects_at: i64,
     pub filters: Vec<Filter>,
     pub seen: Vec<Card>,
-    pub theme_mode: ThemeMode,
+    /// The themes and which one each mode uses (see `appearance`).
+    pub themes: jbb_core::themes::Catalog,
+    /// Counts the changes to `themes` made here: a reading asked for before one doesn't undo it.
+    themes_seq: u64,
+    pub themes_screen: Option<ThemesScreen>,
+    /// Light whatever the system says (headless renders).
+    pub force_light: bool,
     pub search_seq: u64,
     jql_seq: u64,
     /// Cards changed here lately (key, when): searches read them as they are now, by Jira's id.
@@ -797,7 +800,10 @@ impl App {
             projects_at: 0,
             filters: Vec::new(),
             seen: Vec::new(),
-            theme_mode: ThemeMode::System,
+            themes: jbb_core::themes::Catalog::default(),
+            themes_seq: 0,
+            themes_screen: None,
+            force_light: false,
             search_seq: 0,
             jql_seq: 0,
             changed: Vec::new(),
@@ -2231,8 +2237,9 @@ impl App {
     pub fn act(&mut self, a: Action, tx: &mut Tx) {
         match a {
             Action::Refresh => self.refresh(),
-            Action::UseSystemTheme => self.theme_mode = ThemeMode::System,
-            Action::InvertSystemTheme => self.theme_mode = ThemeMode::InvertedSystem,
+            Action::UseSystemTheme => self.set_invert(false),
+            Action::InvertSystemTheme => self.set_invert(true),
+            Action::Themes => self.open_themes(),
             Action::Help => self.help = !self.help,
             Action::SignOut => {
                 self.engine.sign_out();
@@ -2746,7 +2753,7 @@ impl App {
         }
         for ev in events {
             // Signed out: only the sign-in flow and other processes still have a say.
-            if self.cfg.is_none() && !matches!(ev, Ev::Loaded(_) | Ev::Rejected { .. } | Ev::SignedIn(_) | Ev::SignedOut(_) | Ev::External(_) | Ev::FiltersNotSaved { .. } | Ev::BoardPrefs(_) | Ev::BoardPrefsNotSaved) {
+            if self.cfg.is_none() && !matches!(ev, Ev::Loaded(_) | Ev::Rejected { .. } | Ev::SignedIn(_) | Ev::SignedOut(_) | Ev::External(_) | Ev::FiltersNotSaved { .. } | Ev::BoardPrefs(_) | Ev::BoardPrefsNotSaved | Ev::Themes { .. } | Ev::ThemesNotSaved { .. }) {
                 continue;
             }
             self.on_event(ev, tx);
@@ -3441,6 +3448,7 @@ impl App {
                 Message::Open(key) if self.booted => self.open_key(&key, tx),
                 Message::Open(key) => self.pending_open = Some(key),
                 Message::Search(q) if self.signin.is_none() => self.open_palette(&q),
+                Message::Themes => self.reload_themes(),
                 Message::Search(_) | Message::Focus => {}
             },
             Ev::SignedIn(result) => match result {
@@ -3479,6 +3487,8 @@ impl App {
             Ev::BoardMembers { predicate, seq, picked, settled } => self.members_arrived(&predicate, seq, &picked, settled),
             Ev::BoardPrefs(prefs) => self.board_prefs_arrived(prefs),
             Ev::BoardPrefsNotSaved => self.toast("Não deu para guardar as preferências do quadro. Elas valem nesta janela, mas não serão lembradas.".into(), true),
+            Ev::Themes { seq, catalog } => self.themes_arrived(seq, catalog),
+            Ev::ThemesNotSaved { seq, why, saved } => self.themes_not_saved(seq, why, saved),
         }
     }
 }

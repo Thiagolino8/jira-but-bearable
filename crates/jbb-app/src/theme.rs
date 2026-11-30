@@ -1,10 +1,14 @@
-//! The look: OpenCode's kit (Inter, IBM Plex Mono, its shadows and metrics) under a warmer
-//! palette of our own, plus the marks that carry meaning at a glance: status rings, type glyphs,
-//! priority bars and initials avatars.
+//! The look: OpenCode's kit (Inter, IBM Plex Mono, its shadows and metrics) under the chosen
+//! theme's palette (our own warmer one by default, see `jbb_core::themes`), plus the marks that
+//! carry meaning at a glance: status rings, type glyphs, priority bars and initials avatars.
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 use jbb_core::model::{Category, Kind};
+use jbb_core::themes::{self, Palette};
 use rune::{Color, El, Icon, TextStyle, el, icon, oklch, row, text};
-use rune_kit::Kit;
+use rune_kit::{Kit, PaletteFocus, PaletteSeed};
 
 pub struct Look {
     pub k: Kit,
@@ -15,18 +19,236 @@ pub struct Look {
     pub done: Color,
     /// The reading pane's background: a touch warmer than the list's.
     pub paper: Color,
+    /// How much of the accent its tints take (see [`Look::tint`]): less than all when text
+    /// wouldn't read on them.
+    pub tint: f32,
+    /// Links and the quieter headings in prose (descriptions, comments): the accent and the
+    /// secondary text, darker (lighter) when they wouldn't read selected, over the fields' highlight.
+    pub link: Color,
+    pub prose_muted: Color,
+    /// Tells looks apart (a different theme with the same `dark`), for `memo` versions.
+    pub stamp: u64,
 }
 
-/// The two looks are built once per thread and live for the program: views borrow them every
-/// frame instead of cloning a kit.
-pub fn look(dark: bool) -> &'static Look {
-    thread_local! {
-        static LOOKS: [&'static Look; 2] = [Box::leak(Box::new(build(false))), Box::leak(Box::new(build(true)))];
+/// The most accent a tint under text takes (labels, marked rows).
+pub const MAX_TINT: f32 = 0.12;
+
+thread_local! {
+    static STAMPS: Cell<u64> = const { Cell::new(0) };
+    static CLASSIC: [Rc<Look>; 2] = [Rc::new(classic_look(false)), Rc::new(classic_look(true))];
+    static PAINTED: RefCell<[Option<Painted>; 2]> = const { RefCell::new([None, None]) };
+}
+
+/// The last painted look of a mode, with the theme and palette it was painted from.
+struct Painted {
+    id: String,
+    palette: Palette,
+    look: Rc<Look>,
+}
+
+fn stamp() -> u64 {
+    STAMPS.with(|s| {
+        s.set(s.get() + 1);
+        s.get()
+    })
+}
+
+/// The look of theme `id`'s version `dark`, built once and shared: views borrow it each frame
+/// instead of cloning a kit. Each mode keeps its last look; another theme, or the same with other
+/// colors, replaces it (the old one goes once nothing holds it).
+pub fn look(id: &str, palette: &Palette, dark: bool) -> Rc<Look> {
+    if id == themes::CLASSIC {
+        return classic(dark);
     }
-    LOOKS.with(|l| l[usize::from(dark)])
+    PAINTED.with(|p| {
+        let slot = &mut p.borrow_mut()[usize::from(dark)];
+        if let Some(p) = slot.as_ref().filter(|p| p.id == id && p.palette == *palette) {
+            return Rc::clone(&p.look);
+        }
+        let look = Rc::new(painted(palette, dark));
+        *slot = Some(Painted { id: id.to_owned(), palette: palette.clone(), look: Rc::clone(&look) });
+        look
+    })
 }
 
-fn build(dark: bool) -> Look {
+/// The app's own look.
+pub fn classic(dark: bool) -> Rc<Look> {
+    CLASSIC.with(|l| Rc::clone(&l[usize::from(dark)]))
+}
+
+/// A theme's color, already checked when the theme was read (black if not).
+pub fn color(hex: &str) -> Color {
+    rune::color::hex(hex.trim()).unwrap_or(Color::BLACK)
+}
+
+/// OpenCode's kit, with colors derived from the palette's background, text and accent (as Rune
+/// derives a kit from three), and the roles the palette sets itself.
+fn painted(p: &Palette, dark: bool) -> Look {
+    let (bg, fg, accent) = (color(&p.canvas), color(&p.text), color(&p.accent));
+    let mut k = rune_theme_opencode::kit(dark).clone();
+    let derived = Kit::from_palette_focus(PaletteSeed { bg, fg, accent }, PaletteFocus::Accent);
+    k.c = derived.c;
+    k.blend_over = derived.blend_over;
+    // The kit's rings follow the palette's border as they're painted.
+    k.ring = derived.ring;
+    if let Some(c) = &p.sidebar {
+        k.c.bg_deep = color(c);
+    }
+    let paper = p.paper.as_deref().map_or(bg, color);
+    if let Some(c) = p.muted.as_deref().map(color) {
+        k.c.text_muted = c;
+        k.c.text_weak = c;
+        k.c.icon_muted = c;
+        k.c.std_icon = c;
+    }
+    if let Some(c) = &p.border {
+        k.c.border_weak = color(c);
+    }
+    legible(k, bg, paper, accent, dark)
+}
+
+/// `k`'s look, made legible. Text reads on every surface it's painted on: `bg` (the lists),
+/// `k.c.bg_deep` (the column beside them), `paper` (the open card's pane), the surfaces derived
+/// from `bg` (raised and selected rows, neutral buttons, popups) and the accent's tints (marked
+/// rows, labels), each also hovered and pressed; and selected in a field, over the accent at
+/// `SELECTION`. A theme's colors are checked on its backgrounds, all on one side of the text. So a
+/// text tone short of a surface moves away from the backgrounds (to black or white) till it reads,
+/// with a margin; the accent as far as the selection lets it; a derived surface the tones still
+/// don't read on moves toward the canvas; and the hover, the press and the tints get as faint as
+/// they must. What reads already stays as it is.
+fn legible(mut k: Kit, bg: Color, paper: Color, accent: Color, dark: bool) -> Look {
+    let away = if dark { Color::WHITE } else { Color::BLACK };
+    let seen = |s: Color| over(s, s.a, bg);
+    let tinted = |accent: Color, base: Color, s: f32| over(accent, MAX_TINT * s, base);
+    let selected = |accent: Color, base: Color| over(accent, themes::SELECTION, base);
+    let backs = |k: &mut Kit| -> Vec<Color> { [bg, k.c.bg_deep, paper].into_iter().chain(surfaces(k).into_iter().map(|s| seen(*s))).collect() };
+    let before = backs(&mut k);
+    let touch = [k.c.hover, k.c.pressed];
+    let hard: Vec<Color> = before.iter().flat_map(|b| [*b, tinted(accent, *b, 1.0)]).flat_map(|b| states(b, &touch)).collect();
+    let toward = |c: Color, to: Color| (0..=20).map(move |i| c.mix(to, i as f32 / 20.0));
+    let reads_on = |c: Color, min: f32, backs: &[Color]| backs.iter().all(|b| contrast(c, *b) >= min);
+    for (tone, min) in fronts(&mut k).into_iter().zip(MINS) {
+        *tone = toward(*tone, away).find(|c| reads_on(*c, min + 0.1, &hard)).unwrap_or(away);
+    }
+    // A field's selected text: its text, or red in a field with an error.
+    let reads_selected = |inks: &[Color], accent: Color, b: Color| inks.iter().all(|i| contrast(*i, selected(accent, b)) >= themes::MIN_CONTRAST);
+    let base = [bg, k.c.bg_deep, paper];
+    let text = [k.c.text_base, k.c.text_strong];
+    let accent = toward(accent, away).find(|a| reads_on(*a, themes::MIN_CONTRAST + 0.1, &hard) && base.iter().all(|b| reads_selected(&text, *a, *b))).unwrap_or(accent);
+    (k.c.text_accent, k.c.icon_accent) = (accent, accent);
+    let red: Vec<Color> = hard.iter().copied().chain(base.map(|b| selected(accent, b))).collect();
+    k.c.danger.fg = toward(k.c.danger.fg, away).find(|c| reads_on(*c, themes::MIN_CONTRAST + 0.1, &red)).unwrap_or(away);
+    let inks = [k.c.text_base, k.c.text_strong, k.c.danger.fg];
+    let selection_reads = |accent: Color, b: Color| reads_selected(&inks, accent, b);
+    let tones: Vec<(Color, f32)> = fronts(&mut k).into_iter().map(|c| *c).zip(MINS).chain([(accent, themes::MIN_CONTRAST)]).collect();
+    let reads = |b: Color| tones.iter().all(|(f, min)| contrast(*f, b) >= *min);
+    for surface in surfaces(&mut k) {
+        let from = *surface;
+        *surface = toward(from, bg).find(|c| reads(seen(*c)) && selection_reads(accent, seen(*c))).unwrap_or(bg);
+    }
+    let after = backs(&mut k);
+    for overlay in [&mut k.c.hover, &mut k.c.pressed] {
+        let from = *overlay;
+        *overlay = (0..=10).rev().map(|i| from.alpha(from.a * i as f32 / 10.0)).find(|o| after.iter().all(|b| reads(over(*o, o.a, *b)))).unwrap_or(Color::TRANSPARENT);
+    }
+    let touch = [k.c.hover, k.c.pressed];
+    let tint = (0..=10).rev().map(|i| i as f32 / 10.0).find(|s| after.iter().all(|b| states(tinted(accent, *b, *s), &touch).all(reads))).unwrap_or(0.0);
+    // The inverse surfaces (submit and contrast buttons, tooltips) and their ink, the same way.
+    let near = if dark { Color::BLACK } else { Color::WHITE };
+    let c = &mut k.c;
+    let (lit, sheen) = ([c.submit_hover, c.contrast_hover, c.contrast_pressed], c.submit_highlight);
+    for (fill, ink) in [(&mut c.bg_icon_button_contrast, &mut c.submit_fg), (&mut c.bg_contrast, &mut c.text_contrast), (&mut c.bg_inverse, &mut c.text_inverse), (&mut c.surface_float, &mut c.text_invert_strong)] {
+        (*fill, *ink) = inverse(*fill, *ink, &lit, sheen, near, away);
+    }
+    (c.submit_icon, c.icon_contrast, c.icon_inverse, c.std_icon_invert) = (c.submit_fg, c.text_contrast, c.text_inverse, c.text_inverse);
+    // The status colors, written as text too (a row's status), read where the tones do.
+    let shown: Vec<Color> = after.iter().flat_map(|b| [*b, tinted(accent, *b, tint)]).flat_map(|b| states(b, &touch)).collect();
+    // Prose selected keeps its colors over the fields' highlight, which its text reads on (as
+    // checked); its links and quieter headings move as the tones did till they read on it too.
+    let highlight = k.selection();
+    let lit: Vec<Color> = after.iter().flat_map(|b| [*b, over(highlight, highlight.a, *b)]).collect();
+    let in_prose = |c: Color| toward(c, away).find(|c| reads_on(*c, themes::MIN_CONTRAST, &lit)).unwrap_or(away);
+    let (link, prose_muted) = (in_prose(accent), in_prose(k.c.text_muted));
+    let mut look = Look { accent, paper, tint, link, prose_muted, stamp: stamp(), ..marks(k, dark) };
+    for mark in [&mut look.todo, &mut look.doing, &mut look.done] {
+        *mark = toward(*mark, away).find(|c| reads_on(*c, themes::MIN_CONTRAST, &shown)).unwrap_or(away);
+    }
+    look
+}
+
+/// The text tones set on the kit's surfaces, with the contrast each needs ([`MINS`]).
+fn fronts(k: &mut Kit) -> [&mut Color; 7] {
+    let c = &mut k.c;
+    [&mut c.text_base, &mut c.text_strong, &mut c.text_muted, &mut c.text_weak, &mut c.std_text, &mut c.danger.fg, &mut c.text_faint]
+}
+
+/// The contrast each of [`fronts`] needs: faint text (hints, placeholders) less, as Rune gives it.
+const MINS: [f32; 7] = [themes::MIN_CONTRAST, themes::MIN_CONTRAST, themes::MIN_CONTRAST, themes::MIN_CONTRAST, themes::MIN_CONTRAST, themes::MIN_CONTRAST, 3.0];
+
+/// `b` at rest and under each of `overlays` (hovered, pressed).
+pub(crate) fn states(b: Color, overlays: &[Color]) -> impl Iterator<Item = Color> + '_ {
+    std::iter::once(b).chain(overlays.iter().map(move |o| over(*o, o.a, b)))
+}
+
+/// An inverse surface and its ink, made to read at rest, under `overlays` and under `sheen` (the
+/// buttons' top light): the ink moves toward `near` (the canvas's end) first, then the fill toward
+/// `away`.
+fn inverse(fill: Color, ink: Color, overlays: &[Color], sheen: Color, near: Color, away: Color) -> (Color, Color) {
+    let reads = |fill: Color, ink: Color| states(fill, overlays).flat_map(|s| [s, over(sheen, sheen.a, s)]).all(|b| contrast(ink, b) >= themes::MIN_CONTRAST);
+    let steps = |c: Color, to: Color| (0..=20).map(move |i| c.mix(to, i as f32 / 20.0));
+    steps(fill, away).flat_map(|f| steps(ink, near).map(move |i| (f, i))).find(|(f, i)| reads(*f, *i)).unwrap_or((away, near))
+}
+
+/// The surfaces Rune derives for the kit that text is set on: not the inverse ones, such as
+/// `surface_float` under tooltips, which take inverse text, nor `layer_04`, a switch's track.
+pub(crate) fn surfaces(k: &mut Kit) -> [&mut Color; 11] {
+    let c = &mut k.c;
+    [
+        &mut c.page,
+        &mut c.layer_01,
+        &mut c.layer_02,
+        &mut c.layer_03,
+        &mut c.bg_button_neutral,
+        &mut c.surface_base,
+        &mut c.surface_weak,
+        &mut c.surface_hover,
+        &mut c.surface_raised,
+        &mut c.surface_raised_base,
+        &mut c.surface_raised_hover,
+    ]
+}
+
+/// `top` at opacity `a` over `base`, blended as the screen does (in sRGB).
+pub(crate) fn over(top: Color, a: f32, base: Color) -> Color {
+    use rune::color::{srgb_decode, srgb_encode};
+    let ch = |t: f32, b: f32| srgb_decode(srgb_encode(b) + (srgb_encode(t) - srgb_encode(b)) * a);
+    Color { r: ch(top.r, base.r), g: ch(top.g, base.g), b: ch(top.b, base.b), a: 1.0 }
+}
+
+/// WCAG contrast ratio between two opaque colors.
+fn contrast(a: Color, b: Color) -> f32 {
+    let (a, b) = (a.luminance(), b.luminance());
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// The status colors, apart from the palette: they mean the same in every theme.
+fn marks(k: Kit, dark: bool) -> Look {
+    Look {
+        dark,
+        accent: k.c.text_accent,
+        todo: if dark { oklch(0.62, 0.01, 260.0) } else { oklch(0.60, 0.01, 260.0) },
+        doing: if dark { oklch(0.72, 0.13, 245.0) } else { oklch(0.56, 0.16, 250.0) },
+        done: if dark { oklch(0.72, 0.14, 150.0) } else { oklch(0.56, 0.14, 150.0) },
+        paper: k.c.bg_base,
+        tint: 1.0,
+        link: k.c.text_accent,
+        prose_muted: k.c.text_muted,
+        stamp: 0,
+        k,
+    }
+}
+
+fn classic_look(dark: bool) -> Look {
     let mut k = rune_theme_opencode::kit(dark).clone();
     let accent = if dark { oklch(0.74, 0.15, 52.0) } else { oklch(0.62, 0.17, 45.0) };
     // Warm the neutrals a little: Jira's blue-grey is the thing we're getting away from.
@@ -34,21 +256,18 @@ fn build(dark: bool) -> Look {
     k.c.bg_base = warm(k.c.bg_base, 0.18);
     k.c.page = warm(k.c.page, 0.18);
     k.c.layer_01 = warm(k.c.layer_01, 0.12);
-    k.c.text_accent = accent;
-    k.c.icon_accent = accent;
     let paper = if dark { warm(k.c.bg_base, 0.10) } else { oklch(0.992, 0.004, 85.0) };
-    Look {
-        dark,
-        accent,
-        todo: if dark { oklch(0.62, 0.01, 260.0) } else { oklch(0.60, 0.01, 260.0) },
-        doing: if dark { oklch(0.72, 0.13, 245.0) } else { oklch(0.56, 0.16, 250.0) },
-        done: if dark { oklch(0.72, 0.14, 150.0) } else { oklch(0.56, 0.14, 150.0) },
-        paper,
-        k,
-    }
+    let bg = k.c.bg_base;
+    legible(k, bg, paper, accent, dark)
 }
 
 impl Look {
+    /// The accent at opacity `a` (up to [`MAX_TINT`]), behind text: fainter when the theme needs
+    /// it for the text to read.
+    pub fn tint(&self, a: f32) -> Color {
+        self.accent.alpha(a * self.tint)
+    }
+
     pub fn category(&self, c: Category) -> Color {
         match c {
             Category::ToDo => self.todo,
@@ -294,6 +513,11 @@ glyph!(
     MOON,
     "jbb-moon",
     r#"<path d="M13 9.6A5.4 5.4 0 1 1 6.4 3A4.4 4.4 0 0 0 13 9.6Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" fill="none"/>"#
+);
+glyph!(
+    PALETTE,
+    "jbb-palette",
+    r#"<path d="M8 2.2C4.8 2.2 2.2 4.6 2.2 7.7C2.2 10.9 4.8 13.8 7.6 13.8C8.6 13.8 9.1 13.2 9.1 12.5C9.1 11.6 8.4 11.3 8.4 10.5C8.4 9.8 9 9.3 9.7 9.3H11.2C12.7 9.3 13.8 8.2 13.8 6.8C13.8 4.2 11.2 2.2 8 2.2Z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round" fill="none"/><circle cx="5.2" cy="7.6" r="0.95" fill="currentColor"/><circle cx="6.9" cy="5" r="0.95" fill="currentColor"/><circle cx="10.1" cy="5.2" r="0.95" fill="currentColor"/>"#
 );
 glyph!(
     BOARD,

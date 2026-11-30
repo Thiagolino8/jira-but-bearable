@@ -9,8 +9,8 @@ use std::sync::LazyLock;
 
 use jbb_core::issue_text::{card_line, render};
 use jbb_core::model::{Card, Detail, Transition, looks_like_key};
-use jbb_core::{Client, Config, FieldIds, Store, User, ipc, jira, time, views};
-use serde::Serialize;
+use jbb_core::{Client, Config, FieldIds, Store, User, ipc, jira, themes, time, views};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
 
 const PROTOCOL: &str = "2025-06-18";
@@ -175,7 +175,8 @@ fn handle<'a>(cx: &mut Ctx, msg: &'a Value) -> Option<Reply<'a>> {
 
 const INSTRUCTIONS: &str = "Jira para quem faz o trabalho. Comece por jira_list (lista \"mine\") ou jira_search; \
 leia o card com jira_get_issue antes de mudá-lo. Corpos e descrições entram e saem em Markdown. \
-jira_local_search responde na hora a partir do cache do app desktop, sem rede. Use jbb_open para mostrar um card ao usuário no app desktop.";
+jira_local_search responde na hora a partir do cache do app desktop, sem rede. Use jbb_open para mostrar um card ao usuário no app desktop. \
+Temas do app: jbb_themes lista, jbb_theme_save cria ou muda um, jbb_theme_use escolhe o do modo claro e o do escuro.";
 
 fn schema(props: Value, required: &[&str]) -> Value {
     json!({ "type": "object", "properties": props, "required": required })
@@ -186,6 +187,14 @@ fn tools() -> Value {
     let view_doc: Vec<String> = views::VIEWS.iter().map(|v| format!("{} ({})", v.id, v.hint)).collect();
     let key = json!({ "type": "string", "description": "Chave do card, por exemplo PROD-123" });
     let limit = json!({ "type": "integer", "minimum": 1, "maximum": 200, "description": "Máximo de resultados (padrão 30)" });
+    let palette = json!({ "type": "object", "additionalProperties": false, "required": ["canvas", "text", "accent"], "properties": {
+        "canvas": { "type": "string", "description": "Fundo das listas e do quadro, #rrggbb" },
+        "text": { "type": "string", "description": "Texto, #rrggbb; contraste mínimo de 4.5:1 com canvas, sidebar e paper, também sobre o accent a 30% (texto selecionado)" },
+        "accent": { "type": "string", "description": "Destaque (links, marcas, foco), #rrggbb" },
+        "sidebar": { "type": "string", "description": "Opcional: coluna das listas" },
+        "paper": { "type": "string", "description": "Opcional: painel do card aberto (padrão: canvas)" },
+        "muted": { "type": "string", "description": "Opcional: texto secundário" },
+        "border": { "type": "string", "description": "Opcional: divisórias" } } });
     json!([
         { "name": "jira_whoami", "description": "Usuário autenticado no Jira e o site.", "inputSchema": schema(json!({}), &[]) },
         { "name": "jira_list", "description": format!("Uma das listas do dia a dia: {}.", view_doc.join("; ")),
@@ -209,6 +218,13 @@ fn tools() -> Value {
             "description": { "type": "string" }, "parent": { "type": "string", "description": "Chave do pai, para subtarefas ou filhos de épico" } }), &["project", "type", "summary"]) },
         { "name": "jbb_open", "description": "Mostra o card ao usuário no app desktop (Jira, mas suportável), abrindo o app se ele estiver fechado.",
           "inputSchema": schema(json!({ "key": key }), &["key"]) },
+        { "name": "jbb_themes", "description": "Os temas do app desktop (embutidos e criados), com as cores de cada modo, e qual tema cada modo usa.", "inputSchema": schema(json!({}), &[]) },
+        { "name": "jbb_theme_save", "description": "Cria ou muda um tema do app desktop. Precisa de `light`, `dark` ou os dois; o modo claro tem fundo mais claro que o texto, o escuro o contrário. Com `use` (padrão true), os modos que o tema tem passam a usá-lo. O app aberto aplica na hora.",
+          "inputSchema": schema(json!({ "name": { "type": "string" }, "id": { "type": "string", "description": "Opcional: id de um tema criado (minúsculas, números, hífens), que é substituído. Sem ele, cria um tema novo com um id livre derivado do nome." },
+            "light": palette, "dark": palette, "use": { "type": "boolean" } }), &["name"]) },
+        { "name": "jbb_theme_use", "description": "Escolhe o tema do modo claro e/ou o do escuro (ids de jbb_themes; podem ser temas diferentes) e se o app inverte o modo do sistema.",
+          "inputSchema": schema(json!({ "light": { "type": "string" }, "dark": { "type": "string" }, "invert": { "type": "boolean" } }), &[]) },
+        { "name": "jbb_theme_delete", "description": "Exclui um tema criado (os embutidos ficam). Um modo que o usava volta ao Clássico.", "inputSchema": schema(json!({ "id": { "type": "string" } }), &["id"]) },
     ])
 }
 
@@ -385,6 +401,18 @@ fn call(cx: &mut Ctx, name: &str, args: &Value) -> ToolResult {
     if name == "jbb_open" {
         return open_in_app(&key_arg(args, "key")?); // the window, not Jira: nothing to load
     }
+    // The app's themes: files on this machine, nothing to load either.
+    match name {
+        "jbb_themes" => return Ok(list_themes(&themes::load())),
+        "jbb_theme_save" => return save_theme(args),
+        "jbb_theme_use" => return use_themes(args),
+        "jbb_theme_delete" => {
+            let DeleteArgs { id } = theme_args(args)?;
+            theme_change(&themes::Change::Delete { id: id.clone(), was: None })?;
+            return Ok(format!("Tema “{id}” excluído.{}", tell_app()));
+        }
+        _ => {}
+    }
     cx.reload();
     match name {
         "jira_whoami" => {
@@ -556,6 +584,94 @@ fn open_in_app(key: &str) -> ToolResult {
     // Collects the app's exit status whenever it closes, so it never lingers as a zombie.
     let _ = std::thread::Builder::new().name("jbb-reaper".into()).spawn(move || child.wait());
     Ok(format!("O app não estava aberto; iniciei-o em {key}. A janela pode levar um instante para aparecer."))
+}
+
+/// Asks the running app to read the themes again; a note when it isn't open.
+fn tell_app() -> &'static str {
+    if ipc::send(&ipc::Message::Themes).is_ok() { "" } else { " O app não está aberto: vale quando ele abrir." }
+}
+
+fn list_themes(c: &themes::Catalog) -> String {
+    let mut out = format!("Modo claro: {} · modo escuro: {} · {}\n", c.resolve(false).id, c.resolve(true).id, if c.choice.invert { "invertendo o modo do sistema" } else { "seguindo o modo do sistema" });
+    for e in &c.entries {
+        out.push_str(&format!("\n## {} (`{}`, {})\n", e.theme.name, e.id, if e.built_in { "embutido" } else { "criado" }));
+        for (dark, label) in [(false, "claro"), (true, "escuro")] {
+            if let Some(p) = e.theme.variant(dark) {
+                let optional = [("sidebar", &p.sidebar), ("paper", &p.paper), ("muted", &p.muted), ("border", &p.border)];
+                let extra: String = optional.iter().filter_map(|(r, v)| v.as_ref().map(|v| format!(", {r} {v}"))).collect();
+                out.push_str(&format!("- {label}: canvas {}, text {}, accent {}{extra}\n", p.canvas, p.text, p.accent));
+            }
+        }
+    }
+    for p in &c.problems {
+        out.push_str(&format!("\nIgnorado: {p}\n"));
+    }
+    out
+}
+
+// Every argument may be left out, but none given as `null`: the schemas declare none nullable.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SaveArgs {
+    name: String,
+    #[serde(default, deserialize_with = "themes::present")]
+    id: Option<String>,
+    #[serde(default, deserialize_with = "themes::present")]
+    light: Option<themes::Palette>,
+    #[serde(default, deserialize_with = "themes::present")]
+    dark: Option<themes::Palette>,
+    #[serde(rename = "use", default, deserialize_with = "themes::present")]
+    use_it: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UseArgs {
+    #[serde(default, deserialize_with = "themes::present")]
+    light: Option<String>,
+    #[serde(default, deserialize_with = "themes::present")]
+    dark: Option<String>,
+    #[serde(default, deserialize_with = "themes::present")]
+    invert: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeleteArgs {
+    id: String,
+}
+
+/// A theme tool's arguments, refused whole when one has the wrong type or isn't the tool's: a
+/// write never runs on a guess.
+fn theme_args<T: serde::de::DeserializeOwned>(args: &Value) -> Result<T, String> {
+    let args = if args.is_null() { json!({}) } else { args.clone() };
+    serde_json::from_value(args).map_err(|e| format!("Argumentos inválidos: {e}"))
+}
+
+/// Makes `change`; the open app reads the themes again even when it failed (a part may have been
+/// written).
+fn theme_change(change: &themes::Change) -> Result<(themes::Catalog, Option<String>), String> {
+    themes::change(change).map_err(|e| format!("{}{}", e.why, tell_app()))
+}
+
+fn save_theme(args: &Value) -> ToolResult {
+    let SaveArgs { name, id, light, dark, use_it } = theme_args(args)?;
+    let theme = themes::Theme { name, light, dark };
+    // No id: a new theme, under one free; an id: that theme, replaced.
+    let id = id.map(|i| i.trim().to_owned()).filter(|i| !i.is_empty());
+    let use_it = use_it.unwrap_or(true);
+    let (saved, id) = theme_change(&themes::Change::Put { id, theme: Box::new(theme.clone()), use_it, was: None })?;
+    let id = id.unwrap_or_default();
+    let used: Vec<&str> = [(false, "claro"), (true, "escuro")].into_iter().filter(|&(dark, _)| saved.resolve(dark).id == id).map(|(_, m)| m).collect();
+    let using = if used.is_empty() { String::new() } else { format!(" Em uso no modo {}.", used.join(" e no ")) };
+    Ok(format!("Tema “{}” salvo como `{id}`.{using}{}", theme.name.trim(), tell_app()))
+}
+
+fn use_themes(args: &Value) -> ToolResult {
+    let UseArgs { light, dark, invert } = theme_args(args)?;
+    let id = |i: Option<String>| i.map(|i| i.trim().to_owned()).filter(|i| !i.is_empty());
+    let (shown, _) = theme_change(&themes::Change::Use { light: id(light), dark: id(dark), invert }).map_err(|e| if e.starts_with("Não há tema") { format!("{e} Veja os ids com jbb_themes.") } else { e })?;
+    Ok(format!("Modo claro: {} · modo escuro: {}{}.{}", shown.resolve(false).theme.name, shown.resolve(true).theme.name, if shown.choice.invert { " · invertendo o sistema" } else { "" }, tell_app()))
 }
 
 /// The projects of the person's own open work, for the project-scoped lists.

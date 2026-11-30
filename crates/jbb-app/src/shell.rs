@@ -7,7 +7,7 @@ use rune::{Key, KeyEvent, Mods, Tx};
 use crate::demo;
 use crate::engine::{Engine, Lost};
 use crate::{filters, kanban};
-use crate::state::{self, Action, App, Menu, ShortcutHold, ThemeMode};
+use crate::state::{self, Action, App, Menu, ShortcutHold};
 
 /// What a close that finds `lost` (every write lost since the start) warns of, past what `told`
 /// (the last such warning) already said; none when nothing new was lost.
@@ -22,6 +22,9 @@ pub fn lost_warning(lost: Lost, told: Lost) -> Option<String> {
     }
     if lost.board > told.board {
         what.push("guardar as preferências do quadro".to_owned());
+    }
+    if lost.themes > told.themes {
+        what.push("guardar o tema".to_owned());
     }
     if marks > 0 {
         what.push(format!("guardar {} da caixa de entrada", if marks == 1 { "1 leitura ou triagem".to_owned() } else { format!("{marks} leituras ou triagens") }));
@@ -105,6 +108,12 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         // The fields form's problem, as the capture's below.
         f.said = true;
         if let Some(e) = f.problem.clone() {
+            tx.announce(e, rune::LiveRegion::Assertive);
+        }
+    } else if let Some(d) = s.themes_screen.as_mut().and_then(|t| t.draft.as_mut()).filter(|d| !d.said) {
+        // Why the theme wasn't saved, as the forms' problems.
+        d.said = true;
+        if let Some(e) = d.problem.clone() {
             tx.announce(e, rune::LiveRegion::Assertive);
         }
     } else if let Some(c) = s.capture.as_mut().filter(|c| c.open && !c.said) {
@@ -271,6 +280,15 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if s.menu.take().is_some() || std::mem::take(&mut s.help) {
             return true;
         }
+        // A theme being made closes first, then the screen.
+        if let Some(t) = s.themes_screen.as_ref() {
+            if t.draft.is_some() {
+                s.cancel_draft();
+            } else {
+                s.themes_screen = None;
+            }
+            return true;
+        }
         if !s.on_board() && s.clear_marks() {
             return true;
         }
@@ -292,7 +310,12 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     // Single-key shortcuts only while nothing is being typed into and no overlay is up. A button
     // keeping focus (the funnel after its menu closes) doesn't count.
     let typing = tx.focused().is_some_and(|k| TEXT_FIELDS.contains(&k));
-    if typing || s.menu.is_some() || s.help || s.capture_open() || ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
+    // On the theme screen (not its editor), `t` flips the mode, as its switch says.
+    if !typing && s.themes_screen.as_ref().is_some_and(|t| t.draft.is_none()) && !(ev.mods.cmd || ev.mods.ctrl || ev.mods.alt) && matches!(&ev.key, Key::Text(t) if t == "t") {
+        s.set_invert(!s.themes.choice.invert);
+        return true;
+    }
+    if typing || s.menu.is_some() || s.help || s.themes_screen.is_some() || s.capture_open() || ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
         return false;
     }
     // With focus somewhere, Rune takes the key to that element's own menu.
@@ -355,10 +378,7 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         "r" => s.act(Action::Refresh, tx),
         "?" => s.act(Action::Help, tx),
         "t" => {
-            let action = match s.theme_mode {
-                ThemeMode::System => Action::InvertSystemTheme,
-                ThemeMode::InvertedSystem | ThemeMode::SnapshotLight => Action::UseSystemTheme,
-            };
+            let action = if s.themes.choice.invert { Action::UseSystemTheme } else { Action::InvertSystemTheme };
             s.act(action, tx);
         }
         d if d.len() == 1 && d.as_bytes()[0].is_ascii_digit() && d != "0" => {
@@ -423,6 +443,7 @@ fn on_board_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
 pub fn scene_demo(s: &mut App) {
     s.engine = Engine::idle();
+    s.themes = jbb_core::themes::Catalog::default(); // the built-in look, whatever is saved here
     s.filters_ready = true; // nothing saved to wait for
     demo::load(s);
 }
@@ -436,7 +457,7 @@ pub fn scene_inbox(s: &mut App) {
 
 pub fn scene_light(s: &mut App) {
     scene_demo(s);
-    s.theme_mode = ThemeMode::SnapshotLight;
+    s.force_light = true;
 }
 
 pub fn scene_palette(s: &mut App) {
@@ -554,6 +575,19 @@ pub fn scene_board_lanes(s: &mut App) {
     s.board_detail = true;
 }
 
+/// The theme screen, Ocean in the dark mode.
+pub fn scene_themes(s: &mut App) {
+    scene_demo(s);
+    s.themes.choice.dark = "ocean".into();
+    s.open_themes();
+}
+
+/// A theme being made, from the ones in use.
+pub fn scene_theme_draft(s: &mut App) {
+    scene_themes(s);
+    s.new_theme();
+}
+
 pub fn scene_signin(s: &mut App) {
     s.engine = Engine::idle();
     s.cfg = None;
@@ -577,6 +611,7 @@ mod tests {
             (lost(0, 1, 0), "Não deu para registrar 1 card aberto em “Abertos aqui”. Feche de novo para sair assim."),
             (lost(0, 2, 0), "Não deu para registrar 2 cards abertos em “Abertos aqui”. Feche de novo para sair assim."),
             (Lost { board: 1, ..none }, "Não deu para guardar as preferências do quadro. Feche de novo para sair assim."),
+            (Lost { themes: 1, ..none }, "Não deu para guardar o tema. Feche de novo para sair assim."),
             (lost(0, 0, 1), "Não deu para guardar 1 leitura ou triagem da caixa de entrada. Feche de novo para sair assim."),
             (lost(0, 0, 3), "Não deu para guardar 3 leituras ou triagens da caixa de entrada. Feche de novo para sair assim."),
             (lost(2, 1, 1), "Não deu para guardar os filtros nem registrar 1 card aberto em “Abertos aqui” nem guardar 1 leitura ou triagem da caixa de entrada. Feche de novo para sair assim."),

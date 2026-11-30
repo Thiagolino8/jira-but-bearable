@@ -17,7 +17,7 @@ const GAP: f32 = 12.0;
 /// People shown as quick filters over the board, at most.
 const FACES: usize = 8;
 
-pub fn pane(s: &App, l: &'static Look, cx: &Cx<App>, layer: &mut Vec<El>) -> El {
+pub fn pane(s: &App, l: &Look, cx: &Cx<App>, layer: &mut Vec<El>) -> El {
     let k = &l.k;
     let lay = s.board_layout();
     // While a card is carried: where the board and each column are (as last laid out).
@@ -410,7 +410,7 @@ fn column(s: &App, lay: &Layout, c: &Col, l: &Look, body: impl FnOnce(El) -> El)
     let walks = s.dragging.as_ref().is_some_and(|g| s.walks_to(lay, &g.from, c));
     let (fill, line) = match (over, reach) {
         (true, Some(false)) if !walks => (k.c.danger.fg.alpha(0.08), k.c.danger.fg.alpha(0.6)),
-        (true, _) => (l.accent.alpha(0.10), l.accent.alpha(0.7)),
+        (true, _) => (l.tint(0.10), l.accent.alpha(0.7)),
         (false, Some(true)) => (k.c.layer_01, l.accent.alpha(0.35)),
         _ => (k.c.layer_01, k.c.border_weak.alpha(0.0)),
     };
@@ -524,7 +524,7 @@ fn card_el(s: &App, c: &Card, col_id: &str, unsure: bool, l: &Look) -> El {
     match s.dragging.as_ref().filter(|g| g.key == c.key) {
         // Where it was picked up from, faded: the card itself goes with the pointer (see `pane`).
         Some(g) if g.lifted => card(c, col_id, selected, sync, compact, false, l).opacity(0.35).cursor(rune::Cursor::Grabbing),
-        _ => memo(format!("bcard-{}", c.key), (c, col_id, selected, sync, compact, unsure, l.dark), || card(c, col_id, selected, sync, compact, unsure, l)),
+        _ => memo(format!("bcard-{}", c.key), (c, col_id, selected, sync, compact, unsure, l.stamp), || card(c, col_id, selected, sync, compact, unsure, l)),
     }
 }
 
@@ -552,7 +552,7 @@ fn face(c: &Card, selected: bool, sync: CardSync, compact: bool, unsure: bool, l
         col().w_full().child(row().w_full().gap(7.0).center_y().child(theme::kind_mark(l, c.kind.kind(), 12.0)).child(key_text).child(summary.truncate().shrink().min_w(0.0).grow(1.0)).child(tail))
     } else {
         let parent = c.parent.as_ref().map(|p| {
-            row().max_w(COL_W - 40.0).h(20.0).px(6.0).center_y().radius(k.radius.sm).fill(l.accent.alpha(0.10)).child(text(p.summary.clone()).font(k.ty.small).color(l.accent).truncate())
+            row().max_w(COL_W - 40.0).h(20.0).px(6.0).center_y().radius(k.radius.sm).fill(l.tint(0.10)).child(text(p.summary.clone()).font(k.ty.small).color(l.accent).truncate())
         });
         col()
             .w_full()

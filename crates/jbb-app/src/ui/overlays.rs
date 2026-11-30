@@ -213,6 +213,7 @@ fn item_row(s: &App, item: &PaletteItem, i: usize, selected: bool, l: &Look) -> 
             let glyph = match a {
                 Action::Refresh => &theme::REFRESH,
                 Action::UseSystemTheme | Action::InvertSystemTheme => &theme::MOON,
+                Action::Themes => &theme::PALETTE,
                 Action::Help => &theme::KEYBOARD,
                 Action::SignOut => &theme::LOGOUT,
             };

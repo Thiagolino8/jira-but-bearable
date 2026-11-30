@@ -197,3 +197,39 @@ fn tools_have_unique_names_and_require_only_declared_properties() {
         }
     }
 }
+
+#[test]
+fn themes_list_each_mode_and_what_each_uses() {
+    let mut c = themes::Catalog::default();
+    c.choice.dark = "ocean".into();
+    let out = list_themes(&c);
+    assert!(out.starts_with("Modo claro: jbb · modo escuro: ocean · seguindo o modo do sistema"), "{out}");
+    assert!(out.contains("## T3 Chat (`t3-chat`, embutido)"), "{out}");
+    assert!(out.contains("- escuro: canvas #17212b, text #fffaff, accent #70b9ee, sidebar #1e2d3b"), "{out}");
+}
+
+#[test]
+fn theme_tools_are_listed_with_their_schemas() {
+    let tools = tools();
+    let names: Vec<&str> = tools.as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+    for name in ["jbb_themes", "jbb_theme_save", "jbb_theme_use", "jbb_theme_delete"] {
+        assert!(names.contains(&name), "{name}");
+    }
+    let save = tools.as_array().unwrap().iter().find(|t| t["name"] == "jbb_theme_save").unwrap();
+    assert_eq!(save["inputSchema"]["properties"]["dark"]["required"], json!(["canvas", "text", "accent"]));
+}
+
+#[test]
+fn theme_arguments_of_the_wrong_type_are_refused_before_anything_is_written() {
+    let dark = json!({ "canvas": "#101010", "text": "#f0f0f0", "accent": "#60a5fa" });
+    assert!(theme_args::<SaveArgs>(&json!({ "name": "Noite", "dark": dark, "use": "false" })).is_err());
+    assert!(theme_args::<SaveArgs>(&json!({ "name": "Noite", "dark": dark, "usar": false })).is_err());
+    assert!(theme_args::<SaveArgs>(&json!({ "name": "Noite", "dark": dark, "use": null })).is_err(), "null isn't left out");
+    assert!(theme_args::<UseArgs>(&json!({ "invert": "sim" })).is_err());
+    assert!(theme_args::<UseArgs>(&json!({ "light": null })).is_err());
+    let muted_null = json!({ "canvas": "#101010", "text": "#f0f0f0", "accent": "#60a5fa", "muted": null });
+    assert!(theme_args::<SaveArgs>(&json!({ "name": "Noite", "dark": muted_null })).is_err());
+    assert!(theme_args::<UseArgs>(&Value::Null).is_ok_and(|a| a.light.is_none() && a.invert.is_none()));
+    let ok = theme_args::<SaveArgs>(&json!({ "name": "Noite", "dark": dark, "use": false })).unwrap();
+    assert_eq!(ok.use_it, Some(false));
+}

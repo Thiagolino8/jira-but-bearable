@@ -14,6 +14,7 @@ mod pending;
 mod readings;
 mod search;
 mod status_menu;
+mod themes;
 mod toasts;
 mod waits;
 
@@ -61,7 +62,7 @@ fn theme_shortcut_and_palette_follow_or_invert_the_system() {
         // Inspect the rendered color after the theme transition.
         advance(rt, 1.0);
         let shell = rt.elements().into_iter().find(|el| el.key.as_deref() == Some("shell")).expect("app background");
-        assert_eq!(shell.fill, crate::theme::look(dark).k.c.bg_base);
+        assert_eq!(shell.fill, crate::theme::classic(dark).k.c.bg_base);
     };
 
     assert_theme(&mut rt, true);

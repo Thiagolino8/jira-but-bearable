@@ -1,5 +1,7 @@
 //! The reading pane: one card, typeset for reading, with the few things you do to it in reach.
 
+use std::rc::Rc;
+
 use jbb_core::board::Board;
 use jbb_core::jira::{DevelopmentItem, DevelopmentKind};
 use jbb_core::model::{Card, Category, Detail, Kind, User, is_issue_id};
@@ -15,7 +17,7 @@ use crate::theme::{self, Look};
 
 const MEASURE: f32 = 720.0;
 
-pub fn pane(s: &App, l: &'static Look, layer: &mut Vec<El>) -> El {
+pub fn pane(s: &App, l: &Rc<Look>, layer: &mut Vec<El>) -> El {
     let k = &l.k;
     let content = match s.selected.as_deref() {
         None => placeholder(l, "Escolha um card", &format!("Use j e k para andar pela lista, ou {} K para buscar qualquer coisa.", super::COMMAND)),
@@ -82,7 +84,7 @@ fn triage_bar(s: &App, c: &Card, l: &Look, layer: &mut Vec<El>) -> Option<El> {
             .gap(8.0)
             .padding(12.0)
             .radius(k.radius.md)
-            .fill(l.accent.alpha(0.07))
+            .fill(l.tint(0.07))
             .child(text(why).key("triage-why").font(k.ty.small_medium).color(k.c.text_base).wrap())
             .child(row().gap(6.0).center_y().flex_wrap().child(seen).child(snooze).child(mute)),
     )
@@ -108,7 +110,7 @@ fn chip(l: &Look, key: &str) -> El {
 /// help that says so.
 fn syncing_chip(l: &Look, chip: El, sync: Option<Sync>) -> El {
     match sync {
-        Some(Sync::Saving) => chip.border(1.0, l.accent.alpha(0.55)).fill(l.accent.alpha(0.06)).help("Salvando no Jira…").busy(true),
+        Some(Sync::Saving) => chip.border(1.0, l.accent.alpha(0.55)).fill(l.tint(0.06)).help("Salvando no Jira…").busy(true),
         Some(Sync::Confirming) => chip.help("O Jira aceitou; confirmando onde o card está…").busy(true),
         None => chip,
     }
@@ -261,7 +263,7 @@ fn head(s: &App, c: &Card, d: Option<&Detail>, l: &Look, layer: &mut Vec<El>) ->
         }
     }
     for (i, label) in c.labels.iter().enumerate() {
-        props = props.child(row().key(format!("label-{i}")).h(26.0).px(9.0).center_y().radius(13.0).fill(l.accent.alpha(0.12)).child(text(label.clone()).font(k.ty.small_medium).color(l.accent)));
+        props = props.child(row().key(format!("label-{i}")).h(26.0).px(9.0).center_y().radius(13.0).fill(l.tint(0.12)).child(text(label.clone()).font(k.ty.small_medium).color(l.accent)));
     }
     let reporter = c.reporter.as_ref().map_or_else(String::new, |u| format!("Criado por {} {} · ", u.name, crate::ui::list::ago(c.created())));
     let stamp = text(format!("{reporter}atualizado {}", crate::ui::list::ago(c.updated()))).font(k.ty.small).color(k.c.text_faint);
@@ -382,9 +384,9 @@ fn section(l: &Look, key: &str, title: &str, count: Option<usize>) -> El {
 
 /// Markdown is parsed and laid out once per (text, theme); scrolling and re-renders reuse it.
 fn markdown(id: &str, src: &str, l: &Look) -> El {
-    memo(format!("md-{id}"), (src, l.dark), || {
+    memo(format!("md-{id}"), (src, l.stamp), || {
         Markdown::new(src.to_owned())
-            .style(MarkdownStyle::from_kit(&l.k).prose_width(MEASURE))
+            .style(MarkdownStyle::from_kit(&l.k).prose_width(MEASURE).link(l.link).muted(l.prose_muted))
             .selectable(true)
             .wrap_anywhere(true)
             .on_link_tx(|s: &mut App, url: &str, tx: &mut Tx| match issue_in(url) {
@@ -496,7 +498,7 @@ fn child_actions(s: &App, c: &Card, id: &str, l: &Look, layer: &mut Vec<El>) -> 
     menu.build(k, layer)
 }
 
-fn reading(s: &App, d: &Detail, l: &'static Look, layer: &mut Vec<El>) -> El {
+fn reading(s: &App, d: &Detail, l: &Rc<Look>, layer: &mut Vec<El>) -> El {
     let k = &l.k;
     // The header shows the newest version of the card; the body is as of `d.card`.
     let c = s.card(&d.card.key).unwrap_or(&d.card);
@@ -910,7 +912,7 @@ fn comment_head(l: &Look, name: String, when: El, target: Target) -> El {
         .child(when)
 }
 
-fn composer(s: &App, l: &'static Look) -> El {
+fn composer(s: &App, l: &Rc<Look>) -> El {
     let k = &l.k;
     let sending = s.selected.as_ref().is_some_and(|key| s.is_sending(key));
     let area = TextArea::new(&s.composer)
@@ -935,7 +937,8 @@ fn composer(s: &App, l: &'static Look) -> El {
         .key("composer");
     let send = Button::new(if sending { "Enviando…" } else { "Comentar" });
     // While it goes, a loader before the word: the press was taken.
-    let send = if sending { send.label_with(move |font, ink| row().gap(7.0).center_y().child(Loader::new().size(13.0).color(ink).build(&l.k).a11y_hidden()).child(text("Enviando…").font(font).color(ink))) } else { send };
+    let look = Rc::clone(l);
+    let send = if sending { send.label_with(move |font, ink| row().gap(7.0).center_y().child(Loader::new().size(13.0).color(ink).build(&look.k).a11y_hidden()).child(text("Enviando…").font(font).color(ink))) } else { send };
     let send = send
         .variant(ButtonVariant::Submit)
         .control_size(ControlSize::Regular)

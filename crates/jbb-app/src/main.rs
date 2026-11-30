@@ -42,6 +42,7 @@ fn init() -> App {
     // The credentials are read on a worker; `Ev::Loaded` brings them.
     let mut app = App::new(Engine::start());
     app.pending_open = key_arg();
+    app.engine.send(engine::Cmd::LoadThemes { seq: 0 });
     app.engine.send(engine::Cmd::LoadBoardPrefs);
     app
 }
@@ -83,6 +84,8 @@ fn main() {
             ("board", shell::scene_board),
             ("board-lanes", shell::scene_board_lanes),
             ("signin", shell::scene_signin),
+            ("themes", shell::scene_themes),
+            ("theme-draft", shell::scene_theme_draft),
         ],
         fonts: rune_theme_opencode::FONTS,
         families: rune_theme_opencode::FAMILIES,
