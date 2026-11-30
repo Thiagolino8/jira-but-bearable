@@ -9,11 +9,14 @@ pub mod corrections;
 pub mod github;
 pub mod inbox;
 pub mod ipc;
+pub mod issue_text;
 pub mod jira;
 pub mod model;
+mod process;
 pub mod settings;
 pub mod state_db;
 pub mod store;
+pub mod t3;
 pub mod time;
 pub mod views;
 

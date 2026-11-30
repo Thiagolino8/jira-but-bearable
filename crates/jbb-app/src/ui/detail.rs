@@ -150,6 +150,16 @@ fn head(s: &App, c: &Card, d: Option<&Detail>, l: &Look, layer: &mut Vec<El>) ->
     let copy = IconButton::new(&theme::COPY).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Small).help("Copiar chave (Y)").on_press_tx(|s: &mut App, tx: &mut Tx| s.copy_key(false, tx)).build(k).key("copy-key");
     let link = IconButton::new(&theme::LINK).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Small).help("Copiar link (Shift Y)").on_press_tx(|s: &mut App, tx: &mut Tx| s.copy_key(true, tx)).build(k).key("copy-link");
     let web = IconButton::new(&theme::EXTERNAL).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Small).help("Abrir no Jira (O)").on_press_tx(|s: &mut App, tx: &mut Tx| s.open_in_browser(tx)).build(k).key("open-web");
+    let t3 = s.cfg.is_some().then(|| {
+        let (key, id) = (c.key.clone(), c.id.clone());
+        Button::new(if s.t3_launching { "Abrindo no T3 Code…" } else { "Abrir no T3 Code" })
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .disabled(s.t3_launching)
+            .on_press(move |s: &mut App| s.open_in_t3(&key, &id))
+            .build(k)
+            .key("open-t3")
+    });
     // Shown from what's here while Jira is read again for what's changed since.
     let rereading = (d.is_some() && s.rereading(&c.key)).then(|| pending::note(l, "detail-rereading", "atualizando"));
     let target = Target::Card { key: c.key.clone(), id: c.id.clone() };
@@ -273,7 +283,7 @@ fn head(s: &App, c: &Card, d: Option<&Detail>, l: &Look, layer: &mut Vec<El>) ->
         }
         super::hints(l, &shortcuts).key("card-shortcuts")
     });
-    col().key("head").w_full().gap(12.0).child(crumbs).child(title).children(shortcuts).children(triage).child(props).child(stamp)
+    col().key("head").w_full().gap(12.0).child(crumbs).child(title).children(shortcuts).children(triage).child(props.children(t3)).child(stamp)
 }
 
 fn status_items(mut status_menu: Menu, s: &App, c: &Card, failed: bool, l: &Look) -> Menu {

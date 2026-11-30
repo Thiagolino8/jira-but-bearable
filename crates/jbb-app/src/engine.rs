@@ -209,6 +209,7 @@ pub enum Cmd {
     /// `id`: the issue the window shows under `key` (empty: none known). Read by it, so a key
     /// Jira has since given to another issue never opens that one.
     Detail { key: String, id: String, need: Need },
+    StartT3Thread { key: String, issue: String },
     /// `req` numbers the asking (see `App::status_req`): only the latest one's answer counts.
     /// With `issue` (an id; empty: none), that issue's, whatever key it has now.
     Transitions { key: String, req: u64, issue: String },
@@ -334,6 +335,7 @@ pub enum Ev {
     /// `read`: the children this reading got whole from Jira, when its list became the cache's
     /// (see `Store::put_detail`); `None`: the first `full_children`.
     Detail { key: String, detail: Result<Box<Detail>, String>, cached: bool, need: Need, read: Option<Box<Read>> },
+    T3Thread(Result<String, String>),
     Transitions { key: String, req: u64, list: Result<Vec<Transition>, String> },
     /// Empty: no board of the card's project shows it.
     /// `epoch`: [`Engine::boards_epoch`] when the boards were read; a board forgotten since may
@@ -1006,6 +1008,7 @@ impl Engine {
             Cmd::List { id: list, jql, req, .. } => Ev::List { id: list, jql, req, cards: Err(error), projects: None },
             Cmd::Detail { need: Need::Prefetch, .. } => return, // not worth an error on screen
             Cmd::Detail { key, need, .. } => Ev::Detail { key, detail: Err(error), cached: false, need, read: None },
+            Cmd::StartT3Thread { .. } => Ev::T3Thread(Err(error)),
             Cmd::Transitions { key, req, .. } => Ev::Transitions { key, req, list: Err(error) },
             Cmd::Columns { key, status, req, .. } => Ev::Columns { key, req, status, boards: Vec::new(), epoch: self.boards_epoch() },
             Cmd::TakeIfFree { key, issue, .. } => Ev::Taken { key, issue, result: Err(error) },
@@ -1818,6 +1821,22 @@ impl Engine {
                     return; // a failed prefetch isn't worth an error on screen
                 }
                 self.emit_in(id, Ev::Detail { key, detail: detail.map(Box::new), cached: false, need, read });
+            }
+            Cmd::StartT3Thread { key, issue } => {
+                let result = (|| {
+                    let cfg = cfg_of(self, id).ok_or("Sessão encerrada")?;
+                    let settings = jbb_core::settings::Settings::load(&cfg)?;
+                    let project = settings.t3_project.as_deref().map(str::trim).filter(|p| !p.is_empty()).ok_or_else(|| {
+                        let path = jbb_core::settings::Settings::path_for(&cfg).map(|p| p.display().to_string()).unwrap_or_else(|_| "settings.toml".into());
+                        format!("Preencha t3_project em {path} com o ID ou caminho absoluto de um projeto do T3 Code.")
+                    })?;
+                    let fields = self.fields(id, client, store)?;
+                    let detail = client.detail(if issue.is_empty() { &key } else { &issue }, &fields, false).map_err(|e| e.to_string())?;
+                    let child = self.write(id, || jbb_core::t3::start(project, &detail.card.key))?;
+                    jbb_core::t3::finish(child, &cfg, &detail)?;
+                    Ok(detail.card.key)
+                })();
+                self.emit_in(id, Ev::T3Thread(result));
             }
             Cmd::Transitions { key, req, issue } => {
                 let list = client.transitions(if issue.is_empty() { &key } else { &issue }).map_err(|e| e.to_string());

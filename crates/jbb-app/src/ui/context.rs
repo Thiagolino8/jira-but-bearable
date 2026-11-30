@@ -116,11 +116,16 @@ fn card(s: &App, key: &str, id: &str, mut menu: Menu) -> Menu {
             }
         }).shortcut("X"));
     }
-    menu.separator()
+    menu = menu.separator()
         .item(card_act(&hold, "copy-key", "Copiar chave", |s, tx| s.copy_key(false, tx)).shortcut("Y"))
         .item(card_act(&hold, "copy-link", "Copiar link", |s, tx| s.copy_key(true, tx)).shortcut("Shift Y"))
         .item(card_act(&hold, "copy-branch", "Copiar branch", |s, tx| s.copy_branch(tx)).shortcut("B"))
-        .item(card_act(&hold, "web", "Abrir no Jira", |s, tx| s.open_in_browser(tx)).shortcut("O"))
+        .item(card_act(&hold, "web", "Abrir no Jira", |s, tx| s.open_in_browser(tx)).shortcut("O"));
+    if s.cfg.is_some() {
+        let (key, id) = hold;
+        menu = menu.item(act("t3", "Abrir no T3 Code", move |s, _| s.open_in_t3(&key, &id)).disabled(s.t3_launching));
+    }
+    menu
 }
 
 /// One of the marked cards: the actions that take them all, as the list's bar has them.

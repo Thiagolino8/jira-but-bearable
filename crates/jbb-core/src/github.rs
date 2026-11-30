@@ -2,11 +2,13 @@
 //! one of the branch `b` suggests. GitHub's search doesn't read branch names: a branch named
 //! after the key some other way, with the key nowhere in the PR's title or body, isn't found.
 
-use std::io::Read;
+use std::io::ErrorKind;
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+
+use crate::process;
 
 /// What `gh pr list --json` is asked for.
 const FIELDS: &str = "number,title,state,isDraft,reviewDecision,statusCheckRollup,url,headRefName";
@@ -165,7 +167,7 @@ pub fn find(repo: &str, key: &str, branch: &str) -> Result<Found, String> {
 
 /// One `gh` call, its output read as PRs; what's missing for it to work said plainly.
 fn run(args: &[&str]) -> Result<Vec<Pr>, String> {
-    let mut child = Command::new("gh")
+    let child = Command::new("gh")
         .args(args)
         .env("GH_PROMPT_DISABLED", "1")
         .env("NO_COLOR", "1")
@@ -177,42 +179,19 @@ fn run(args: &[&str]) -> Result<Vec<Pr>, String> {
             std::io::ErrorKind::NotFound => "O GitHub CLI (gh) não está instalado: instale-o para ver os PRs do card.".to_owned(),
             _ => format!("Não deu para rodar o gh: {e}"),
         })?;
-    // Read while it runs: a full pipe would hold it forever.
-    let (stdout, stderr) = (drain(child.stdout.take()), drain(child.stderr.take()));
-    let started = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if started.elapsed() < TIMEOUT => std::thread::sleep(Duration::from_millis(50)),
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("O gh não respondeu em 20 s.".to_owned());
-            }
-            Err(e) => return Err(format!("Não deu para rodar o gh: {e}")),
-        }
-    };
-    let (out, err) = (stdout.join().unwrap_or_default(), stderr.join().unwrap_or_default());
-    if !status.success() {
-        let err = String::from_utf8_lossy(&err);
+    let output = process::output(child, None, TIMEOUT).map_err(|e| match e.kind() {
+        ErrorKind::TimedOut => "O gh não respondeu em 20 s.".to_owned(),
+        _ => format!("Não deu para rodar o gh: {e}"),
+    })?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
         return Err(if err.contains("gh auth login") || err.contains("not logged") {
             "Entre no GitHub com gh auth login para ver os PRs do card.".to_owned()
         } else {
             format!("O gh falhou: {}", err.lines().find(|l| !l.trim().is_empty()).unwrap_or("sem mensagem"))
         });
     }
-    serde_json::from_slice(&out).map_err(|e| format!("Resposta do gh que não deu para ler: {e}"))
-}
-
-/// All of `pipe`, read on a thread of its own.
-fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {
-    std::thread::spawn(move || {
-        let mut out = Vec::new();
-        if let Some(mut p) = pipe {
-            let _ = p.read_to_end(&mut out);
-        }
-        out
-    })
+    serde_json::from_slice(&output.stdout).map_err(|e| format!("Resposta do gh que não deu para ler: {e}"))
 }
 
 #[cfg(test)]

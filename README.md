@@ -126,6 +126,16 @@ jbb PAG-123
 
 Se o app já estiver aberto, a chave vai para a janela existente por um socket Unix em `$XDG_RUNTIME_DIR/jira-but-bearable.sock` e o comando termina. Caso contrário, o app abre já com o card selecionado.
 
+## Abrir um card ou épico no T3 Code
+
+Instale o CLI `t3`, deixe-o no `PATH` e mantenha o T3 Code aberto na mesma máquina. No `settings.toml` da sua conta Jira, adicione `t3_project` antes das seções entre colchetes. A ação **Abrir no T3 Code** mostra o caminho do arquivo se a opção estiver vazia.
+
+```toml
+t3_project = "/caminho/para/um/projeto/cadastrado/no/t3"
+```
+
+Use o caminho absoluto ou o ID de um projeto cadastrado no T3 Code. No detalhe do item ou no menu de contexto da lista e do quadro, **Abrir no T3 Code** cria a thread `Corrigir CHAVE` nesse projeto. A mensagem inicial pede ao agente que identifique os projetos relevantes e faça a correção. Ela leva o link, a descrição atual, os campos, os filhos e os vínculos do item.
+
 ## MCP
 
 `jbb-mcp` usa as mesmas credenciais e o mesmo cache do app. Entre uma vez pelo app, ou defina as variáveis de ambiente acima. O servidor relê as credenciais a cada chamada, então entrar com outra conta ou sair pelo app vale já para a próxima ferramenta. Se o token salvo passar a responder por outra conta, o servidor fecha o cache e recusa as ferramentas até as credenciais mudarem.
