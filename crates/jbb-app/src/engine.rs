@@ -107,7 +107,8 @@ pub enum Cmd {
     /// `from`: the status id the window showed when the person chose, and `issue` the issue the
     /// key named then (either empty: unknown).
     Advance { key: String, board: Box<Board>, column: String, from: String, issue: String },
-    Comment { key: String, body: String },
+    /// `issue`: the id it goes to (empty: whatever is under `key`).
+    Comment { key: String, issue: String, body: String },
     Assign { key: String, issue: String, to: Option<User> },
     /// Assigns card `key` to `me` if it is still issue `issue` (empty: not known), "in progress"
     /// and nobody's, as Jira has it now (the board's "take on start"). Answers with an
@@ -261,7 +262,8 @@ pub enum Ev {
     BoardCatalog(Result<Vec<BoardSummary>, String>),
     BoardConfig { id: u64, board: Result<Option<Board>, String>, epoch: u64, read_at: std::time::Instant },
     /// A [`Cmd::TakeIfFree`] ended: whether it assigned the card.
-    Taken { key: String, result: Result<bool, String> },
+    /// `issue`: the id it was asked by (empty: by `key`).
+    Taken { key: String, issue: String, result: Result<bool, String> },
     /// A [`Cmd::BoardMembers`] answered: of the ids asked, those `settled` are members of filter
     /// `predicate` if `picked` (both empty when the search failed).
     BoardMembers { predicate: String, seq: u64, picked: HashSet<String>, settled: HashSet<String> },
@@ -272,11 +274,19 @@ pub enum Ev {
     External(jbb_core::ipc::Message),
 }
 
-/// What a [`Ev::Changed`] changed: the card itself (status, assignee), or its comments.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What a [`Ev::Changed`] changed: the card itself (status, assignee), or its comments (with
+/// the id Jira gave the comment, when it took it).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Change {
     Card,
-    Comment,
+    Comment(Option<Made>),
+}
+
+/// A comment Jira took: its id, and when Jira says it was made (Unix milliseconds).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Made {
+    pub id: String,
+    pub at_ms: i64,
 }
 
 /// A command with the session it was sent under and when it was sent.
@@ -855,10 +865,10 @@ impl Engine {
             Cmd::Detail { key, need, .. } => Ev::Detail { key, detail: Err(error), cached: false, need, read: None },
             Cmd::Transitions { key, req, .. } => Ev::Transitions { key, req, list: Err(error) },
             Cmd::Columns { key, status, req, .. } => Ev::Columns { key, req, status, boards: Vec::new(), epoch: self.boards_epoch() },
-            Cmd::TakeIfFree { key, .. } => Ev::Taken { key, result: Err(error) },
+            Cmd::TakeIfFree { key, issue, .. } => Ev::Taken { key, issue, result: Err(error) },
             Cmd::BoardMembers { predicate, seq, .. } => Ev::BoardMembers { predicate, seq, picked: HashSet::new(), settled: HashSet::new() },
             Cmd::Transition { key, .. } | Cmd::Advance { key, .. } | Cmd::Assign { key, .. } => Ev::Changed { key, change: Change::Card, what: String::new(), result: Err(error) },
-            Cmd::Comment { key, .. } => Ev::Changed { key, change: Change::Comment, what: String::new(), result: Err(error) },
+            Cmd::Comment { key, .. } => Ev::Changed { key, change: Change::Comment(None), what: String::new(), result: Err(error) },
             Cmd::Remote { seq, .. } => Ev::Remote { seq, cards: Err(error) },
             Cmd::Jql { seq, .. } => Ev::Jql { seq, cards: Err(error) },
             Cmd::Inbox { req } => Ev::Inbox { req, data: Err(error), cached: false },
@@ -1720,9 +1730,11 @@ impl Engine {
                 };
                 self.emit_in(id, Ev::Changed { key: key.clone(), change: Change::Card, what, result: result.map(drop) });
             }
-            Cmd::Comment { key, body } => {
-                let result = self.write(id, || client.add_comment(&key, &body).map(drop).map_err(|e| e.to_string()));
-                self.emit_in(id, Ev::Changed { key: key.clone(), change: Change::Comment, what: format!("Comentário enviado em {key}"), result });
+            Cmd::Comment { key, issue, body } => {
+                let target = if issue.is_empty() { key.as_str() } else { issue.as_str() };
+                let result = self.write(id, || client.add_comment(target, &body).map_err(|e| e.to_string()));
+                let made = result.as_ref().ok().map(|c| Made { id: c.id.clone(), at_ms: c.created_ms });
+                self.emit_in(id, Ev::Changed { key: key.clone(), change: Change::Comment(made), what: format!("Comentário enviado em {key}"), result: result.map(drop) });
             }
             Cmd::Assign { key, issue, to } => {
                 let target = if issue.is_empty() { &key } else { &issue };
@@ -1739,7 +1751,7 @@ impl Engine {
                     }
                     client.assign(target, Some(&me.account_id)).map(|()| true).map_err(|e| e.to_string())
                 });
-                self.emit_in(id, Ev::Taken { key, result });
+                self.emit_in(id, Ev::Taken { key, issue, result });
             }
             Cmd::Prs { key, project, summary } => {
                 let found = cfg_of(self, id).ok_or_else(|| "Sessão encerrada".to_owned()).and_then(|cfg| {

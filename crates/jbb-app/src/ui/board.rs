@@ -3,12 +3,12 @@
 
 use jbb_core::model::Card;
 use rune::{Cx, El, ScrollSpec, Transition, col, el, icon, memo, row, text};
-use rune_kit::{ControlSize, IconButton, IconButtonVariant, Menu, MenuItem, ScrollBar, SegmentedControl, Spinner};
+use rune_kit::{ControlSize, IconButton, IconButtonVariant, Loader, Menu, MenuItem, ScrollBar, SegmentedControl};
 
-use super::list;
+use super::{list, pending};
 use crate::filters::{Dim, Key};
 use crate::kanban::{Col, Columns, Lane, Lanes, Layout};
-use crate::state::{App, BOARD_PAD, BoardCatalog, Menu as Open};
+use crate::state::{App, BOARD_PAD, BoardCatalog, CardSync, Menu as Open, Sync};
 use crate::theme::{self, Look};
 
 pub const COL_W: f32 = 280.0;
@@ -26,8 +26,16 @@ pub fn pane(s: &App, l: &'static Look, cx: &Cx<App>, layer: &mut Vec<El>) -> El 
         *s.col_spans.borrow_mut() = lay.cols.iter().filter_map(|c| cx.window_layout(&format!("kcol-{}", c.id)).map(|[x, _, w, _]| (c.id.clone(), x, x + w))).collect();
     }
     // A Jira board's columns show empty too, once the list is read.
-    let unread = s.list().is_none_or(|x| x.cards.is_empty() && (x.loading || x.error.is_some()));
-    let body = if lay.cols.is_empty() || unread || (s.cards().is_empty() && lay.board.is_none()) { empty(s, l) } else { board(s, &lay, l) };
+    let unread = s.list().is_none_or(|x| x.cards.is_empty() && x.fetched_ms == 0);
+    // Nothing read yet: the skeleton of a board stands in.
+    let first = s.list().is_none_or(super::list::first_reading);
+    let body = if first {
+        pending::board(l, COL_W, GAP, BOARD_PAD).clip_fade(0.0, 0.0, 48.0, 64.0)
+    } else if lay.cols.is_empty() || unread || (s.cards().is_empty() && lay.board.is_none()) {
+        empty(s, l)
+    } else {
+        board(s, &lay, l)
+    };
     // The card carried, over everything (the columns' viewports would clip it in place), held
     // where the pointer took it, whatever scrolls under it.
     if let Some(g) = s.dragging.as_ref().filter(|g| g.lifted)
@@ -37,7 +45,7 @@ pub fn pane(s: &App, l: &'static Look, cx: &Cx<App>, layer: &mut Vec<El>) -> El 
         let [gx, gy] = s.drag_grab.get().unwrap_or([g.at[0] - g.dx - x, g.at[1] - g.dy - y]);
         s.drag_grab.set(Some([gx, gy]));
         layer.push(
-            face(c, true, s.board_busy(&c.key), s.kanban.compact, l)
+            face(c, true, s.card_sync(&c.key), s.kanban.compact, l)
                 .key("board-carried")
                 .absolute(g.at[0] - gx, g.at[1] - gy)
                 .w(w)
@@ -55,6 +63,7 @@ pub fn pane(s: &App, l: &'static Look, cx: &Cx<App>, layer: &mut Vec<El>) -> El 
         .min_h(0.0)
         .fill(k.c.bg_base)
         .child(header(s, &lay, l, layer))
+        .child(pending::sweep(l, "board-sweep", s.list().is_some_and(|x| x.loading) && !first, "Atualizando o quadro"))
         .child(body)
 }
 
@@ -85,7 +94,7 @@ fn header(s: &App, lay: &Layout, l: &Look, layer: &mut Vec<El>) -> El {
     let count = if shown == total { total.to_string() } else { format!("{shown} de {total}") };
     let list = s.list();
     let status = match list {
-        Some(x) if x.loading => Spinner::new().build(k).key("board-spinner"),
+        Some(x) if x.loading => pending::note(l, "board-status", if list::first_reading(x) { "carregando" } else { "atualizando" }),
         Some(x) if x.error.is_some() => text("Falhou ao atualizar").font(k.ty.small).color(k.c.danger.fg).key("board-status"),
         Some(x) if x.fetched_ms > 0 => text(format!("atualizado {}", list::ago(x.fetched_ms.div_euclid(1000)))).font(k.ty.small).color(k.c.text_faint).key("board-status"),
         _ => el().key("board-status"),
@@ -459,6 +468,7 @@ fn cell(s: &App, lay: &Layout, c: &Col, cards: &[usize], l: &Look) -> El {
             Some(false) => ("Sem transição para esta coluna".to_owned(), k.c.danger.fg),
             None => ("Lendo transições…".to_owned(), k.c.text_faint),
         };
+        let reading = s.drag_reaches(lay, c).is_none();
         row()
             .key(format!("kdrop-{}", c.id))
             .w_full()
@@ -468,6 +478,8 @@ fn cell(s: &App, lay: &Layout, c: &Col, cards: &[usize], l: &Look) -> El {
             .border(1.5, color.alpha(0.6))
             .fill(color.alpha(0.06))
             .transition(Transition::scale(0.96).combined(Transition::opacity()))
+            .gap(8.0)
+            .children(reading.then(|| Loader::new().size(12.0).build(k).a11y_hidden()))
             .child(text(t).font(k.ty.small_medium).color(color))
     });
     let all = s.cards();
@@ -478,24 +490,32 @@ fn cell(s: &App, lay: &Layout, c: &Col, cards: &[usize], l: &Look) -> El {
 
 fn card_el(s: &App, c: &Card, col_id: &str, l: &Look) -> El {
     let selected = s.selected.as_deref() == Some(c.key.as_str());
-    let busy = s.board_busy(&c.key);
+    let sync = s.card_sync(&c.key);
     let compact = s.kanban.compact;
     match s.dragging.as_ref().filter(|g| g.key == c.key) {
         // Where it was picked up from, faded: the card itself goes with the pointer (see `pane`).
-        Some(g) if g.lifted => card(c, col_id, selected, busy, compact, l).opacity(0.35).cursor(rune::Cursor::Grabbing),
-        _ => memo(format!("bcard-{}", c.key), (c, col_id, selected, busy, compact, l.dark), || card(c, col_id, selected, busy, compact, l)),
+        Some(g) if g.lifted => card(c, col_id, selected, sync, compact, l).opacity(0.35).cursor(rune::Cursor::Grabbing),
+        _ => memo(format!("bcard-{}", c.key), (c, col_id, selected, sync, compact, l.dark), || card(c, col_id, selected, sync, compact, l)),
     }
 }
 
-/// How a card on the board looks.
-fn face(c: &Card, selected: bool, busy: bool, compact: bool, l: &Look) -> El {
+/// How a card on the board looks. `sync`: its changes still settling, each on its own field:
+/// a loader before the priority while its move is on its way, another by the avatar (which
+/// breathes) while its assignee is.
+fn face(c: &Card, selected: bool, sync: CardSync, compact: bool, l: &Look) -> El {
     let k = &l.k;
     let done = c.status.category == jbb_core::Category::Done;
     let who = match &c.assignee {
         Some(u) => theme::avatar(l, &u.account_id, &u.name, 20.0),
         None => theme::nobody(l, 18.0),
     };
-    let tail = row().gap(6.0).center_y().children(busy.then(|| Spinner::new().build(k))).children(c.priority.as_deref().and_then(|p| theme::priority_mark(l, p))).child(who);
+    let who = match sync.assignee {
+        Some(st) => pending::pulsing(who, st),
+        None => who,
+    };
+    let moving = sync.status.map(|st| pending::syncing(l, st, 13.0).key("bcard-moving"));
+    let assigning = sync.assignee.map(|st| pending::syncing(l, st, 12.0).key("bcard-assigning"));
+    let tail = row().gap(6.0).center_y().children(moving).children(c.priority.as_deref().and_then(|p| theme::priority_mark(l, p))).children(assigning).child(who);
     let key_text = text(c.key.clone()).font(l.mono(11.0)).color(if done { k.c.text_faint } else { k.c.text_muted });
     let summary = text(c.summary.clone()).font(k.ty.ui).color(if done { k.c.text_muted } else { k.c.text_base });
     let body = if compact {
@@ -516,20 +536,21 @@ fn face(c: &Card, selected: bool, busy: bool, compact: bool, l: &Look) -> El {
         .padding(if compact { 8.0 } else { 12.0 })
         .radius(k.radius.md)
         .fill(l.paper)
-        .border(1.0, if selected { l.accent } else { k.c.border_weak })
+        .border(1.0, if selected { l.accent } else if sync.status == Some(Sync::Saving) { l.accent.alpha(0.45) } else { k.c.border_weak })
         .shadow(1.0, 2.0, rune::oklcha(0.0, 0.0, 0.0, if l.dark { 0.25 } else { 0.06 }))
-        .opacity(if busy { 0.7 } else { 1.0 })
+        .opacity(if sync.status == Some(Sync::Saving) { 0.75 } else { 1.0 })
+        .busy(sync != CardSync::default())
         .child(body)
 }
 
 /// A card on the board.
-fn card(c: &Card, col_id: &str, selected: bool, busy: bool, compact: bool, l: &Look) -> El {
+fn card(c: &Card, col_id: &str, selected: bool, sync: CardSync, compact: bool, l: &Look) -> El {
     let k = &l.k;
     let key = c.key.clone();
     let drag_key = c.key.clone();
     let held = (c.id.clone(), c.status.id.clone());
     let from = col_id.to_owned();
-    face(c, selected, busy, compact, l)
+    face(c, selected, sync, compact, l)
         .key(format!("bcard-{}", c.key))
         .matched(format!("bcard-{}", c.key))
         .hover_fill(k.c.hover)
@@ -539,7 +560,10 @@ fn card(c: &Card, col_id: &str, selected: bool, busy: bool, compact: bool, l: &L
         .focus_ring(2.0, 1.0, k.c.border_focus)
         .role("option")
         .checked(selected)
-        .label(format!("{} {}, {}", c.key, c.summary, c.status.name))
+        .label(match pending::sync_said(sync) {
+            Some(sync) => format!("{} {}, {}, {sync}", c.key, c.summary, c.status.name),
+            None => format!("{} {}, {}", c.key, c.summary, c.status.name),
+        })
         .transition(Transition::offset(0.0, 8.0).combined(Transition::opacity()))
         .on_press_tx(move |s: &mut App, tx| s.open_board_detail(&key, tx))
         .on_drag(move |s: &mut App, d, tx| s.board_drag(&drag_key, &held, &from, d, tx))
@@ -549,8 +573,9 @@ fn empty(s: &App, l: &Look) -> El {
     let k = &l.k;
     let (title, body) = match s.list() {
         Some(x) if x.error.is_some() => ("Não deu para carregar", x.error.clone().unwrap_or_default()),
-        Some(x) if !x.loading && s.filter().is_some() && !s.cards().is_empty() => ("Nenhum card com estes filtros", "Mude os filtros (F) ou limpe-os para ver o quadro todo.".to_owned()),
-        Some(x) if !x.loading => ("Nada por aqui", "Quando aparecer algo nesta lista, ele surge no quadro.".to_owned()),
+        // Read before: what it said stays while it's read again.
+        Some(x) if (!x.loading || x.fetched_ms > 0) && s.filter().is_some() && !s.cards().is_empty() => ("Nenhum card com estes filtros", "Mude os filtros (F) ou limpe-os para ver o quadro todo.".to_owned()),
+        Some(x) if !x.loading || x.fetched_ms > 0 => ("Nada por aqui", "Quando aparecer algo nesta lista, ele surge no quadro.".to_owned()),
         _ => ("Carregando…", String::new()),
     };
     col()

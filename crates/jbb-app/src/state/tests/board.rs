@@ -264,10 +264,24 @@ fn a_card_started_with_nobody_on_it_becomes_mine() {
     rt.state.assign_of(key, None);
     assert_eq!(rt.state.pending_change(key), before, "refused while it's being taken");
     // Jira found someone on it by then: nothing assigned, and the card free again.
-    rt.state.engine.emit(Ev::Taken { key: key.into(), result: Ok(false) });
+    rt.state.engine.emit(Ev::Taken { key: key.into(), issue: String::new(), result: Ok(false) });
     rt.frame(0.3);
     rt.state.assign_of(key, None);
     assert_ne!(rt.state.pending_change(key), before);
+}
+
+#[test]
+fn a_card_moved_says_so_while_its_transitions_are_read() {
+    use crate::state::Sync;
+    use jbb_core::model::Category::*;
+    let mut rt = board();
+    let key = "PAG-1224";
+    rt.state.selected = Some(key.into());
+    assert_eq!(rt.state.card_sync(key).status, None);
+    typed(&mut rt, "L");
+    assert_eq!(rt.state.card_sync(key).status, Some(Sync::Saving), "on its way: its transitions first");
+    moves(&mut rt, key, &[("Em desenvolvimento", InProgress)]);
+    assert_eq!(rt.state.card_sync(key).status, Some(Sync::Saving), "then the transition");
 }
 
 #[test]

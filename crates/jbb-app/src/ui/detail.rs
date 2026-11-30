@@ -4,16 +4,17 @@ use jbb_core::board::Board;
 use jbb_core::model::{Card, Category, Detail, Kind, User};
 use jbb_core::time;
 use rune::{El, ScrollSpec, Tx, col, el, icon, memo, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Markdown, MarkdownStyle, Menu, MenuItem, Placement, ScrollBar, Spinner, TextArea};
+use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Loader, Markdown, MarkdownStyle, Menu, MenuItem, Placement, ScrollBar, TextArea};
 
 use jbb_core::inbox::{Snooze, TriageState};
 
-use crate::state::{App, Menu as Open};
+use super::pending;
+use crate::state::{App, Menu as Open, Sync};
 use crate::theme::{self, Look};
 
 const MEASURE: f32 = 720.0;
 
-pub fn pane(s: &App, l: &Look, layer: &mut Vec<El>) -> El {
+pub fn pane(s: &App, l: &'static Look, layer: &mut Vec<El>) -> El {
     let k = &l.k;
     let content = match s.selected.as_deref() {
         None => placeholder(l, "Escolha um card", "Use j e k para andar pela lista, ou Ctrl K para buscar qualquer coisa."),
@@ -22,19 +23,21 @@ pub fn pane(s: &App, l: &Look, layer: &mut Vec<El>) -> El {
         Some(key) => match (s.details.get(key).filter(|d| s.card(key).is_none_or(|c| c.same_issue(&d.card))), s.card(key)) {
             (Some(d), _) => reading(s, d, l, layer),
             (None, Some(c)) => {
-                // The card is known but its detail isn't here yet: show what we have, at once.
+                // The card is known but its detail isn't here yet: show what we have, at once, and
+                // the shape of the rest where it will be.
                 let busy = s.detail_loading.contains(key);
-                col().w_full().gap(18.0).child(head(s, c, None, l, layer)).child(if let Some(e) = s.detail_error.get(key) {
-                    text(e.clone()).font(k.ty.small).color(k.c.danger.fg).wrap()
+                col().w_full().child(head(s, c, None, l, layer)).child(if let Some(e) = s.detail_error.get(key) {
+                    text(e.clone()).font(k.ty.small).color(k.c.danger.fg).wrap().pt(18.0)
                 } else if busy {
-                    row().gap(8.0).center_y().child(Spinner::new().build(k)).child(text("Lendo o card…").font(k.ty.small).color(k.c.text_faint))
+                    pending::reading(l)
                 } else {
                     el()
                 })
             }
             (None, None) => match s.detail_error.get(key) {
                 Some(e) => placeholder(l, &format!("Não deu para abrir {key}"), e),
-                None => placeholder(l, key, "Abrindo…"),
+                // Nothing of it here yet: its key, and the shape of the card it opens to.
+                None => col().key(format!("opening-{key}")).w_full().child(pending::head(l, key)).child(pending::reading(l)),
             },
         },
     };
@@ -97,6 +100,29 @@ fn chip(l: &Look, key: &str) -> El {
     row().key(key.to_owned()).h(26.0).px(8.0).gap(6.0).center_y().radius(l.k.radius.md).border(1.0, l.k.c.border_weak).fill(l.k.c.layer_01)
 }
 
+/// A property chip whose change of ours is still on its way: drawn in the accent, and with
+/// help that says so.
+fn syncing_chip(l: &Look, chip: El, sync: Option<Sync>) -> El {
+    match sync {
+        Some(Sync::Saving) => chip.border(1.0, l.accent.alpha(0.55)).fill(l.accent.alpha(0.06)).help("Salvando no Jira…").busy(true),
+        Some(Sync::Confirming) => chip.help("O Jira aceitou; confirmando onde o card está…").busy(true),
+        None => chip,
+    }
+}
+
+/// A menu chip's chevron, or a loader in its place while its change settles.
+fn chevron(l: &Look, sync: Option<Sync>) -> El {
+    match sync {
+        Some(st) => pending::syncing(l, st, 12.0),
+        None => icon(&theme::CHEVRON_DOWN, 12.0).color(l.k.c.icon_faint),
+    }
+}
+
+/// A loader at the head of a menu item that waits.
+fn menu_loader(l: &Look, key: &str) -> El {
+    Loader::new().size(13.0).build(&l.k).key(key.to_owned()).a11y_hidden()
+}
+
 fn head(s: &App, c: &Card, d: Option<&Detail>, l: &Look, layer: &mut Vec<El>) -> El {
     let k = &l.k;
     // Breadcrumb: project / parent / key, each a way out.
@@ -120,7 +146,9 @@ fn head(s: &App, c: &Card, d: Option<&Detail>, l: &Look, layer: &mut Vec<El>) ->
     let copy = IconButton::new(&theme::COPY).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Small).help("Copiar chave (Y)").on_press_tx(|s: &mut App, tx: &mut Tx| s.copy_key(false, tx)).build(k).key("copy-key");
     let link = IconButton::new(&theme::LINK).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Small).help("Copiar link (Shift Y)").on_press_tx(|s: &mut App, tx: &mut Tx| s.copy_key(true, tx)).build(k).key("copy-link");
     let web = IconButton::new(&theme::EXTERNAL).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Small).help("Abrir no Jira (O)").on_press_tx(|s: &mut App, tx: &mut Tx| s.open_in_browser(tx)).build(k).key("open-web");
-    crumbs = crumbs.child(text("/").font(k.ty.small).color(k.c.text_faint)).child(text(c.key.clone()).font(l.mono(11.0)).color(k.c.text_muted)).child(el().grow(1.0)).child(copy).child(link).child(web);
+    // Shown from what's here while Jira is read again for what's changed since.
+    let rereading = (d.is_some() && s.rereading(&c.key)).then(|| pending::note(l, "detail-rereading", "atualizando"));
+    crumbs = crumbs.child(text("/").font(k.ty.small).color(k.c.text_faint)).child(text(c.key.clone()).font(l.mono(11.0)).color(k.c.text_muted)).child(el().grow(1.0)).children(rereading).child(copy).child(link).child(web);
 
     let mut title_font = k.ty.body_medium;
     title_font.size = 22.0;
@@ -129,18 +157,24 @@ fn head(s: &App, c: &Card, d: Option<&Detail>, l: &Look, layer: &mut Vec<El>) ->
     title_font.tracking = -0.3;
     let title = text(c.summary.clone()).key("title").font(title_font).color(k.c.text_strong).wrap().selectable(true).selection_color(k.selection());
 
-    // Properties: the two you change are menus; the rest are facts.
-    let status_trigger = chip(l, "status-chip")
+    // Properties: the two you change are menus; the rest are facts. A change of ours still
+    // settling shows on its own chip: a loader in the chevron's place, the accent while it's on
+    // its way, faint once Jira took it and the card is being read again.
+    let sync = s.card_sync(&c.key);
+    let status_trigger = syncing_chip(l, chip(l, "status-chip"), sync.status)
         .focusable(true)
         .focus_ring(2.0, 1.0, k.c.border_focus)
         .cursor(rune::Cursor::Pointer)
         .hover_fill(k.c.hover)
         .role("button")
-        .label(format!("Status: {}. Mudar (S)", c.status.name))
+        .label(match sync.status {
+            Some(st) => format!("Status: {}, {}. Mudar (S)", c.status.name, pending::sync_word(st)),
+            None => format!("Status: {}. Mudar (S)", c.status.name),
+        })
         .on_press(|s: &mut App| s.open_menu(Open::Status))
         .child(theme::status_mark(l, c.status.category, 13.0))
         .child(text(c.status.name.clone()).font(k.ty.small_medium).color(k.c.text_base))
-        .child(icon(&theme::CHEVRON_DOWN, 12.0).color(k.c.icon_faint));
+        .child(chevron(l, sync.status));
     let status_open = s.menu == Some(Open::Status);
     let mut status_menu = Menu::new("status-menu").trigger(status_trigger).open(status_open).on_close(|s: &mut App| s.menu = None).label("Mover para");
     if status_open {
@@ -152,16 +186,23 @@ fn head(s: &App, c: &Card, d: Option<&Detail>, l: &Look, layer: &mut Vec<El>) ->
         Some(u) => row().gap(6.0).center_y().child(theme::avatar(l, &u.account_id, &u.name, 18.0)).child(text(u.name.clone()).font(k.ty.small_medium).color(k.c.text_base).truncate().max_w(160.0)),
         None => row().gap(6.0).center_y().child(theme::nobody(l, 16.0)).child(text("Sem responsável").font(k.ty.small).color(k.c.text_muted)),
     };
-    let assignee_trigger = chip(l, "assignee-chip")
+    let who = match sync.assignee {
+        Some(st) => pending::pulsing(who, st),
+        None => who,
+    };
+    let assignee_trigger = syncing_chip(l, chip(l, "assignee-chip"), sync.assignee)
         .focusable(true)
         .focus_ring(2.0, 1.0, k.c.border_focus)
         .cursor(rune::Cursor::Pointer)
         .hover_fill(k.c.hover)
         .role("button")
-        .label("Responsável. Mudar")
+        .label(match sync.assignee {
+            Some(st) => format!("Responsável, {}. Mudar", pending::sync_word(st)),
+            None => "Responsável. Mudar".to_owned(),
+        })
         .on_press(|s: &mut App| s.open_menu(Open::Assignee))
         .child(who)
-        .child(icon(&theme::CHEVRON_DOWN, 12.0).color(k.c.icon_faint));
+        .child(chevron(l, sync.assignee));
     let mine = s.me.as_ref().zip(c.assignee.as_ref()).is_some_and(|(me, a)| me.account_id == a.account_id);
     let mut assignee_menu = Menu::new("assignee-menu").trigger(assignee_trigger).open(s.menu == Some(Open::Assignee)).on_close(|s: &mut App| s.menu = None);
     if !mine {
@@ -217,11 +258,11 @@ fn status_items(mut status_menu: Menu, s: &App, c: &Card, failed: bool, l: &Look
                 status_menu = status_menu.item(MenuItem::new(label).key(format!("transition-{}", t.id)).lead(theme::status_mark(l, t.to.category, 13.0)).on_select(move |s: &mut App| s.transition_from_menu(&tr_key, req, &tr)));
             }
         }
-        None if s.advancing.contains(&c.key) => status_menu = status_menu.item(MenuItem::new("Aguardando o avanço terminar…").disabled(true)),
+        None if s.advancing.contains(&c.key) => status_menu = status_menu.item(MenuItem::new("Aguardando o avanço terminar…").lead(menu_loader(l, "status-wait-walk")).disabled(true)),
         None if s.unconfirmed(&c.key) => status_menu = status_menu.item(MenuItem::new("Não deu para confirmar onde o card está. Feche e tecle R para tentar de novo.").disabled(true)),
-        None if s.status_waits(&c.key) => status_menu = status_menu.item(MenuItem::new("Aguardando o Jira confirmar onde o card está…").disabled(true)),
+        None if s.status_waits(&c.key) => status_menu = status_menu.item(MenuItem::new("Aguardando o Jira confirmar onde o card está…").lead(menu_loader(l, "status-wait-jira")).disabled(true)),
         None if failed => status_menu = status_menu.item(MenuItem::new("Não deu para carregar as transições").disabled(true)),
-        None => status_menu = status_menu.item(MenuItem::new("Carregando transições…").disabled(true)),
+        None => status_menu = status_menu.item(MenuItem::new("Carregando transições…").lead(menu_loader(l, "status-wait-read")).disabled(true)),
     }
     // Later columns of each board that shows the card: reached through as many transitions as
     // it takes. Columns with no status can't be reached and aren't offered.
@@ -412,7 +453,7 @@ fn child_actions(s: &App, c: &Card, id: &str, l: &Look, layer: &mut Vec<El>) -> 
     menu.build(k, layer)
 }
 
-fn reading(s: &App, d: &Detail, l: &Look, layer: &mut Vec<El>) -> El {
+fn reading(s: &App, d: &Detail, l: &'static Look, layer: &mut Vec<El>) -> El {
     let k = &l.k;
     // The header shows the newest version of the card; the body is as of `d.card`.
     let c = s.card(&d.card.key).unwrap_or(&d.card);
@@ -476,7 +517,8 @@ fn reading(s: &App, d: &Detail, l: &Look, layer: &mut Vec<El>) -> El {
         page = page.child(col().w_full().children(files));
     }
 
-    page = page.child(section(l, "sec-comments", "Comentários", Some(d.comments.len())));
+    // Those sent and shown below count too.
+    page = page.child(section(l, "sec-comments", "Comentários", Some(d.comments.len() + s.posted_on(c).count())));
     for cm in &d.comments {
         let who = cm.author.as_ref();
         let name = who.map_or("Alguém".to_owned(), |u| u.name.clone());
@@ -507,6 +549,10 @@ fn reading(s: &App, d: &Detail, l: &Look, layer: &mut Vec<El>) -> El {
         };
         page = page.child(text(note).key("comments-missing").font(k.ty.small).color(k.c.text_faint).pt(14.0));
     }
+    // Comments Jira took, until the card read again brings them in their place above.
+    for (i, p) in s.posted_on(c).enumerate() {
+        page = page.child(posted(s, &c.key, i, &p.body, l));
+    }
     page.child(composer(s, l))
 }
 
@@ -519,7 +565,7 @@ fn prs(s: &App, c: &Card, l: &Look) -> El {
     let mut body = col().w_full();
     let count = match p.and_then(|p| p.found.as_ref()) {
         None => {
-            body = body.child(row().gap(8.0).center_y().child(Spinner::new().build(k)).child(text("Procurando PRs…").font(k.ty.small).color(k.c.text_faint)));
+            body = body.child(pending::prs(l));
             None
         }
         Some(Err(e)) => {
@@ -625,7 +671,31 @@ fn size_label(b: u64) -> String {
     }
 }
 
-fn composer(s: &App, l: &Look) -> El {
+/// A comment Jira took (the `i`th sent to `key`), as it'll show once the card is read again:
+/// by me, just now, a little faint with a faint loader by its time while the card is.
+fn posted(s: &App, key: &str, i: usize, body: &str, l: &Look) -> El {
+    let checking = s.rereading(key);
+    let k = &l.k;
+    let (name, av) = match &s.me {
+        Some(u) => (u.name.clone(), theme::avatar(l, &u.account_id, &u.name, 26.0)),
+        None => ("Você".to_owned(), theme::nobody(l, 26.0)),
+    };
+    let when = row().gap(6.0).center_y().child(text("agora").font(k.ty.small).color(k.c.text_faint)).children(checking.then(|| pending::syncing(l, Sync::Confirming, 11.0)));
+    row()
+        .key(format!("posted-{key}-{i}"))
+        .w_full()
+        .pt(14.0)
+        .gap(12.0)
+        .opacity(if checking { 0.72 } else { 1.0 })
+        .role("group")
+        .label(if checking { format!("Comentário seu, enviado; {}", pending::sync_word(Sync::Confirming)) } else { "Comentário seu, enviado".to_owned() })
+        .busy(checking)
+        .transition(rune::Transition::offset(0.0, 6.0).combined(rune::Transition::opacity()))
+        .child(el().self_start().child(av))
+        .child(col().grow(1.0).shrink().min_w(0.0).gap(4.0).child(row().gap(8.0).center_y().child(text(name).font(k.ty.small_medium).color(k.c.text_base)).child(when)).child(markdown(&format!("posted-{key}-{i}"), body, l)))
+}
+
+fn composer(s: &App, l: &'static Look) -> El {
     let k = &l.k;
     let sending = s.selected.as_ref().is_some_and(|key| s.is_sending(key));
     let area = TextArea::new(&s.composer)
@@ -648,7 +718,10 @@ fn composer(s: &App, l: &Look) -> El {
         })
         .build(k)
         .key("composer");
-    let send = Button::new(if sending { "Enviando…" } else { "Comentar" })
+    let send = Button::new(if sending { "Enviando…" } else { "Comentar" });
+    // While it goes, a loader before the word: the press was taken.
+    let send = if sending { send.label_with(move |font, ink| row().gap(7.0).center_y().child(Loader::new().size(13.0).color(ink).build(&l.k).a11y_hidden()).child(text("Enviando…").font(font).color(ink))) } else { send };
+    let send = send
         .variant(ButtonVariant::Submit)
         .control_size(ControlSize::Regular)
         .disabled(sending || s.composer.text.trim().is_empty())

@@ -241,7 +241,7 @@ fn a_comment_sent_under_an_old_key_is_one_send_for_the_issue_and_clears_only_its
     deliver(&mut rt, answer(TOP, moved(read, "OPS-5", 60_000), false, Need::Show));
     assert_eq!(rt.state.selected.as_deref(), Some("OPS-5"));
     assert!(rt.state.is_sending("OPS-5"));
-    deliver(&mut rt, Ev::Changed { key: TOP.into(), change: Change::Comment, what: String::new(), result: Ok(()) });
+    deliver(&mut rt, Ev::Changed { key: TOP.into(), change: Change::Comment(Some(Made { id: "c-1".into(), at_ms: 0 })), what: String::new(), result: Ok(()) });
     assert!(!rt.state.is_sending("OPS-5"));
     assert_eq!(rt.state.composer.text, "");
 }

@@ -6,6 +6,7 @@ mod capture;
 mod detail;
 mod list;
 mod overlays;
+mod pending;
 mod signin;
 
 use rune::{Cx, El, col, row, text};
@@ -129,6 +130,10 @@ fn sidebar(s: &App, l: &Look) -> El {
         let mut r = SidebarRow::new(title.to_owned()).icon(icon).height(30.0).selected(s.current == id).on_select(move |s: &mut App, tx| s.open_view(&id_owned, tx));
         if let Some(n) = count.filter(|n| *n > 0) {
             r = r.detail(n.to_string());
+        }
+        // Being read from Jira: a list in the background as much as the one open.
+        if s.lists.get(id).is_some_and(|x| x.loading) {
+            r = r.trailing(rune_kit::Loader::new().size(12.0).build(k).key(format!("nav-loading-{id}")).a11y_hidden());
         }
         r.build(k).key(format!("nav-{id}"))
     };

@@ -1,7 +1,9 @@
 //! What floats above the panes: the palette (find anything), the shortcut sheet and the toast.
 
 use rune::{El, Key, KeyEvent, ScrollSpec, Tx, col, el, icon, row, text};
-use rune_kit::{Keybind, ScrollBar, Spinner, TextInput};
+use rune_kit::{Keybind, Loader, ScrollBar, TextInput};
+
+use super::pending;
 
 use crate::state::{Action, App, PaletteItem};
 use crate::theme::{self, Look};
@@ -54,7 +56,7 @@ pub fn palette(s: &App, l: &Look, layer: &mut Vec<El>) {
         .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
         .child(icon(&theme::SEARCH, 16.0).color(k.c.icon_muted))
         .child(el().grow(1.0).shrink().min_w(0.0).child(input))
-        .child(if busy { Spinner::new().build(k).key("palette-busy") } else { el().key("palette-idle") });
+        .child(if busy { Loader::new().build(k).key("palette-busy").label("Buscando no Jira") } else { el().key("palette-idle") });
 
     let mut list = col().key("palette-items").w_full().py(6.0);
     let mut last: Option<&'static str> = None;
@@ -72,11 +74,13 @@ pub fn palette(s: &App, l: &Look, layer: &mut Vec<El>) {
         }
         list = list.child(item_row(s, item, i, i == sel, l));
     }
-    if items.is_empty() {
+    if busy {
+        // Jira's answer still on its way: rows the shape of its cards, under what's here already.
+        list = list.child(pending::palette_rows(l, ITEM_H));
+    } else if items.is_empty() {
         let q = p.input.text.trim();
         let msg = match &p.remote_error {
             Some(e) => e.clone(),
-            None if busy => "Perguntando ao Jira…".into(),
             None if q.chars().count() < 3 => "Continue digitando…".into(),
             None => format!("Nada encontrado para “{q}”."),
         };
