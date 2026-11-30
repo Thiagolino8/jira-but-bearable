@@ -147,13 +147,14 @@ fn marked(s: &App, key: &str, mut menu: Menu) -> Menu {
 
 /// A list of the sidebar.
 fn view(s: &App, id: &str, mut menu: Menu) -> Menu {
-    let Some(v) = s.view(id) else { return menu.item(MenuItem::new("Lista indisponível").key("ctx-gone").disabled(true)) };
+    let active = s.current_section() == id;
+    let Some(v) = s.view(if active { &s.current } else { id }) else { return menu.item(MenuItem::new("Lista indisponível").key("ctx-gone").disabled(true)) };
     let kind = v.kind.clone();
-    let open = id.to_owned();
+    let open = v.id.clone();
     menu = menu.item(act("open-view", "Abrir", move |s, tx| s.open_view(&open, tx)));
     if kind != ViewKind::Inbox {
         let board = s.kanban.views.get(id).is_some_and(|p| p.board);
-        let open = id.to_owned();
+        let open = v.id.clone();
         menu = menu.item(act("view-as", if board { "Abrir como lista" } else { "Abrir como quadro" }, move |s, tx| {
             s.open_view(&open, tx);
             if s.current == open && s.on_board() == board {
@@ -162,7 +163,7 @@ fn view(s: &App, id: &str, mut menu: Menu) -> Menu {
         }));
     }
     // Opening the others reads them again; "Abertos aqui" is never read from Jira.
-    if s.current == id && kind != ViewKind::Seen {
+    if active && kind != ViewKind::Seen {
         menu = menu.item(act("reload", "Recarregar", |s, _| s.refresh()).shortcut("R"));
     }
     if !v.jql.is_empty() {
@@ -174,7 +175,7 @@ fn view(s: &App, id: &str, mut menu: Menu) -> Menu {
 
 /// A column of the board.
 fn column(s: &App, id: &str, menu: Menu) -> Menu {
-    let collapsed = s.kanban.views.get(&s.current).map(|p| p.collapsed.clone()).unwrap_or_default();
+    let collapsed = s.kanban.views.get(s.current_section()).map(|p| p.collapsed.clone()).unwrap_or_default();
     let fold = id.to_owned();
     let mut menu = menu.item(act("fold-column", if collapsed.contains(id) { "Abrir a coluna" } else { "Dobrar a coluna" }, move |s, tx| {
         tx.animated();

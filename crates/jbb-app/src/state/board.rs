@@ -132,12 +132,12 @@ pub struct MoveChoice {
 impl App {
     /// Whether the open list shows as a board (never the inbox: it has its own order).
     pub fn on_board(&self) -> bool {
-        !self.in_inbox() && self.kanban.views.get(&self.current).is_some_and(|v| v.board)
+        !self.in_inbox() && self.kanban.views.get(self.current_section()).is_some_and(|v| v.board)
     }
 
     /// How the open list is shown.
     pub fn view_prefs(&self) -> ViewPrefs {
-        self.kanban.views.get(&self.current).cloned().unwrap_or_default()
+        self.kanban.views.get(self.current_section()).cloned().unwrap_or_default()
     }
 
     /// Changes the board's preferences and has a worker save the change (made over what's on
@@ -152,7 +152,7 @@ impl App {
     }
 
     fn edit_view(&mut self, e: ViewEdit) {
-        self.edit_prefs(Edit::View(self.current.clone(), e));
+        self.edit_prefs(Edit::View(self.current_section().to_owned(), e));
     }
 
     pub(super) fn board_prefs_arrived(&mut self, prefs: Result<kanban::Prefs, String>) {
@@ -280,7 +280,7 @@ impl App {
     /// [`App::list_board`] as the newest reading of it has it (see [`App::newest_copy`]), with
     /// that reading's source, epoch and time.
     fn list_board_read(&self) -> Option<(&Board, BoardSource, u64, Option<Instant>)> {
-        let v = self.kanban.views.get(&self.current);
+        let v = self.kanban.views.get(self.current_section());
         if let Some(id) = v.and_then(|v| v.picked) {
             if self.unavailable_picks.contains(&id) {
                 return None;
@@ -313,12 +313,12 @@ impl App {
     }
 
     fn board_sources(&self) -> impl Iterator<Item = BoardSource> + use<> {
-        let picked = self.kanban.views.get(&self.current).and_then(|v| v.picked);
+        let picked = self.kanban.views.get(self.current_section()).and_then(|v| v.picked);
         self.main_project().map(BoardSource::Project).into_iter().chain(picked.map(BoardSource::Picked))
     }
 
     fn membership_project(&self, main: Option<String>) -> Option<String> {
-        let Some(v) = self.kanban.views.get(&self.current) else { return main };
+        let Some(v) = self.kanban.views.get(self.current_section()) else { return main };
         let Some(id) = v.picked else { return main };
         self.known_board_project(id, main).or_else(|| v.picked_project.clone())
     }
@@ -632,7 +632,7 @@ impl App {
     }
 
     pub fn folded(&self, c: &Col) -> bool {
-        self.kanban.views.get(&self.current).is_some_and(|v| v.collapsed.contains(&c.id))
+        self.kanban.views.get(self.current_section()).is_some_and(|v| v.collapsed.contains(&c.id))
     }
 
     fn selected_index(&self) -> Option<usize> {
@@ -729,7 +729,7 @@ impl App {
 
     /// Folds column `id` of the open list down to its count, or opens it again.
     pub fn toggle_fold(&mut self, id: &str) {
-        let fold = !self.kanban.views.get(&self.current).is_some_and(|v| v.collapsed.contains(id));
+        let fold = !self.kanban.views.get(self.current_section()).is_some_and(|v| v.collapsed.contains(id));
         self.edit_view(ViewEdit::Fold(id.to_owned(), fold));
     }
 

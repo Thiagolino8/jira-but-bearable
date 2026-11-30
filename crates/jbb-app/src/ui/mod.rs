@@ -12,9 +12,9 @@ mod signin;
 
 use rune::{Cx, El, col, row, text};
 use rune_kit::shell::{PaneMotion, SidebarRow, SidebarSection, SidebarToggle, SplitView, TOOLBAR_HEIGHT, Toolbar, Sidebar};
-use rune_kit::{ControlSize, Keybind};
+use rune_kit::{ControlSize, Keybind, SegmentedControl};
 
-use crate::state::{App, Target, ThemeMode, ViewKind};
+use crate::state::{ALL_WORK, App, MY_WORK, Target, ThemeMode, ViewKind};
 use crate::theme::{self, Look};
 
 /// The open card's panel beside the board, at its narrowest and widest.
@@ -160,16 +160,35 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     rune_kit::root(body.fill(k.c.bg_base).on_key_preview(|s: &mut App, _, tx| s.drops_keys(tx.clock())), layer)
 }
 
+fn work_scope(s: &App, l: &Look) -> Option<El> {
+    (s.current_section() == MY_WORK).then(|| {
+        SegmentedControl::new(&["Meus cards", "Todos"], Some(usize::from(s.current == ALL_WORK)))
+            .help(0, "Ver os cards atribuídos a mim")
+            .help(1, "Incluir todos os responsáveis e os cards sem responsável")
+            .label("Responsáveis em Meu trabalho")
+            .fit()
+            .on_pick(|s: &mut App, i, tx| {
+                let id = if i == 1 { ALL_WORK } else { MY_WORK };
+                if s.current_section() == MY_WORK && s.current != id {
+                    s.open_view(id, tx);
+                }
+            })
+            .build(&l.k)
+            .key("work-scope")
+    })
+}
+
 fn sidebar(s: &App, l: &Look) -> El {
     let k = &l.k;
     let reveal = show_shortcuts(s);
+    let shown = |id: &str| (s.current_section() == id).then_some(s.current.as_str());
     let entry = |index: usize, id: &str, icon: &'static rune::Icon, title: &str, count: Option<usize>| {
         let id_owned = id.to_owned();
-        let mut r = SidebarRow::new(title.to_owned()).icon(icon).height(30.0).selected(s.current == id).on_select(move |s: &mut App, tx| s.open_view(&id_owned, tx));
+        let mut r = SidebarRow::new(title.to_owned()).icon(icon).height(30.0).selected(shown(id).is_some()).on_select(move |s: &mut App, tx| s.open_view(&id_owned, tx));
         if let Some(n) = count.filter(|n| *n > 0) {
             r = r.detail(n.to_string());
         }
-        let loading = s.lists.get(id).is_some_and(|x| x.loading);
+        let loading = s.lists.get(shown(id).unwrap_or(id)).is_some_and(|x| x.loading);
         let shortcut = reveal && index < 9;
         if loading || shortcut {
             r = r.trailing(row().gap(6.0).center_y()
@@ -179,7 +198,7 @@ fn sidebar(s: &App, l: &Look) -> El {
         let target = id.to_owned();
         r.build(k).key(format!("nav-{id}")).on_secondary_press(move |s: &mut App, at, tx| s.open_context(Target::View(target.clone()), Some(at), tx))
     };
-    let count = |id: &str| s.lists.get(id).map(|l| l.cards.len());
+    let count = |id: &str| s.lists.get(shown(id).unwrap_or(id)).map(|l| l.cards.len());
     let icon_for = |id: &str| -> &'static rune::Icon {
         match id {
             "inbox" => &theme::INBOX,

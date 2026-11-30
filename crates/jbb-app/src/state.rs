@@ -68,6 +68,9 @@ pub struct ViewDef {
     pub kind: ViewKind,
 }
 
+pub const MY_WORK: &str = views::MY_WORK.id;
+pub const ALL_WORK: &str = views::ALL_WORK.id;
+
 #[derive(Default)]
 pub struct ListState {
     pub cards: Vec<Card>,
@@ -453,6 +456,7 @@ pub struct App {
     pub signin: Option<SignIn>,
     pub me: Option<User>,
     pub views: Vec<ViewDef>,
+    all_work: ViewDef,
     pub current: String,
     pub lists: HashMap<String, ListState>,
     pub rows: Vec<Row>,
@@ -679,6 +683,13 @@ impl App {
             signin: None,
             me: None,
             views: Vec::new(),
+            all_work: ViewDef {
+                id: ALL_WORK.into(),
+                title: views::ALL_WORK.title.into(),
+                hint: views::ALL_WORK.hint.into(),
+                jql: String::new(),
+                kind: ViewKind::Builtin,
+            },
             current: INBOX.into(),
             lists: HashMap::new(),
             rows: Vec::new(),
@@ -793,6 +804,7 @@ impl App {
     }
 
     pub fn rebuild_views(&mut self) {
+        self.all_work.jql = views::jql_for(&views::ALL_WORK, &self.projects);
         let mut v = vec![ViewDef { id: INBOX.into(), title: "Caixa de entrada".into(), hint: "O que pede sua atenção, mais urgente primeiro".into(), jql: String::new(), kind: ViewKind::Inbox }];
         v.extend(views::VIEWS
             .iter()
@@ -806,7 +818,12 @@ impl App {
     }
 
     pub fn view(&self, id: &str) -> Option<&ViewDef> {
-        self.views.iter().find(|v| v.id == id)
+        if id == ALL_WORK { Some(&self.all_work) } else { self.views.iter().find(|v| v.id == id) }
+    }
+
+    /// Both scopes of Meu trabalho share its sidebar entry and board preferences.
+    pub fn current_section(&self) -> &str {
+        if self.current == ALL_WORK { MY_WORK } else { &self.current }
     }
 
     pub fn list(&self) -> Option<&ListState> {
@@ -940,7 +957,7 @@ impl App {
 
     /// Lists grouped by status read better: what's moving first, then what's next, then done.
     pub fn grouped(&self) -> bool {
-        matches!(self.current.as_str(), "mine" | "sprint" | "watching" | "reported")
+        matches!(self.current_section(), MY_WORK | "sprint" | "watching" | "reported")
     }
 
     pub fn rebuild_rows(&mut self) {
@@ -1081,12 +1098,13 @@ impl App {
 
     pub fn open_view(&mut self, id: &str, tx: &mut Tx) {
         // A view that no longer exists (a filter of the previous account) falls back to "mine".
-        let Some(v) = self.view(id).or_else(|| self.view("mine")).cloned() else { return };
-        if self.current != v.id {
+        let Some(v) = self.view(id).or_else(|| self.view(MY_WORK)).cloned() else { return };
+        let same = self.current == v.id;
+        let narrowed_work = self.current == ALL_WORK && v.id == MY_WORK;
+        if !same {
             self.engine.clear_prefetch(); // the old list's prefetching no longer helps
         }
         // Reopening the same list (its first content arriving) keeps the filter menu open.
-        let same = self.current == v.id;
         self.current = v.id.clone();
         // Out of the inbox, its selected row kept out of place goes where it belongs.
         if !same {
@@ -1111,10 +1129,15 @@ impl App {
         // A new JQL search still shows the previous query's cards. Wait for its own first card.
         if !self.showing_previous_query() {
             let keys = self.visible_keys();
-            if !self.selected.as_ref().is_some_and(|k| keys.contains(k))
-                && let Some(first) = keys.first().cloned()
-            {
-                self.select(&first, false, tx);
+            if !self.selected.as_ref().is_some_and(|k| keys.contains(k)) {
+                if let Some(first) = keys.first() {
+                    self.select(first, false, tx);
+                } else if narrowed_work {
+                    self.reopening = None;
+                    self.reopen_menu = false;
+                    let prev = self.selected.take();
+                    self.keep_draft(prev);
+                }
             }
         }
         tx.scroll_to_instant("list-scroll", 0.0, 0.0);
@@ -1347,7 +1370,7 @@ impl App {
     }
 
     pub fn step_view(&mut self, delta: isize, tx: &mut Tx) {
-        let Some(i) = self.views.iter().position(|v| v.id == self.current) else { return };
+        let Some(i) = self.views.iter().position(|v| v.id == self.current_section()) else { return };
         let n = self.views.len() as isize;
         let id = self.views[((i as isize + delta).rem_euclid(n)) as usize].id.clone();
         self.open_view(&id, tx);
@@ -2762,6 +2785,9 @@ impl App {
                         self.rebuild_views();
                         for other in ["sprint", "up-for-grabs"] {
                             self.fetch_list(other);
+                        }
+                        if self.lists.contains_key(ALL_WORK) {
+                            self.fetch_list(ALL_WORK);
                         }
                     }
                 }

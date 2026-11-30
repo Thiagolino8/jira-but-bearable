@@ -10,9 +10,20 @@ pub struct View {
     pub unscoped: &'static str,
 }
 
+pub const MY_WORK: View = View { id: "mine", title: "Meu trabalho", hint: "Atribuídos a mim e não concluídos", jql: "assignee = currentUser() AND statusCategory != Done ORDER BY updated DESC", unscoped: "" };
+
+/// The desktop's optional scope for Meu trabalho, opened through its own control.
+pub const ALL_WORK: View = View {
+    id: "all-work",
+    title: MY_WORK.title,
+    hint: "Cards não concluídos de todos os responsáveis, inclusive sem responsável",
+    jql: "project in ({projects}) AND statusCategory != Done ORDER BY updated DESC",
+    unscoped: "",
+};
+
 /// `{projects}` is replaced by the projects of the person's own work (see [`jql_for`]).
 pub const VIEWS: &[View] = &[
-    View { id: "mine", title: "Meu trabalho", hint: "Atribuídos a mim e não concluídos", jql: "assignee = currentUser() AND statusCategory != Done ORDER BY updated DESC", unscoped: "" },
+    MY_WORK,
     View { id: "sprint", title: "Sprint atual", hint: "Tudo das sprints abertas dos meus projetos", jql: "sprint in openSprints() AND project in ({projects}) ORDER BY rank", unscoped: "assignee = currentUser()" },
     View { id: "up-for-grabs", title: "Livres na sprint", hint: "Sem responsável e ainda a fazer", jql: "sprint in openSprints() AND project in ({projects}) AND assignee is EMPTY AND statusCategory = \"To Do\" ORDER BY rank", unscoped: "" },
     View { id: "recent", title: "Vistos no Jira", hint: "Histórico de visualização do Jira", jql: "issuekey in issueHistory() ORDER BY lastViewed DESC", unscoped: "" },
@@ -26,8 +37,7 @@ pub fn find(id: &str) -> Option<&'static View> {
 }
 
 /// The view's JQL with `{projects}` filled in. Without known projects, the project clause becomes
-/// the view's `unscoped` one: the sprint shows the person's own cards, and cards up for grabs
-/// come from every open sprint they can see.
+/// the view's `unscoped` clause, or is removed when the clause is empty.
 pub fn jql_for(view: &View, projects: &[String]) -> String {
     if !view.jql.contains("{projects}") {
         return view.jql.to_owned();

@@ -139,6 +139,7 @@ fn header(s: &App, lay: &Layout, l: &Look, layer: &mut Vec<El>) -> El {
         .w_full()
         .gap(10.0)
         .center_y()
+        .children(super::work_scope(s, l))
         .child(who)
         .child(el().grow(1.0))
         .child(status)

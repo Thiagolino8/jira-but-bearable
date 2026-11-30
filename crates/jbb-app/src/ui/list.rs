@@ -78,6 +78,7 @@ pub fn pane(s: &App, l: &'static Look, layer: &mut Vec<El>) -> El {
                 .child(filter_menu(s, l, layer))
                 .children((!s.in_inbox()).then(|| super::board::switch(s, l))),
         )
+        .children(super::work_scope(s, l))
         .child(match bulk_bar(s, l, layer) {
             Some(bar) => bar,
             None => text(view.map_or(String::new(), |v| v.hint.clone())).font(k.ty.small).color(k.c.text_faint).truncate(),
