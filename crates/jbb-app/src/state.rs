@@ -129,7 +129,8 @@ pub enum PaletteItem {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Refresh,
-    ToggleTheme,
+    UseSystemTheme,
+    InvertSystemTheme,
     Help,
     SignOut,
 }
@@ -138,7 +139,8 @@ impl Action {
     pub fn label(self) -> &'static str {
         match self {
             Action::Refresh => "Recarregar lista",
-            Action::ToggleTheme => "Alternar tema claro/escuro",
+            Action::UseSystemTheme => "Tema — Padrão do sistema",
+            Action::InvertSystemTheme => "Tema — Inverter padrão do sistema",
             Action::Help => "Atalhos de teclado",
             Action::SignOut => "Sair desta conta",
         }
@@ -146,14 +148,21 @@ impl Action {
     pub fn shortcut(self) -> &'static str {
         match self {
             Action::Refresh => "R",
-            Action::ToggleTheme => "",
+            Action::UseSystemTheme | Action::InvertSystemTheme => "",
             Action::Help => "?",
             Action::SignOut => "",
         }
     }
 }
 
-pub const ACTIONS: [Action; 4] = [Action::Refresh, Action::ToggleTheme, Action::Help, Action::SignOut];
+pub const ACTIONS: [Action; 5] = [Action::Refresh, Action::UseSystemTheme, Action::InvertSystemTheme, Action::Help, Action::SignOut];
+
+#[derive(Clone, Copy)]
+pub enum ThemeMode {
+    System,
+    InvertedSystem,
+    SnapshotLight,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Menu {
@@ -405,7 +414,7 @@ pub struct App {
     projects_at: i64,
     pub filters: Vec<Filter>,
     pub seen: Vec<Card>,
-    pub dark: Option<bool>,
+    pub theme_mode: ThemeMode,
     pub search_seq: u64,
     jql_seq: u64,
     /// Cards changed here lately (key, when): searches read them as they are now, by Jira's id.
@@ -567,7 +576,7 @@ impl App {
             projects_at: 0,
             filters: Vec::new(),
             seen: Vec::new(),
-            dark: None,
+            theme_mode: ThemeMode::System,
             search_seq: 0,
             jql_seq: 0,
             changed: Vec::new(),
@@ -1643,7 +1652,8 @@ impl App {
     pub fn act(&mut self, a: Action, tx: &mut Tx) {
         match a {
             Action::Refresh => self.refresh(),
-            Action::ToggleTheme => self.dark = Some(!self.dark.unwrap_or(true)),
+            Action::UseSystemTheme => self.theme_mode = ThemeMode::System,
+            Action::InvertSystemTheme => self.theme_mode = ThemeMode::InvertedSystem,
             Action::Help => self.help = !self.help,
             Action::SignOut => {
                 self.engine.sign_out();

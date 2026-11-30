@@ -180,7 +180,7 @@ fn item_row(s: &App, item: &PaletteItem, i: usize, selected: bool, l: &Look) -> 
         PaletteItem::Action(a) => {
             let glyph = match a {
                 Action::Refresh => &theme::REFRESH,
-                Action::ToggleTheme => &theme::MOON,
+                Action::UseSystemTheme | Action::InvertSystemTheme => &theme::MOON,
                 Action::Help => &theme::KEYBOARD,
                 Action::SignOut => &theme::LOGOUT,
             };
@@ -218,7 +218,7 @@ const SHORTCUTS: &[(&[&str], &str)] = &[
     (&["u"], "Caixa: desfazer a triagem"),
     (&["tab"], "Caixa: mostrar “Pode esperar”"),
     (&["r"], "Recarregar lista"),
-    (&["t"], "Tema claro/escuro"),
+    (&["t"], "Alternar entre o tema do sistema e o inverso"),
     (&["ctrl", "shift", "b"], "Mostrar/ocultar listas"),
     (&["?"], "Esta folha"),
 ];
