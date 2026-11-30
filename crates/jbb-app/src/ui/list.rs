@@ -294,6 +294,7 @@ fn row_key(s: &App, i: usize) -> Cow<'_, str> {
     match s.rows.get(i) {
         Some(Row::Group(cat, _)) => Cow::Owned(format!("group-{cat:?}")),
         Some(Row::Band(b, _)) => Cow::Owned(format!("band-{b:?}")),
+        Some(Row::InboxMore { .. }) => Cow::Borrowed("inbox-more-row"),
         Some(Row::Note(_)) => Cow::Owned(format!("note-{i}")),
         Some(Row::Card(c)) => Cow::Owned(format!("row-{}", s.cards().get(*c).map_or("", |c| c.key.as_str()))),
         None => Cow::Borrowed("row-none"),
@@ -305,6 +306,20 @@ fn build_row(s: &App, i: usize, l: &Look) -> El {
         Some(Row::Group(cat, n)) => group(l, cat.label(), *n, theme::status_mark(l, *cat, 12.0)),
         Some(Row::Band(Band::Later, n)) => later(l, *n, s.inbox.later_open),
         Some(Row::Band(b, n)) => group(l, b.title(), *n, el()),
+        Some(Row::InboxMore { count, first }) => {
+            let Some(card) = s.cards().get(*first) else { return el() };
+            let key = format!("row-{}", card.key);
+            let verb = if *count == 1 { "pede" } else { "pedem" };
+            row().w_full().px(8.0).child(
+                Button::new(format!("Ver mais {} que {verb} atenção", cards(*count)))
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .icon(&theme::CHEVRON_DOWN)
+                    .on_press_tx(move |_: &mut App, tx| tx.scroll_center_in("list-scroll", key.clone()))
+                    .build(&l.k)
+                    .key("inbox-more"),
+            )
+        }
         Some(Row::Note(t)) => note(l, t),
         Some(Row::Card(c)) => {
             let Some(card) = s.cards().get(*c) else { return el() };

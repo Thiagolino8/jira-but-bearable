@@ -97,8 +97,9 @@ pub enum Row {
     Group(Category, usize),
     /// A band of the inbox, with how many cards it has.
     Band(jbb_core::inbox::Band, usize),
-    /// A line of text between the rows (a source the inbox couldn't read, the cards that didn't
-    /// fit "Agora").
+    /// Cards that didn't fit "Agora", with the index of the first one shown in "Em seguida".
+    InboxMore { count: usize, first: usize },
+    /// A line of text about an inbox source.
     Note(String),
     Card(usize),
 }
