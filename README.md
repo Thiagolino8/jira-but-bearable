@@ -19,6 +19,7 @@ O repositório tem três crates:
 - Ler descrição e comentários renderizados em Markdown, com filhos, vínculos e anexos. Links para `/browse/CHAVE` abrem dentro do app.
 - Mudar status, pegar para si, trocar responsável e comentar em Markdown. A mudança aparece na hora e o app confirma com o Jira em seguida.
 - Ver qualquer lista como quadro (`v`), com as colunas do board do Jira (e seus limites de WIP), por status ou por categoria, e raias por pessoa, pai, prioridade ou tipo. Arrastar um card para outra coluna, ou `Shift L`/`Shift H`, faz a transição no Jira. Sem transição direta para uma coluna mais à direita do board do Jira, o card avança pelas colunas do caminho. Começar um card sem responsável (levá-lo para "em andamento" de outra categoria) o atribui a você, se ninguém o tiver assumido no Jira. As automações ficam no menu do raio e valem para todos os quadros, assim como os cards compactos; colunas, raias, colunas dobradas e o board escolhido ficam guardados por lista.
+- Agir em vários cards de uma vez na lista: marque com `x` (ou `Ctrl`/`Cmd` + clique, `Shift` + clique para um intervalo, `Shift X` para todos) e use a barra que aparece sob o título. Com cards marcados, `s`, `a`, `i`, `y`, `Shift Y` e `o` valem para todos eles: o menu de status mostra os destinos que cada card alcança, cada card segue pela própria transição, e um único aviso diz quantos foram e quais falharam.
 - Fazer tudo pelo teclado. `?` mostra todos os atalhos.
 
 | Tecla | Ação |
@@ -30,6 +31,8 @@ O repositório tem três crates:
 | `i` | Pegar para mim |
 | `a` | Mudar responsável |
 | `c`, depois `Ctrl Enter` | Comentar |
+| `x` / `Shift X` | Marcar o card e ir ao próximo / marcar ou desmarcar todos |
+| `Esc` | Desmarcar todos |
 | `y` / `Shift Y` | Copiar chave / link |
 | `o` | Abrir no navegador |
 | `r` | Recarregar lista |
@@ -151,4 +154,4 @@ Builds de debug renderizam cenas com dados fictícios sem precisar de conta no J
 cargo run -p jbb-app -- --snap /tmp/demo.png --scene demo --size 1320x840 --theme dark
 ```
 
-Cenas disponíveis: `demo`, `light`, `palette`, `menu`, `help` e `signin`.
+Cenas disponíveis: `demo`, `light`, `palette`, `menu`, `bulk`, `help` e `signin`.

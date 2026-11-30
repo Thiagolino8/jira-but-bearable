@@ -168,6 +168,12 @@ glyph!(
     "jbb-status-done",
     r#"<circle cx="8" cy="8" r="6.4" fill="currentColor"/><path d="M5.3 8.2L7.2 10L10.8 6.2" fill="none" stroke="white" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>"#
 );
+// A card marked in the list for an action on all marked at once.
+glyph!(
+    MARKED,
+    "jbb-marked",
+    r#"<rect x="2.2" y="2.2" width="11.6" height="11.6" rx="3.2" fill="currentColor"/><path d="M5.2 8.1L7.1 10L10.8 6.1" fill="none" stroke="white" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
 glyph!(KIND_EPIC, "jbb-kind-epic", r#"<path d="M9.2 1.8L3.6 9H7.6L6.8 14.2L12.4 7H8.4Z" fill="currentColor"/>"#);
 glyph!(KIND_STORY, "jbb-kind-story", r#"<path d="M4.2 2.4H11.8V13.8L8 11.2L4.2 13.8Z" fill="currentColor"/>"#);
 glyph!(KIND_BUG, "jbb-kind-bug", r#"<circle cx="8" cy="8" r="5.2" fill="currentColor"/><circle cx="8" cy="8" r="1.9" fill="white"/>"#);

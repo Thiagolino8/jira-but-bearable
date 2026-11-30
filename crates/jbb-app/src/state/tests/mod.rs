@@ -2,6 +2,7 @@
 //! events handled by `poll` and keys by `on_key`, each in a frame of its own.
 
 mod board;
+mod bulk;
 mod capture;
 mod identity;
 mod inbox;
