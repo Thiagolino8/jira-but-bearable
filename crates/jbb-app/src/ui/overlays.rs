@@ -5,6 +5,7 @@ use rune_kit::{Keybind, Loader, ScrollBar, TextInput};
 
 use super::pending;
 
+use super::{COMMAND, hint};
 use crate::state::{Action, App, PaletteItem};
 use crate::theme::{self, Look};
 
@@ -98,9 +99,10 @@ pub fn palette(s: &App, l: &Look, layer: &mut Vec<El>) {
         .center_y()
         .fill(k.c.layer_02.alpha(0.5))
         .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_weak)
-        .child(hint(l, &["↑", "↓"], "navegar"))
-        .child(hint(l, &["enter"], "abrir"))
-        .child(hint(l, &["esc"], "fechar"))
+        .child(hint(l, &["↑", "↓"], "Navegar"))
+        .children(s.shortcuts_held.then(|| hint(l, &[COMMAND, "P / N"], "Navegar").key("palette-shortcuts")))
+        .child(hint(l, &["Enter"], "Abrir"))
+        .child(hint(l, &["Esc"], "Fechar"))
         .child(el().grow(1.0))
         .child(text(": para JQL").font(k.ty.small).color(k.c.text_faint));
 
@@ -130,10 +132,6 @@ pub fn palette(s: &App, l: &Look, layer: &mut Vec<El>) {
         .on_key_preview(|s: &mut App, _, tx| s.drops_keys(tx.clock()));
     layer.push(el().key("palette-scrim").absolute(0.0, 0.0).w_full().h_full().fill(k.c.scrim).token_motion(k.motion.overlay).a11y_hidden());
     layer.push(col().key("palette-layer").absolute(0.0, 0.0).w_full().h_full().px(16.0).pt(88.0).pb(16.0).items_center().child(panel));
-}
-
-fn hint(l: &Look, keys: &[&str], label: &str) -> El {
-    row().gap(6.0).center_y().child(Keybind::new(keys).build(&l.k)).child(text(label.to_owned()).font(l.k.ty.small).color(l.k.c.text_faint))
 }
 
 fn item_row(s: &App, item: &PaletteItem, i: usize, selected: bool, l: &Look) -> El {
@@ -198,8 +196,10 @@ fn item_row(s: &App, item: &PaletteItem, i: usize, selected: bool, l: &Look) -> 
 }
 
 const SHORTCUTS: &[(&[&str], &str)] = &[
-    (&["ctrl", "k"], "Buscar cards, listas e ações"),
+    (&[COMMAND, "K"], "Buscar cards, listas e ações"),
+    (&[COMMAND, "P"], "Abrir a busca"),
     (&["/"], "Buscar"),
+    (&[":"], "Buscar por JQL"),
     (&["j"], "Próximo card"),
     (&["k"], "Card anterior"),
     (&["1–9"], "Ir para a lista"),
@@ -209,8 +209,8 @@ const SHORTCUTS: &[(&[&str], &str)] = &[
     (&["s"], "Mudar status"),
     (&["i"], "Pegar para mim"),
     (&["c"], "Comentar"),
-    (&["ctrl", "n"], "Novo card"),
-    (&["ctrl", "enter"], "Enviar comentário"),
+    (&[COMMAND, "N"], "Novo card"),
+    (&[COMMAND, "Enter"], "Enviar comentário ou criar card"),
     (&["y"], "Copiar chave"),
     (&["shift", "y"], "Copiar link"),
     (&["b"], "Copiar a branch sugerida"),
@@ -223,7 +223,7 @@ const SHORTCUTS: &[(&[&str], &str)] = &[
     (&["tab"], "Caixa: mostrar “Pode esperar”"),
     (&["r"], "Recarregar lista"),
     (&["t"], "Alternar entre o tema do sistema e o inverso"),
-    (&["ctrl", "shift", "b"], "Mostrar/ocultar listas"),
+    (&[COMMAND, "Shift", "B"], "Mostrar/ocultar listas"),
     (&["?"], "Esta folha"),
 ];
 

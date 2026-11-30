@@ -2,7 +2,7 @@
 //! see them, when the window may close, and the scenes of headless renders.
 
 use jbb_core::inbox::TriageState;
-use rune::{Key, KeyEvent, Tx};
+use rune::{Key, KeyEvent, Mods, Tx};
 
 use crate::demo;
 use crate::engine::{Engine, Lost};
@@ -114,6 +114,14 @@ pub const KEYS_DROPPED_FOR: f64 = 0.25;
 
 /// Where letters are text, not shortcuts (the sign-in form returns before any shortcut).
 const TEXT_FIELDS: [&str; 2] = ["palette-input", "composer"];
+
+pub fn on_modifiers(s: &mut App, mods: Mods, tx: &mut Tx) {
+    let held = (mods.ctrl || mods.cmd) && !mods.alt;
+    if s.shortcuts_held == held {
+        tx.live_only();
+    }
+    s.shortcuts_held = held;
+}
 
 pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     // Before the sign-in form's own return: a sign-in an event brought up gets no key typed

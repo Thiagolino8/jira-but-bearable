@@ -145,7 +145,30 @@ fn header(s: &App, lay: &Layout, l: &Look, layer: &mut Vec<El>) -> El {
         .child(lanes_menu(s, l, layer))
         .child(auto_menu(s, l, layer))
         .child(list::filter_menu(s, l, layer));
-    col().key("board-header").w_full().px(20.0).pt(14.0).pb(12.0).gap(10.0).child(top).child(under).children(list::active_filters(s, l))
+    let shortcuts = super::show_shortcuts(s).then(|| {
+        let mut shortcuts: Vec<(&[&str], &str)> = vec![
+            (&["H / ←", "L / →"], "Mudar de coluna"),
+            (&["K / ↑", "J / ↓"], "Selecionar card"),
+            (&["V"], "Ver lista"),
+            (&["F"], "Filtrar"),
+            (&["R"], "Recarregar"),
+            (&["G"], "Alternar colunas"),
+            (&["W"], "Alternar raias"),
+            (&["D"], "Cards compactos"),
+        ];
+        if s.selected.is_some() {
+            shortcuts.extend_from_slice(&[
+                (&["Shift", "H / ←", "L / →"], "Mover card"),
+                (&["X"], "Dobrar coluna"),
+                (&["Enter / Espaço"], "Abrir card"),
+            ]);
+            if !s.board_detail {
+                shortcuts.extend_from_slice(&[(&["S"], "Mudar status"), (&["A"], "Mudar responsável"), (&["C"], "Comentar")]);
+            }
+        }
+        super::hints(l, &shortcuts).key("board-shortcuts")
+    });
+    col().key("board-header").w_full().px(20.0).pt(14.0).pb(12.0).gap(10.0).child(top).child(under).children(shortcuts).children(list::active_filters(s, l))
 }
 
 fn board_picker(s: &App, lay: &Layout, l: &Look, layer: &mut Vec<El>) -> El {

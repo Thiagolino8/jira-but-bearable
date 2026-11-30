@@ -41,6 +41,23 @@ pub fn pane(s: &App, l: &'static Look, layer: &mut Vec<El>) -> El {
         Some(x) if x.fetched_ms > 0 => text(format!("atualizado {}", ago(x.fetched_ms.div_euclid(1000)))).font(k.ty.small).color(k.c.text_faint).key("list-status"),
         _ => text("").font(k.ty.small).key("list-status"),
     };
+    let shortcuts = super::show_shortcuts(s).then(|| {
+        let mut shortcuts: Vec<(&[&str], &str)> = vec![
+            (&["J / ↓"], "Próximo card"),
+            (&["K / ↑"], "Card anterior"),
+            (&["F"], "Filtrar"),
+            (&["R"], "Recarregar"),
+        ];
+        if s.in_inbox() {
+            shortcuts.push((&["U"], "Desfazer triagem"));
+            if s.rows.iter().any(|r| matches!(r, Row::Band(Band::Later, _))) {
+                shortcuts.push((&["Tab"], "Pode esperar"));
+            }
+        } else {
+            shortcuts.push((&["V"], "Ver quadro"));
+        }
+        super::hints(l, &shortcuts).key("list-shortcuts").pt(6.0)
+    });
     let header = col()
         .key("list-header")
         .w_full()
@@ -61,6 +78,7 @@ pub fn pane(s: &App, l: &'static Look, layer: &mut Vec<El>) -> El {
                 .children((!s.in_inbox()).then(|| super::board::switch(s, l))),
         )
         .child(text(view.map_or(String::new(), |v| v.hint.clone())).font(k.ty.small).color(k.c.text_faint).truncate())
+        .children(shortcuts)
         .children(active_filters(s, l));
 
     let body = if s.rows.is_empty() && first {

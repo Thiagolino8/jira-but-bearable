@@ -92,6 +92,7 @@ fn main() {
     // The toolbar is the titlebar: the window's buttons sit in its band, not in a bar above it.
     rune::App::new(spec)
         .titlebar(rune::Titlebar::new(rune_kit::shell::TOOLBAR_HEIGHT))
+        .on_modifiers(shell::on_modifiers)
         .on_frame_drawn(|rt| rt.state.frame_drawn())
         .on_close_request(|s: &mut App, tx| {
             s.now = tx.clock(); // no poll may have run for a while: a warning gets its full time

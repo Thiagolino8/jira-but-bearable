@@ -471,6 +471,7 @@ pub struct App {
     reopening: Option<(String, String)>,
     pub palette: Option<Palette>,
     pub help: bool,
+    pub shortcuts_held: bool,
     pub toast: Option<Toast>,
     /// The losses (see [`engine::Lost`]) a closing already warned about.
     pub lost_told: crate::engine::Lost,
@@ -640,6 +641,7 @@ impl App {
             reopening: None,
             palette: None,
             help: false,
+            shortcuts_held: false,
             toast: None,
             lost_told: crate::engine::Lost::default(),
             queued: VecDeque::new(),
