@@ -21,7 +21,8 @@ mod gather;
 pub use gather::{InboxData, Notices};
 
 use jbb_core::board::{Board, BoardSummary, Step, next_step};
-use jbb_core::model::{Card, Detail, Filter, Status, Transition, User};
+use jbb_core::jira::DevelopmentSummary;
+use jbb_core::model::{Card, Detail, Filter, Status, Transition, User, is_issue_id};
 use jbb_core::store::Scope;
 use jbb_core::{Client, Config, FieldIds, StateDb, Store, capture, time, views};
 
@@ -202,12 +203,10 @@ pub enum Cmd {
     Identified { key: String, now_key: String, id: String },
     /// Read the inbox from Jira (one reading at a time; a newer ask replaces one waiting).
     Inbox { req: u64 },
-    /// Card `key`'s pull requests (see `jbb_core::github`), in the repository `settings.toml`
-    /// maps to its project. GitHub's, not Jira's: no account check, no budget.
-    Prs { key: String, project: String, summary: String },
-    /// The card shown is `key` (or none): a lookup of another card's pull requests still waiting
-    /// never runs (`Ev::PrsSkipped`).
-    KeepPrs { key: Option<String> },
+    /// The issue's Jira development summary and, when configured, its GitHub pull requests.
+    Development { issue: String, key: String, project: String, summary: String },
+    /// A lookup still queued for a card no longer shown is skipped.
+    KeepDevelopment { issue: Option<String> },
     /// Project `project`'s id and the issue types it allows creating (the capture form).
     CaptureKinds { project: String },
     /// The fields a card of type `kind` in `project` takes.
@@ -302,9 +301,9 @@ pub enum Ev {
     Seen(Vec<Card>),
     /// The inbox: as the cache had it (`cached`, at boot), or as just read from Jira.
     Inbox { req: u64, data: Result<Box<InboxData>, String>, cached: bool },
-    Prs { key: String, found: Result<jbb_core::github::Found, String> },
-    /// The search for card `key`'s pull requests was dropped for a newer card's before it ran.
-    PrsSkipped { key: String },
+    DevelopmentSummary { issue: String, summary: Result<DevelopmentSummary, String> },
+    Development { issue: String, found: Result<Option<jbb_core::github::Found>, String> },
+    DevelopmentSkipped { issue: String },
     CaptureKinds { project: String, kinds: Result<(String, Vec<capture::Kind>), String> },
     CaptureFields { project: String, kind: String, fields: Result<Vec<capture::Field>, String> },
     /// What came of draft `draft`'s creation; `project` where it was sent.
@@ -392,10 +391,9 @@ struct Queues {
     /// The latest inbox reading asked for, and whether one is running.
     gather: Option<Job>,
     gathering: bool,
-    /// The latest pull request search asked for (the open card's), and whether one is running:
-    /// a slow GitHub holds one worker at most, and never for a card no longer open.
-    prs: Option<Job>,
-    searching_prs: bool,
+    /// The open card's queued development lookup, with at most one lookup running at a time.
+    development: Option<Job>,
+    reading_development: bool,
     local: VecDeque<Job>,
     /// Details as cached: the account worker reads them, so a check of the account or a slow
     /// Jira never holds them up.
@@ -426,12 +424,12 @@ impl Drop for Discovery<'_> {
     }
 }
 
-/// Frees the pull request slot when dropped (see `Queues::searching_prs`).
-struct SearchingPrs<'a>(&'a Engine);
+/// Frees the development lookup slot when dropped (see `Queues::reading_development`).
+struct ReadingDevelopment<'a>(&'a Engine);
 
-impl Drop for SearchingPrs<'_> {
+impl Drop for ReadingDevelopment<'_> {
     fn drop(&mut self) {
-        lock(&self.0.queues).searching_prs = false;
+        lock(&self.0.queues).reading_development = false;
         self.0.ready.notify_all();
     }
 }
@@ -630,7 +628,7 @@ impl Engine {
         let job = match cmd {
             Cmd::Seen { key, id } => return self.seen(session, key, id, sent),
             Cmd::Identified { key, now_key, id } => return self.opened(session, &key, &now_key, &id),
-            Cmd::KeepPrs { key } => return self.keep_prs(key.as_deref()),
+            Cmd::KeepDevelopment { issue } => return self.keep_development(issue.as_deref()),
             Cmd::MarkRead { id, version_ms, frontier } => return self.keep_state(session, Visiting::Read { issue: id, version_ms, frontier, tries: 0 }),
             Cmd::Triage { id, triage } => return self.keep_state(session, Visiting::Triage { issue: id, triage, tries: 0 }),
             Cmd::Narrow { id, seen, had } => return self.keep_state(session, Visiting::Narrow { issue: id, seen, had, tries: 0 }),
@@ -654,10 +652,10 @@ impl Engine {
             Cmd::BoardCatalog | Cmd::BoardConfig { .. } => q.now.push_back(job),
             Cmd::Inbox { .. } => q.gather = Some(job),
             // The one it replaces never runs: the window asks again when it shows that card.
-            Cmd::Prs { .. } => {
-                if let Some(Job { session, cmd: Cmd::Prs { key, .. }, .. }) = q.prs.replace(job) {
+            Cmd::Development { .. } => {
+                if let Some(Job { session, cmd: Cmd::Development { issue, .. }, .. }) = q.development.replace(job) {
                     drop(q);
-                    self.emit_in(session, Ev::PrsSkipped { key });
+                    self.emit_in(session, Ev::DevelopmentSkipped { issue });
                     self.ready.notify_all();
                     return;
                 }
@@ -840,7 +838,7 @@ impl Engine {
         q.later.clear();
         q.columns = None;
         q.projects.clear();
-        q.prs = None;
+        q.development = None;
         q.unseen.clear(); // no detail of that session will come to complete them
         Some(now)
     }
@@ -940,15 +938,15 @@ impl Engine {
         w()
     }
 
-    /// Answers `cmd` with `error` instead of running it: Jira can't be called (see `account_holds`).
-    fn keep_prs(&self, key: Option<&str>) {
+    fn keep_development(&self, issue: Option<&str>) {
         let mut q = lock(&self.queues);
-        if let Some(Job { session, cmd: Cmd::Prs { key: other, .. }, .. }) = q.prs.take_if(|j| !matches!(&j.cmd, Cmd::Prs { key: k, .. } if Some(k.as_str()) == key)) {
+        if let Some(Job { session, cmd: Cmd::Development { issue: other, .. }, .. }) = q.development.take_if(|j| !matches!(&j.cmd, Cmd::Development { issue: queued, .. } if Some(queued.as_str()) == issue)) {
             drop(q);
-            self.emit_in(session, Ev::PrsSkipped { key: other });
+            self.emit_in(session, Ev::DevelopmentSkipped { issue: other });
         }
     }
 
+    /// Answers `cmd` with `error` instead of running it: Jira can't be called (see `account_holds`).
     fn refuse(&self, id: u64, cmd: Cmd, error: String) {
         let ev = match cmd {
             Cmd::List { id: list, jql, req, .. } => Ev::List { id: list, jql, req, cards: Err(error), projects: None },
@@ -1213,10 +1211,10 @@ impl Engine {
         q.now.iter().chain(&q.projects).any(|j| cmd(&j.cmd))
     }
 
-    /// As a worker does on taking the pull requests' lookup: running, no longer waiting.
+    /// As a worker does on taking the development lookup: running, no longer waiting.
     #[cfg(test)]
-    pub fn run_prs(&self) -> bool {
-        lock(&self.queues).prs.take().is_some()
+    pub fn run_development(&self) -> bool {
+        lock(&self.queues).development.take().is_some()
     }
 
     #[cfg(test)]
@@ -1265,10 +1263,10 @@ impl Engine {
                         q.gathering = true;
                         return Some(job);
                     }
-                    if !q.searching_prs
-                        && let Some(job) = q.prs.take()
+                    if !q.reading_development
+                        && let Some(job) = q.development.take()
                     {
-                        q.searching_prs = true;
+                        q.reading_development = true;
                         return Some(job);
                     }
                     if q.discovering {
@@ -1339,7 +1337,7 @@ impl Engine {
             // A discovery frees its slot however it ends (run, or dropped with its session).
             let _slot = matches!(cmd, Cmd::Columns { .. } | Cmd::ProjectBoards { .. } | Cmd::BoardMembers { .. }).then(|| Discovery(&self));
             let _gathering = matches!(cmd, Cmd::Inbox { .. }).then(|| Gathering(&self));
-            let _searching = matches!(cmd, Cmd::Prs { .. }).then(|| SearchingPrs(&self));
+            let _searching = matches!(cmd, Cmd::Development { .. }).then(|| ReadingDevelopment(&self));
             let (cfg, client) = match self.session.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
                 Some(s) if s.id == id && self.generation() == id => (s.cfg.clone(), s.client.clone()),
                 _ => {
@@ -1364,13 +1362,13 @@ impl Engine {
             }
             // The cache answers before the account is checked (Boot shows it, then checks);
             // everything else waits for Jira to answer for the right account.
-            if !matches!(cmd, Cmd::Local { .. } | Cmd::Boot | Cmd::Prs { .. })
+            if !matches!(cmd, Cmd::Local { .. } | Cmd::Boot | Cmd::Development { .. })
                 && let Err(e) = self.account_holds(id, client, store)
             {
                 self.refuse(id, cmd, e);
                 continue;
             }
-            let local = matches!(cmd, Cmd::Local { .. } | Cmd::Prs { .. });
+            let local = matches!(cmd, Cmd::Local { .. } | Cmd::Development { .. });
             self.run(id, sent, cmd, client, store);
             if !local {
                 self.visits_online(id, client, store);
@@ -1891,13 +1889,22 @@ impl Engine {
                 });
                 self.emit_in(id, Ev::Taken { key, issue, result });
             }
-            Cmd::Prs { key, project, summary } => {
+            Cmd::Development { issue, key, project, summary } => {
+                if is_issue_id(&issue) {
+                    let jira = self.account_holds(id, client, store).and_then(|()| {
+                        client.development_summary(&issue).map_err(|e| match e {
+                            jbb_core::Error::Http(code @ (401 | 403 | 404), _) => format!("O Jira não disponibilizou o resumo de desenvolvimento ({code})."),
+                            e => e.to_string(),
+                        })
+                    });
+                    self.emit_in(id, Ev::DevelopmentSummary { issue: issue.clone(), summary: jira });
+                }
                 let found = cfg_of(self, id).ok_or_else(|| "Sessão encerrada".to_owned()).and_then(|cfg| {
                     let settings = jbb_core::settings::Settings::load(&cfg)?;
-                    let repo = settings.repos.get(&project).and_then(|r| r.github.clone()).ok_or_else(|| format!("Sem repositório do GitHub para {project}: adicione [repos.{project}] github = \"org/repo\" ao settings.toml."))?;
-                    jbb_core::github::find(&repo, &key, &jbb_core::github::branch(&key, &summary))
+                    let repo = settings.repos.get(&project).and_then(|r| r.github.as_deref());
+                    repo.map(|repo| jbb_core::github::find(repo, &key, &jbb_core::github::branch(&key, &summary))).transpose()
                 });
-                self.emit_in(id, Ev::Prs { key, found });
+                self.emit_in(id, Ev::Development { issue, found });
             }
             Cmd::CaptureKinds { project } => {
                 let kinds = client.create_kinds(&project).map_err(|e| e.to_string());
@@ -1949,7 +1956,7 @@ impl Engine {
                 }
                 self.emit_in(id, Ev::Jql { seq, cards });
             }
-            Cmd::Load | Cmd::SignIn(_) | Cmd::Forget | Cmd::SaveFilters { .. } | Cmd::LoadFilters { .. } | Cmd::Seen { .. } | Cmd::Identified { .. } | Cmd::KeepPrs { .. } | Cmd::MarkRead { .. } | Cmd::Triage { .. } | Cmd::Narrow { .. } | Cmd::LoadBoardPrefs | Cmd::SaveBoardPrefs(_) => unreachable!("account and disk commands never reach `run`"),
+            Cmd::Load | Cmd::SignIn(_) | Cmd::Forget | Cmd::SaveFilters { .. } | Cmd::LoadFilters { .. } | Cmd::Seen { .. } | Cmd::Identified { .. } | Cmd::KeepDevelopment { .. } | Cmd::MarkRead { .. } | Cmd::Triage { .. } | Cmd::Narrow { .. } | Cmd::LoadBoardPrefs | Cmd::SaveBoardPrefs(_) => unreachable!("account and disk commands never reach `run`"),
         }
     }
 }
@@ -2098,19 +2105,19 @@ mod tests {
     }
 
     #[test]
-    fn a_prs_lookup_waiting_for_a_card_no_longer_shown_never_runs() {
+    fn a_development_lookup_waiting_for_a_card_no_longer_shown_never_runs() {
         let e = Engine::idle();
-        let prs = |key: &str| Cmd::Prs { key: key.into(), project: "PAG".into(), summary: String::new() };
-        let skipped = |e: &Engine| e.drain().into_iter().filter_map(|ev| if let Ev::PrsSkipped { key } = ev { Some(key) } else { None }).collect::<Vec<_>>();
-        e.send(prs("A-1"));
-        e.send(Cmd::KeepPrs { key: Some("A-1".into()) });
-        assert!(lock(&e.queues).prs.is_some() && skipped(&e).is_empty(), "still the card shown");
-        e.send(Cmd::KeepPrs { key: Some("A-2".into()) });
-        assert!(lock(&e.queues).prs.is_none());
-        assert_eq!(skipped(&e), ["A-1"]);
-        e.send(prs("A-3"));
-        e.send(Cmd::KeepPrs { key: None });
-        assert_eq!(skipped(&e), ["A-3"], "no card shown");
+        let development = |issue: &str| Cmd::Development { issue: issue.into(), key: "PAG-1".into(), project: "PAG".into(), summary: String::new() };
+        let skipped = |e: &Engine| e.drain().into_iter().filter_map(|ev| if let Ev::DevelopmentSkipped { issue } = ev { Some(issue) } else { None }).collect::<Vec<_>>();
+        e.send(development("101"));
+        e.send(Cmd::KeepDevelopment { issue: Some("101".into()) });
+        assert!(lock(&e.queues).development.is_some() && skipped(&e).is_empty(), "still the card shown");
+        e.send(Cmd::KeepDevelopment { issue: Some("102".into()) });
+        assert!(lock(&e.queues).development.is_none());
+        assert_eq!(skipped(&e), ["101"]);
+        e.send(development("103"));
+        e.send(Cmd::KeepDevelopment { issue: None });
+        assert_eq!(skipped(&e), ["103"], "no card shown");
     }
 
     #[test]

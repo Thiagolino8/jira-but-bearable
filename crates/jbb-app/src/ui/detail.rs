@@ -1,7 +1,7 @@
 //! The reading pane: one card, typeset for reading, with the few things you do to it in reach.
 
 use jbb_core::board::Board;
-use jbb_core::model::{Card, Category, Detail, Kind, User};
+use jbb_core::model::{Card, Category, Detail, Kind, User, is_issue_id};
 use jbb_core::time;
 use rune::{El, ScrollSpec, Transition, Tx, col, el, icon, memo, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Loader, Markdown, MarkdownStyle, Menu, MenuItem, Placement, ScrollBar, TextArea};
@@ -9,7 +9,7 @@ use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant
 use jbb_core::inbox::{Snooze, TriageState};
 
 use super::pending;
-use crate::state::{App, Menu as Open, Posted, Sync, Target};
+use crate::state::{App, Development, Menu as Open, Posted, Sync, Target};
 use crate::theme::{self, Look};
 
 const MEASURE: f32 = 720.0;
@@ -537,7 +537,7 @@ fn reading(s: &App, d: &Detail, l: &'static Look, layer: &mut Vec<El>) -> El {
         });
         page = page.child(stale(col().key("detail-links").w_full().children(rows)));
     }
-    page = page.child(prs(s, c, l));
+    page = page.children(development(s, c, l)).children(prs(s, c, l));
     if !d.attachments.is_empty() {
         page = page.child(section(l, "sec-files", "Anexos", Some(d.attachments.len())));
         let files = d.attachments.iter().enumerate().map(|(i, a)| {
@@ -600,23 +600,70 @@ fn reading(s: &App, d: &Detail, l: &'static Look, layer: &mut Vec<El>) -> El {
     page.child(composer(s, l))
 }
 
-/// The card's pull requests (see `jbb_core::github`): those bound to it, then, closed until
-/// asked for, the others the search found; or what's missing to look for them.
-fn prs(s: &App, c: &Card, l: &Look) -> El {
+fn development(s: &App, c: &Card, l: &Look) -> Option<El> {
+    let p = s.development.get(Development::lookup_key(c))?;
     let k = &l.k;
-    let p = s.prs.get(&c.key);
+    let faint = |t: String| text(t).font(k.ty.small).color(k.c.text_faint).wrap();
+    let body = match &p.jira {
+        None if is_issue_id(&c.id) => pending::development(l),
+        None => return None,
+        Some(Err(e)) => faint(e.clone()),
+        Some(Ok(d)) => {
+            let activity = |count, singular, plural, detail: Option<String>| {
+                (count > 0).then(|| {
+                    let label = if count == 1 { singular } else { plural };
+                    row()
+                        .gap(8.0)
+                        .center_y()
+                        .child(text(format!("{count} {label}")).font(k.ty.ui).color(k.c.text_base))
+                        .children(detail.map(faint))
+                })
+            };
+            let pr_state = match d.pull_request_state.as_deref() {
+                Some("OPEN") => Some("Aberto"),
+                Some("MERGED") => Some("Mesclado"),
+                Some("DECLINED" | "CLOSED") => Some("Fechado"),
+                _ => None,
+            };
+            let successful = d.successful_builds;
+            let failed = d.failed_builds;
+            let builds = [
+                (successful > 0).then(|| format!("{successful} com sucesso")),
+                (failed > 0).then(|| format!("{failed} {}", if failed == 1 { "falhou" } else { "falharam" })),
+            ].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+            let rows = [
+                activity(d.branches, "ramificação", "ramificações", None),
+                activity(d.commits, "commit", "commits", d.last_commit.map(|at| time::relative(at, time::now()))),
+                activity(d.pull_requests, "pull request", "pull requests", pr_state.map(str::to_owned)),
+                activity(d.builds, "compilação", "compilações", (!builds.is_empty()).then_some(builds)),
+            ];
+            if rows.iter().all(Option::is_none) && !d.partial {
+                faint("Sem atividade de desenvolvimento vinculada no Jira.".into())
+            } else {
+                col()
+                    .w_full()
+                    .gap(6.0)
+                    .children(rows.into_iter().flatten())
+                    .children(d.partial.then(|| faint("O Jira retornou um resumo parcial.".into())))
+            }
+        }
+    };
+    Some(col().w_full().child(section(l, "sec-development", "Desenvolvimento", None)).child(body))
+}
+
+/// Pull requests in the optional GitHub repository, including possible matches.
+fn prs(s: &App, c: &Card, l: &Look) -> Option<El> {
+    let k = &l.k;
+    let lookup = Development::lookup_key(c);
+    let p = s.development.get(lookup)?;
     let faint = |t: String| text(t).font(k.ty.small).color(k.c.text_faint).wrap();
     let mut body = col().w_full();
-    let count = match p.and_then(|p| p.found.as_ref()) {
-        None => {
-            body = body.child(pending::prs(l));
-            None
-        }
-        Some(Err(e)) => {
+    let count = match p.github.as_ref()? {
+        Err(e) => {
             body = body.child(faint(e.clone()));
             None
         }
-        Some(Ok(f)) => {
+        Ok(f) => {
             if f.linked.is_empty() {
                 body = body.child(faint(format!("Nenhum PR ligado ao card. B copia a branch sugerida: {}", jbb_core::github::branch(&c.key, &c.summary))));
             }
@@ -624,8 +671,8 @@ fn prs(s: &App, c: &Card, l: &Look) -> El {
             body = body.child(faint(format!("Em outra branch, um PR só aparece com {} no título ou na descrição.", c.key)));
             body = body.children(f.linked.iter().map(|pr| pr_row(pr, l)));
             if !f.possible.is_empty() {
-                let open = p.is_some_and(|p| p.open_possible);
-                let key = c.key.clone();
+                let open = p.open_possible;
+                let issue = lookup.to_owned();
                 body = body.child(
                     row()
                         .key("prs-possible")
@@ -642,7 +689,7 @@ fn prs(s: &App, c: &Card, l: &Look) -> El {
                         .expanded(open)
                         .label(format!("Possíveis, {}. {}", f.possible.len(), if open { "Esconder" } else { "Mostrar" }))
                         .on_press(move |s: &mut App| {
-                            if let Some(p) = s.prs.get_mut(&key) {
+                            if let Some(p) = s.development.get_mut(&issue) {
                                 p.open_possible = !p.open_possible;
                             }
                         })
@@ -658,8 +705,8 @@ fn prs(s: &App, c: &Card, l: &Look) -> El {
         }
     };
     // The last answer, while they're looked up again: faded.
-    let stale = count.is_some() && s.prs_searching(&c.key);
-    col().w_full().child(section(l, "sec-prs", "Pull requests", count)).child(body.key("detail-prs").opacity(if stale { pending::STALE } else { 1.0 }).transition(Transition::opacity()))
+    let stale = count.is_some() && s.development_reading(lookup);
+    Some(col().w_full().child(section(l, "sec-prs", "Pull requests do GitHub", count)).child(body.key("detail-prs").opacity(if stale { pending::STALE } else { 1.0 }).transition(Transition::opacity())))
 }
 
 /// One PR: its state, number and title, its review and its checks; a press opens it.

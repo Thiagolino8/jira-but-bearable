@@ -169,39 +169,64 @@ fn a_filter_control_acts_only_on_the_list_it_was_shown_for() {
 }
 
 #[test]
-fn the_open_cards_prs_are_asked_for_again_only_after_five_minutes() {
+fn the_open_cards_development_data_is_asked_for_again_only_after_five_minutes() {
     let mut rt = demo();
     typed(&mut rt, "j");
     let key = rt.state.selected.clone().expect("a card selected");
-    let asked = rt.state.prs.get(&key).map(|p| p.asked).expect("asked for once shown");
-    deliver(&mut rt, Ev::Prs { key: key.clone(), found: Err("sem gh".into()) });
-    assert_eq!(rt.state.prs[&key].found, Some(Err("sem gh".into())));
+    let asked = rt.state.development.get(&key).map(|p| p.asked).expect("asked for once shown");
+    deliver(&mut rt, Ev::Development { issue: key.clone(), found: Err("sem gh".into()) });
+    assert_eq!(rt.state.development[&key].github, Some(Err("sem gh".into())));
     // The poll's ticks, minutes later (frames that long would animate every step between).
     rt.state.now = asked + 299.0;
-    assert_eq!(rt.state.prs_tick(), Some(asked + 300.0), "the window wakes when they expire");
-    assert_eq!(rt.state.prs[&key].asked, asked, "kept for five minutes");
+    assert_eq!(rt.state.development_tick(), Some(asked + 300.0), "the window wakes when they expire");
+    assert_eq!(rt.state.development[&key].asked, asked, "kept for five minutes");
     rt.state.now = asked + 300.0;
-    assert_eq!(rt.state.prs_tick(), Some(asked + 600.0));
-    assert_eq!(rt.state.prs[&key].asked, asked + 300.0, "asked again");
-    assert!(rt.state.prs[&key].found.is_some(), "the last answer stays shown meanwhile");
-    deliver(&mut rt, Ev::PrsSkipped { key });
-    assert_eq!(rt.state.prs_tick(), Some(rt.state.now + 300.0), "a search dropped unrun is asked again at once");
+    assert_eq!(rt.state.development_tick(), Some(asked + 600.0));
+    assert_eq!(rt.state.development[&key].asked, asked + 300.0, "asked again");
+    assert!(rt.state.development[&key].github.is_some(), "the last answer stays shown meanwhile");
+    deliver(&mut rt, Ev::DevelopmentSkipped { issue: key });
+    assert_eq!(rt.state.development_tick(), Some(rt.state.now + 300.0), "a search dropped unrun is asked again at once");
 }
 
 #[test]
-fn a_card_left_and_back_still_shows_its_prs_being_looked_up() {
+fn jira_development_is_shown_without_a_configured_github_repository() {
+    let mut rt = demo();
+    let issue = "10042".to_owned();
+    let mut d = detail(&rt, TOP);
+    d.card.id.clone_from(&issue);
+    deliver(&mut rt, from_jira(d));
+    deliver(&mut rt, Ev::DevelopmentSummary { issue: issue.clone(), summary: Ok(jbb_core::jira::DevelopmentSummary {
+        branches: 1,
+        commits: 8,
+        pull_requests: 1,
+        pull_request_state: Some("OPEN".into()),
+        builds: 3,
+        successful_builds: 3,
+        ..Default::default()
+    }) });
+    deliver(&mut rt, Ev::Development { issue, found: Ok(None) });
+
+    let elements = rt.elements();
+    for label in ["Desenvolvimento", "1 ramificação", "8 commits", "1 pull request", "Aberto", "3 compilações", "3 com sucesso"] {
+        assert!(elements.iter().any(|e| e.text.as_deref() == Some(label)), "{label}");
+    }
+    assert!(elements.iter().all(|e| e.key.as_deref() != Some("sec-prs")));
+}
+
+#[test]
+fn a_card_left_and_back_still_shows_its_development_data_being_looked_up() {
     let mut rt = demo();
     typed(&mut rt, "j");
     let key = rt.state.selected.clone().expect("a card selected");
-    assert!(rt.state.prs_searching(&key));
+    assert!(rt.state.development_reading(&key));
     // Another card shown meanwhile, and back before the answer: still on its way.
-    assert!(rt.state.engine.run_prs(), "a worker runs it");
+    assert!(rt.state.engine.run_development(), "a worker runs it");
     typed(&mut rt, "j");
     reselect(&mut rt, &key);
     advance(&mut rt, TICK);
-    assert!(rt.state.prs_searching(&key), "still on its way");
-    deliver(&mut rt, Ev::Prs { key: key.clone(), found: Err("sem gh".into()) });
-    assert!(!rt.state.prs_searching(&key));
+    assert!(rt.state.development_reading(&key), "still on its way");
+    deliver(&mut rt, Ev::Development { issue: key.clone(), found: Err("sem gh".into()) });
+    assert!(!rt.state.development_reading(&key));
 }
 
 #[test]
@@ -212,8 +237,8 @@ fn b_copies_the_open_card_s_branch_whatever_github_said() {
     typed(&mut rt, "j");
     let key = rt.state.selected.clone().expect("a card selected");
     // Its pull requests: a failed search, then one dropped unrun.
-    deliver(&mut rt, Ev::Prs { key: key.clone(), found: Err("sem gh".into()) });
-    deliver(&mut rt, Ev::PrsSkipped { key: key.clone() });
+    deliver(&mut rt, Ev::Development { issue: key.clone(), found: Err("sem gh".into()) });
+    deliver(&mut rt, Ev::DevelopmentSkipped { issue: key.clone() });
     typed(&mut rt, "b");
     let c = shown(&rt, &key);
     let branch = jbb_core::github::branch(&c.key, &c.summary);

@@ -215,12 +215,10 @@ pub fn reading(l: &Look) -> El {
     region("reading-skeleton", "Lendo o card…").child(description).child(heading).children(comments)
 }
 
-/// Pull request rows on their way: state, number, title.
-pub fn prs(l: &Look) -> El {
-    let rows = [0.62, 0.44].into_iter().enumerate().map(|(i, w)| {
-        row().key(format!("sk-pr-{i}")).w_full().h(34.0).px(8.0).gap(9.0).center_y().child(bone(l, 9.0, i).w(46.0)).child(bone(l, 9.0, i).w(30.0)).child(line(l, 10.0, w, i))
-    });
-    region("prs-skeleton", "Procurando PRs…").children(rows)
+pub fn development(l: &Look) -> El {
+    region("development-skeleton", "Lendo o resumo de desenvolvimento…")
+        .gap(8.0)
+        .children([100.0, 140.0].into_iter().enumerate().map(|(i, w)| bone(l, 10.0, i).w(w)))
 }
 
 /// First search results on their way to the palette.

@@ -62,8 +62,8 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     let mut changed = s.absorb(tx);
     changed |= s.mark_drawn_read();
     changed |= s.inbox_tick(tx);
-    if let Some(at) = s.prs_tick() {
-        tx.wake_at(at); // the open card's pull requests, looked at again
+    if let Some(at) = s.development_tick() {
+        tx.wake_at(at); // refresh the open card's development data
     }
     s.capture_tick(tx);
     s.recheck_status_menu();

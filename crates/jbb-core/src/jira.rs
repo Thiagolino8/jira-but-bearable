@@ -64,6 +64,20 @@ pub struct FieldIds {
     pub flagged: Option<String>,
 }
 
+/// The counts shown in the issue's development panel, across its connected tools.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DevelopmentSummary {
+    pub branches: u64,
+    pub commits: u64,
+    pub last_commit: Option<i64>,
+    pub pull_requests: u64,
+    pub pull_request_state: Option<String>,
+    pub builds: u64,
+    pub successful_builds: u64,
+    pub failed_builds: u64,
+    pub partial: bool,
+}
+
 /// The most children a detail lists.
 const CHILDREN: usize = 200;
 
@@ -603,6 +617,31 @@ impl Client {
         }
         let v = self.get(&format!("/rest/api/3/issue/{id}"), &[("fields", &CARD_FIELDS.join(","))])?;
         card(&v).ok_or_else(|| Error::Parse(format!("{id} sem campos")))
+    }
+
+    pub fn development_summary(&self, id: &str) -> Result<DevelopmentSummary> {
+        if !crate::model::is_issue_id(id) {
+            return Err(Error::Invalid(format!("“{id}” não é um id de card.")));
+        }
+        // Jira Cloud uses this internal endpoint for the issue's Development panel.
+        let v = self.get("/rest/dev-status/latest/issue/summary", &[("issueId", id)])?;
+        let summary = &v["summary"];
+        if !summary.is_object() {
+            return Err(Error::Parse("resumo de desenvolvimento indisponível".into()));
+        }
+        let count = |kind: &str| summary[kind]["overall"]["count"].as_u64().unwrap_or(0);
+        let build = &summary["build"]["overall"];
+        Ok(DevelopmentSummary {
+            branches: count("branch"),
+            commits: count("repository"),
+            last_commit: summary["repository"]["overall"]["lastUpdated"].as_str().and_then(time::parse),
+            pull_requests: count("pullrequest"),
+            pull_request_state: summary["pullrequest"]["overall"]["state"].as_str().map(str::to_owned),
+            builds: count("build"),
+            successful_builds: build["successfulBuildCount"].as_u64().unwrap_or(0),
+            failed_builds: build["failedBuildCount"].as_u64().unwrap_or(0),
+            partial: ["errors", "configErrors"].into_iter().any(|k| v[k].as_array().is_some_and(|a| !a.is_empty())),
+        })
     }
 
     /// Everything the reading pane shows: the issue, its children and, when it has more
@@ -1276,6 +1315,38 @@ mod tests {
 
     fn json_response(body: Value) -> String {
         response("200 OK", "Content-Type: application/json\r\n", &body.to_string())
+    }
+
+    #[test]
+    fn development_summary_reads_jiras_counts_without_a_repository() {
+        let (client, server) = Server::start([
+            json_response(json!({ "errors": [], "configErrors": [], "summary": {
+                "branch": { "overall": { "count": 1 } },
+                "repository": { "overall": { "count": 8, "lastUpdated": "2026-11-27T19:21:50.000-0300" } },
+                "pullrequest": { "overall": { "count": 1, "state": "OPEN" } },
+                "build": { "overall": { "count": 3, "successfulBuildCount": 3, "failedBuildCount": 0 } }
+            } })),
+            json_response(json!({ "summary": {} })),
+            json_response(json!({ "errors": ["permission denied"], "summary": { "branch": { "overall": { "count": 1 } } } })),
+            json_response(json!({ "errors": ["permission denied"] })),
+        ]);
+        assert_eq!(client.development_summary("101").unwrap(), DevelopmentSummary {
+            branches: 1,
+            commits: 8,
+            last_commit: time::parse("2026-11-27T22:21:50Z"),
+            pull_requests: 1,
+            pull_request_state: Some("OPEN".into()),
+            builds: 3,
+            successful_builds: 3,
+            failed_builds: 0,
+            partial: false,
+        });
+        assert_eq!(client.development_summary("102").unwrap(), DevelopmentSummary::default());
+        assert_eq!(client.development_summary("103").unwrap(), DevelopmentSummary { branches: 1, partial: true, ..Default::default() });
+        assert!(matches!(client.development_summary("104"), Err(Error::Parse(_))));
+        assert_eq!(server.finish(), ["101", "102", "103", "104"].map(|id| {
+            request("GET", &format!("/rest/dev-status/latest/issue/summary?issueId={id}"), Value::Null)
+        }));
     }
 
     #[test]
