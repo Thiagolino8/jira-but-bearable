@@ -41,6 +41,11 @@ impl FieldsForm {
         self.fields.iter().map(|n| &n.field)
     }
 
+    /// The fields this form can fill (one only Jira's form fills shows when demanded: a blocker).
+    pub fn shown(&self) -> impl Iterator<Item = &Field> {
+        self.fields().filter(|f| f.input != Input::Unsupported || f.needed())
+    }
+
     /// The first field Jira demands that only its own form fills.
     pub fn blocker(&self) -> Option<&Field> {
         self.fields().find(|f| f.needed() && f.input == Input::Unsupported)
@@ -193,6 +198,9 @@ impl App {
         if let Some(b) = f.blocker() {
             return Err(format!("{} só pode ser preenchido no Jira.", b.name));
         }
+        if f.shown().next().is_none() {
+            return Err(format!("Nada aqui para preencher; mova {} pelo Jira.", f.key));
+        }
         // Only the issue Jira refused, from where it was then (the engine checks the status).
         match self.card(&f.key) {
             None => return Err(format!("{} não está mais na tela; abra o card e tente de novo.", f.key)),
@@ -203,7 +211,13 @@ impl App {
         }
         let me = self.me.as_ref().map(|m| m.account_id.clone()).unwrap_or_default();
         let values: BTreeMap<String, String> = f.texts.iter().map(|(id, t)| (id.clone(), t.text.clone())).chain(f.picks.clone()).collect();
-        let part = |screen: bool| f.fields.iter().filter(|n| n.screen == screen).map(|n| n.field.clone()).collect::<Vec<_>>();
+        let part = |screen: bool| f.fields.iter().filter(|n| n.screen == screen).map(|n| on_move(&n.field)).collect::<Vec<_>>();
         Ok(Fill { screen: capture::values_of(&part(true), &values, &me)?, edit: capture::values_of(&part(false), &values, &me)? })
     }
+}
+
+/// Field `f` as a move takes it: an optional user left empty stays as the card has it (its
+/// "default" here, see `capture::values_of`; "Ninguém" clears it), unlike a new card's.
+pub fn on_move(f: &Field) -> Field {
+    Field { default: f.default || (f.input == Input::User && !f.required), ..f.clone() }
 }

@@ -29,7 +29,7 @@ pub use appearance::{Draft, Role, ThemesScreen};
 pub use board::{BOARD_PAD, BoardCatalog, Dragging, Move, MoveChoice};
 pub use bulk::{Bulk, cards};
 pub use capture::Capture;
-pub use fields::FieldsForm;
+pub use fields::{FieldsForm, on_move};
 pub use inbox::{Inbox, VIEW as INBOX};
 
 /// Details kept in memory; the cache on disk keeps the rest.

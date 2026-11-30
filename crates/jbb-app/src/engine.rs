@@ -152,23 +152,32 @@ struct Refusal {
     on_edit: bool,
     /// Fields set on the card before the move was refused, by id.
     saved: Vec<String>,
+    /// Jira named none: `bad` is the transition's screen, each as required as it says.
+    guessed: bool,
 }
 
 /// What to ask for before a transition Jira refused naming fields `bad`: each on its `screen`,
 /// else among the fields editing the card may set (`editable`; only there when `on_edit`: the
 /// card refused them), else one only Jira's own form fills. Required, whatever the field's settings
-/// say (a workflow validator may demand it).
-fn needed(mut screen: Vec<capture::Field>, mut editable: Vec<capture::Field>, bad: &[String], on_edit: bool) -> Vec<Needed> {
+/// say (a workflow validator may demand it), unless `guessed` (Jira named none: only the screen,
+/// with the move, and one gone from it is dropped).
+fn needed(mut screen: Vec<capture::Field>, mut editable: Vec<capture::Field>, bad: &[String], on_edit: bool, guessed: bool) -> Vec<Needed> {
     let take = |from: &mut Vec<capture::Field>, id: &str| from.iter().position(|f| f.id == id).map(|at| from.swap_remove(at));
     bad.iter()
         .map(|b| {
             // Refused setting it on the card: only the card's edit screen says how to.
-            let found = if on_edit { take(&mut editable, b).map(|f| (f, false)) } else { take(&mut screen, b).map(|f| (f, true)).or_else(|| take(&mut editable, b).map(|f| (f, false))) };
+            let on_screen = |screen: &mut Vec<capture::Field>| take(screen, b).map(|f| (f, true));
+            let found = match (on_edit, guessed) {
+                (true, _) => take(&mut editable, b).map(|f| (f, false)),
+                (false, true) => on_screen(&mut screen),
+                (false, false) => on_screen(&mut screen).or_else(|| take(&mut editable, b).map(|f| (f, false))),
+            };
             let (field, screen) = match found {
                 Some(found) => found,
-                None => (capture::Field { id: b.clone(), name: b.clone(), input: capture::Input::Unsupported, required: true, default: false }, false),
+                None => (capture::Field { id: b.clone(), name: b.clone(), input: capture::Input::Unsupported, required: !guessed, default: false }, false),
             };
-            Needed { field: capture::Field { required: true, default: false, ..field }, screen }
+            let field = if guessed { field } else { capture::Field { required: true, default: false, ..field } };
+            Needed { field, screen }
         })
         .collect()
 }
@@ -1215,8 +1224,8 @@ impl Engine {
                     });
                 }
                 client.transition(&at, &t.id, &serde_json::Map::new()).map_err(|e| {
-                    if let jbb_core::Error::Fields { fields, .. } = &e {
-                        *refused = Some((t.clone(), Refusal { bad: fields.clone(), ..Refusal::default() }));
+                    if let jbb_core::Error::Fields { fields, guessed, .. } = &e {
+                        *refused = Some((t.clone(), Refusal { bad: fields.clone(), guessed: *guessed, ..Refusal::default() }));
                     }
                     log(&format!("mover para {}", t.to.name), &e, &last)
                 })?;
@@ -1237,9 +1246,9 @@ impl Engine {
         let read = || client.status_of(issue).ok().filter(|(_, id)| !id.is_empty()).map(|(status, issue)| Was { issue, status: status.id });
         let was = was.filter(|w| !w.issue.is_empty() && !w.status.is_empty()).or_else(read);
         let screen = was.as_ref().and_then(|_| client.transition_fields(issue, &transition.id).ok());
-        let elsewhere = refusal.on_edit || screen.as_ref().is_some_and(|s| refusal.bad.iter().any(|b| !s.iter().any(|f| f.id == *b)));
+        let elsewhere = refusal.on_edit || (!refusal.guessed && screen.as_ref().is_some_and(|s| refusal.bad.iter().any(|b| !s.iter().any(|f| f.id == *b))));
         let editable = if elsewhere && screen.is_some() { client.edit_fields(issue).unwrap_or_default() } else { Vec::new() };
-        let fields = needed(screen.unwrap_or_default(), editable, &refusal.bad, refusal.on_edit);
+        let fields = needed(screen.unwrap_or_default(), editable, &refusal.bad, refusal.on_edit, refusal.guessed);
         // Nowhere to start from: only Jira's form (the fields stay unsupported, sending refused).
         let fields = if was.is_some() { fields } else { fields.into_iter().map(|n| Needed { field: capture::Field { input: capture::Input::Unsupported, ..n.field }, ..n }).collect() };
         self.emit_in(id, Ev::Fields { key: key.to_owned(), was: was.unwrap_or_default(), transition, fields, saved: refusal.saved });
@@ -1894,8 +1903,8 @@ impl Engine {
                         Ok(())
                     };
                     let note = |e: jbb_core::Error, refusal: Refusal, refused: &mut Option<Refusal>| {
-                        if let jbb_core::Error::Fields { fields, .. } = &e {
-                            *refused = Some(Refusal { bad: fields.clone(), ..refusal });
+                        if let jbb_core::Error::Fields { fields, guessed, .. } = &e {
+                            *refused = Some(Refusal { bad: fields.clone(), guessed: *guessed, ..refusal });
                         }
                         e.to_string()
                     };
@@ -2235,15 +2244,22 @@ mod tests {
         let ids = |n: Vec<Needed>| n.into_iter().map(|n| (n.field.id, n.screen, n.field.required, n.field.input)).collect::<Vec<_>>();
         let screen = || vec![f("comment", false), f("resolution", true), f("points", false)];
         // Only what Jira named, required now (a validator), even if the screen says otherwise.
-        assert_eq!(ids(needed(screen(), Vec::new(), &bad(&["points"]), false)), [("points".into(), true, true, Input::Text)]);
+        assert_eq!(ids(needed(screen(), Vec::new(), &bad(&["points"]), false, false)), [("points".into(), true, true, Input::Text)]);
         // Refused setting it on the card: set there again, though the screen has it too; only on
         // the screen, Jira's form sets it.
-        assert_eq!(ids(needed(screen(), vec![f("points", false)], &bad(&["points"]), true)), [("points".into(), false, true, Input::Text)]);
-        assert_eq!(ids(needed(screen(), Vec::new(), &bad(&["points"]), true)), [("points".into(), false, true, Input::Unsupported)]);
+        assert_eq!(ids(needed(screen(), vec![f("points", false)], &bad(&["points"]), true, false)), [("points".into(), false, true, Input::Text)]);
+        assert_eq!(ids(needed(screen(), Vec::new(), &bad(&["points"]), true, false)), [("points".into(), false, true, Input::Unsupported)]);
         // Not on the screen: set on the card first. Nowhere to set it: only in Jira.
-        assert_eq!(ids(needed(screen(), vec![f("team", false)], &bad(&["team", "sprint"]), false)), [
+        assert_eq!(ids(needed(screen(), vec![f("team", false)], &bad(&["team", "sprint"]), false, false)), [
             ("team".into(), false, true, Input::Text),
             ("sprint".into(), false, true, Input::Unsupported),
+        ]);
+        // Jira named none: its screen, each as required as it says; one gone from it isn't set
+        // on the card (dropped: not required).
+        assert_eq!(ids(needed(screen(), vec![f("team", false)], &bad(&["comment", "resolution", "team"]), false, true)), [
+            ("comment".into(), true, false, Input::Text),
+            ("resolution".into(), true, true, Input::Text),
+            ("team".into(), false, false, Input::Unsupported),
         ]);
     }
 

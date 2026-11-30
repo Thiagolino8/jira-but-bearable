@@ -235,3 +235,43 @@ fn a_form_whose_start_jira_didnt_say_stays_through_other_changes() {
     deliver(&mut rt, changed(TOP, Ok(())));
     assert!(rt.state.fields_open());
 }
+
+#[test]
+fn a_user_left_empty_on_a_move_stays_as_it_is() {
+    let mut rt = demo();
+    let card = shown(&rt, TOP);
+    assert!(rt.state.transition_of(TOP, &done(), Some(&card)));
+    let who = Needed { field: Field { id: "assignee".into(), name: "Responsável".into(), input: Input::User, required: false, default: false }, screen: true };
+    deliver(&mut rt, Ev::Fields { key: TOP.into(), was: was(&card), transition: done(), fields: vec![who], saved: Vec::new() });
+    deliver(&mut rt, changed(TOP, Err(REFUSED)));
+    rt.state.submit_fields();
+    assert!(rt.state.engine.waits(|c| matches!(c, Cmd::Transition { fill: Some(f), .. } if f.screen.is_empty())), "not sent: the card keeps it");
+    // "Ninguém", chosen, clears it.
+    deliver(&mut rt, Ev::Fields { key: TOP.into(), was: was(&card), transition: done(), fields: Vec::new(), saved: Vec::new() });
+    deliver(&mut rt, changed(TOP, Err(REFUSED)));
+    rt.state.fields_form.as_mut().expect("the form back").picks.insert("assignee".into(), jbb_core::capture::NOBODY.into());
+    rt.state.submit_fields();
+    assert!(rt.state.engine.waits(|c| matches!(c, Cmd::Transition { fill: Some(f), .. } if f.screen.get("assignee") == Some(&serde_json::Value::Null))));
+}
+
+#[test]
+fn a_user_jira_names_must_be_chosen_and_a_form_with_nothing_to_fill_sends_nothing() {
+    let mut rt = demo();
+    let card = shown(&rt, TOP);
+    assert!(rt.state.transition_of(TOP, &done(), Some(&card)));
+    let who = Needed { field: Field { id: "assignee".into(), name: "Responsável".into(), input: Input::User, required: true, default: false }, screen: true };
+    deliver(&mut rt, Ev::Fields { key: TOP.into(), was: was(&card), transition: done(), fields: vec![who], saved: Vec::new() });
+    deliver(&mut rt, changed(TOP, Err(REFUSED)));
+    rt.state.submit_fields();
+    assert_eq!(rt.state.fields_form.as_ref().and_then(|f| f.problem.as_deref()), Some("Escolha alguém em Responsável."));
+    // Only a field gone from the screen, not demanded: nothing here to fill.
+    let mut rt = demo();
+    let card = shown(&rt, TOP);
+    assert!(rt.state.transition_of(TOP, &done(), Some(&card)));
+    let gone = Needed { field: Field { id: "customfield_3".into(), name: "customfield_3".into(), input: Input::Unsupported, required: false, default: false }, screen: false };
+    deliver(&mut rt, Ev::Fields { key: TOP.into(), was: was(&card), transition: done(), fields: vec![gone], saved: Vec::new() });
+    deliver(&mut rt, changed(TOP, Err(REFUSED)));
+    rt.state.submit_fields();
+    assert_eq!(rt.state.fields_form.as_ref().and_then(|f| f.problem.as_deref()), Some("Nada aqui para preencher; mova PAG-1214 pelo Jira."));
+    assert!(!rt.state.engine.waits(|c| matches!(c, Cmd::Transition { fill: Some(_), .. })));
+}

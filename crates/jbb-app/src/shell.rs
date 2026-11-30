@@ -246,7 +246,8 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 }
             }
             Key::Enter if ev.mods.ctrl || ev.mods.cmd => {
-                if f.menu.is_none() && !tx.key_repeat() {
+                // As the button: blocked, Jira's reason stays shown.
+                if f.menu.is_none() && !tx.key_repeat() && f.blocker().is_none() && f.shown().next().is_some() {
                     s.submit_fields();
                 }
             }
