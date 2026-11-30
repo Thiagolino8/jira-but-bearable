@@ -154,8 +154,14 @@ fn shortcuts_stay_off_with_modifiers_or_while_typing() {
     assert!(triaged(&rt), "E alone triages");
 }
 
+fn hold_modifiers(rt: &mut Runtime<App>, mods: Mods) {
+    rt.physical_input(rune::PhysicalInput::Modifiers(mods));
+    rt.update(|s, tx| crate::shell::on_modifiers(s, mods, tx));
+    rt.frame(TICK);
+}
+
 #[test]
-fn holding_ctrl_or_cmd_reveals_shortcuts_until_release() {
+fn holding_ctrl_or_cmd_for_one_second_reveals_shortcuts_until_release() {
     let mut rt = demo();
     rt.update(|s, _| s.lists.get_mut("sprint").expect("demo sprint list").loading = true);
     rt.frame(TICK);
@@ -163,42 +169,103 @@ fn holding_ctrl_or_cmd_reveals_shortcuts_until_release() {
     for key in hints {
         assert!(rt.find(key).is_none(), "{key} starts hidden");
     }
-    for mods in [Mods { ctrl: true, ..Mods::default() }, Mods { cmd: true, ..Mods::default() }] {
-        rt.update(|s, tx| crate::shell::on_modifiers(s, mods, tx));
-        rt.frame(TICK);
+    for mods in [ctrl(), Mods { cmd: true, logo: true, ..Mods::default() }] {
+        hold_modifiers(&mut rt, mods);
+        advance(&mut rt, 0.98);
+        for key in hints {
+            assert!(rt.find(key).is_none(), "{key} stays hidden before one second");
+        }
+        advance(&mut rt, 0.03);
         for key in hints {
             assert!(rt.find(key).is_some(), "{key} shows while the modifier is held");
         }
         assert!(rt.find("nav-loading-sprint").is_some(), "the loading indicator stays visible alongside the shortcut");
         assert_eq!(rt.state.selected.as_deref(), Some(TOP));
-        rt.update(|s, tx| crate::shell::on_modifiers(s, Mods::default(), tx));
-        rt.frame(TICK);
+        advance(&mut rt, 0.30);
+        hold_modifiers(&mut rt, Mods::default());
         for key in hints {
             assert!(rt.find(key).is_none(), "{key} hides after release");
         }
         assert!(rt.find("nav-loading-sprint").is_some());
+        assert!(rt.presented("global-shortcuts").is_some(), "the hint fades out");
+        advance(&mut rt, 0.30);
+        assert!(rt.presented("global-shortcuts").is_none());
     }
+}
+
+#[test]
+fn a_short_modifier_hold_does_not_count_toward_the_next_hold() {
+    let mut rt = demo();
+    hold_modifiers(&mut rt, ctrl());
+    advance(&mut rt, 0.3);
+    hold_modifiers(&mut rt, Mods::default());
+    hold_modifiers(&mut rt, ctrl());
+    advance(&mut rt, 0.75);
+    assert!(rt.find("global-shortcuts").is_none(), "the first hold's deadline has passed");
+    advance(&mut rt, 0.27);
+    assert!(rt.find("global-shortcuts").is_some());
+}
+
+#[test]
+fn a_modifier_chord_cancels_the_hold_until_release() {
+    let mut rt = demo();
+    hold_modifiers(&mut rt, ctrl());
+    for mods in [Mods { shift: true, ..ctrl() }, ctrl()] {
+        hold_modifiers(&mut rt, mods);
+        advance(&mut rt, 1.1);
+        assert!(rt.find("global-shortcuts").is_none());
+    }
+    hold_modifiers(&mut rt, Mods::default());
+    hold_modifiers(&mut rt, ctrl());
+    advance(&mut rt, 1.01);
+    assert!(rt.find("global-shortcuts").is_some());
+}
+
+#[test]
+fn a_modified_click_marks_the_row_and_cancels_shortcut_hints() {
+    let mut rt = demo();
+    hold_modifiers(&mut rt, ctrl());
+    advance(&mut rt, 0.5);
+    let (x, y) = rt.find("row-PAG-1230").expect("row is built");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(TICK);
+    assert!(rt.state.is_marked("PAG-1230"));
+    advance(&mut rt, 1.1);
+    assert!(rt.find("global-shortcuts").is_none());
+
+    hold_modifiers(&mut rt, Mods::default());
+    hold_modifiers(&mut rt, ctrl());
+    advance(&mut rt, 1.01);
+    assert!(rt.find("global-shortcuts").is_some());
 }
 
 #[test]
 fn editing_shortcuts_and_altgr_do_not_reveal_navigation_hints() {
     let mut rt = demo();
     let altgr = Mods { ctrl: true, alt: true, ..Mods::default() };
-    rt.update(|s, tx| crate::shell::on_modifiers(s, altgr, tx));
-    rt.frame(TICK);
+    hold_modifiers(&mut rt, altgr);
+    advance(&mut rt, 1.1);
     assert!(rt.find("global-shortcuts").is_none());
+    hold_modifiers(&mut rt, Mods::default());
 
     typed(&mut rt, "c");
     assert!(rt.state.composer.focused);
-    rt.update(|s, tx| crate::shell::on_modifiers(s, ctrl(), tx));
-    rt.frame(TICK);
+    let send_hint = |rt: &Runtime<App>| rt.elements().iter().any(|e| e.key.as_deref() == Some("shortcut") && e.path.contains("send-comment"));
+    hold_modifiers(&mut rt, ctrl());
+    press(&mut rt, Key::Command('a'), ctrl());
+    advance(&mut rt, 1.1);
+    assert!(!send_hint(&rt), "an editor chord cancels the pending hint");
+    hold_modifiers(&mut rt, Mods::default());
+    hold_modifiers(&mut rt, ctrl());
+    advance(&mut rt, 1.01);
     assert!(rt.find("global-shortcuts").is_none());
     assert!(rt.find("card-shortcuts").is_none());
-    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("shortcut") && e.path.contains("send-comment")));
+    assert!(send_hint(&rt));
 
-    press(&mut rt, Key::Escape, Mods::default());
+    press(&mut rt, Key::Escape, ctrl());
     assert!(!rt.state.composer.focused);
-    assert!(rt.find("global-shortcuts").is_some(), "hints return when editing stops while Ctrl is held");
+    assert!(rt.find("global-shortcuts").is_none(), "a chord also hides visible hints");
 }
 
 #[test]

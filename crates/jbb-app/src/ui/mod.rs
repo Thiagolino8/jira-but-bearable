@@ -26,7 +26,7 @@ const BOARD_MIN_W: f32 = 400.0;
 const COMMAND: &str = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl" };
 
 fn show_shortcuts(s: &App) -> bool {
-    s.shortcuts_held && !s.composer.focused && s.menu.is_none() && s.palette.is_none() && !s.help && !s.capture_open() && !s.fields_open() && s.board_choice.is_none()
+    s.shortcuts_visible && !s.composer.focused && s.menu.is_none() && s.palette.is_none() && !s.help && !s.capture_open() && !s.fields_open() && s.board_choice.is_none()
 }
 
 fn hint(l: &Look, keys: &[&str], label: &str) -> El {
@@ -57,7 +57,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         // Toasts too: a filters write of the account just left can still fail, and say so.
         let mut layer = Vec::new();
         overlays::toast(s, l, &mut layer);
-        return rune_kit::root(framed(signin::view(form, l, s.shortcuts_held)).on_key_preview(|s: &mut App, _, tx| s.drops_keys(tx.clock())), layer);
+        return rune_kit::root(framed(signin::view(form, l, s.shortcuts_visible)).on_key_preview(crate::shell::on_key_preview), layer);
     }
     if s.cfg.is_none() {
         // The saved credentials are still being read (a few milliseconds): an empty canvas.
@@ -159,7 +159,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     overlays::toast(s, l, &mut layer);
     // Keys already on their way when an event closed a menu act as nothing, before Rune's own
     // handling (Space on the trigger focus went back to, Tab) gets them.
-    rune_kit::root(body.fill(k.c.bg_base).on_key_preview(|s: &mut App, _, tx| s.drops_keys(tx.clock())), layer)
+    rune_kit::root(body.fill(k.c.bg_base).on_key_preview(crate::shell::on_key_preview), layer)
 }
 
 fn work_scope(s: &App, l: &Look) -> Option<El> {

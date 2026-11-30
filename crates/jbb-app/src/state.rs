@@ -473,6 +473,15 @@ impl Development {
 /// Seconds between lookups for the same issue.
 const DEVELOPMENT_KEPT: f64 = 300.0;
 
+#[derive(Clone, Copy, Default)]
+pub enum ShortcutHold {
+    #[default]
+    Idle,
+    Starting,
+    Pressed(f64),
+    Cancelled,
+}
+
 pub struct App {
     pub engine: Arc<Engine>,
     pub cfg: Option<Config>,
@@ -585,7 +594,8 @@ pub struct App {
     reopen_menu: bool,
     pub palette: Option<Palette>,
     pub help: bool,
-    pub shortcuts_held: bool,
+    pub shortcut_hold: ShortcutHold,
+    pub shortcuts_visible: bool,
     pub toast: Option<Toast>,
     /// The losses (see [`engine::Lost`]) a closing already warned about.
     pub lost_told: crate::engine::Lost,
@@ -777,7 +787,8 @@ impl App {
             reopen_menu: false,
             palette: None,
             help: false,
-            shortcuts_held: false,
+            shortcut_hold: ShortcutHold::default(),
+            shortcuts_visible: false,
             toast: None,
             lost_told: crate::engine::Lost::default(),
             queued: VecDeque::new(),

@@ -40,7 +40,7 @@ pub fn view(s: &App, l: &Look, room: f32, layer: &mut Vec<El>) {
         .disabled(f.blocker().is_some())
         .shortcut("mod+enter")
         .on_press(|s: &mut App| s.submit_fields());
-    let send = if s.shortcuts_held && f.menu.is_none() { send.show_shortcut() } else { send };
+    let send = if s.shortcuts_visible && f.menu.is_none() { send.show_shortcut() } else { send };
     // Always a way out: a value the app can't offer (another person, a field only Jira fills).
     let url = s.cfg.as_ref().map(|cfg| format!("{}/browse/{}", cfg.base_url(), f.key));
     let footer = row().w_full().px(20.0).pt(12.0).pb(18.0).gap(8.0).center_y().children(url.map(|url| in_jira(l, url))).child(rune::el().grow(1.0)).child(cancel).child(send.build(k).key("fields-send"));
@@ -58,7 +58,7 @@ pub fn view(s: &App, l: &Look, room: f32, layer: &mut Vec<El>) {
         .fit()
         .width(480.0)
         .on_close(|s: &mut App| s.close_fields())
-        .child(col().key("fields-body").w_full().child(fields).children(notes).child(footer))
+        .child(col().key("fields-body").w_full().on_key_preview(crate::shell::observe_shortcut_chord).child(fields).children(notes).child(footer))
         .build(k, layer);
     layer.append(&mut menus);
 }

@@ -115,7 +115,7 @@ pub fn palette(s: &App, l: &Look, layer: &mut Vec<El>) {
         .fill(k.c.layer_02.alpha(0.5))
         .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_weak)
         .child(hint(l, &["↑", "↓"], "Navegar"))
-        .children(s.shortcuts_held.then(|| hint(l, &[COMMAND, "P / N"], "Navegar").key("palette-shortcuts")))
+        .children(s.shortcuts_visible.then(|| hint(l, &[COMMAND, "P / N"], "Navegar").key("palette-shortcuts")))
         .child(hint(l, &["Enter"], "Abrir"))
         .child(hint(l, &["Esc"], "Fechar"))
         .child(el().grow(1.0))
@@ -144,7 +144,7 @@ pub fn palette(s: &App, l: &Look, layer: &mut Vec<El>) {
         .modal(true, |s: &mut App| s.palette = None)
         // Opened from outside (a `search` request) as an event closed a menu: keys already on
         // their way were meant for that menu (see `App::drops_keys`).
-        .on_key_preview(|s: &mut App, _, tx| s.drops_keys(tx.clock()));
+        .on_key_preview(crate::shell::on_key_preview);
     layer.push(el().key("palette-scrim").absolute(0.0, 0.0).w_full().h_full().fill(k.c.scrim).token_motion(k.motion.overlay).a11y_hidden());
     layer.push(col().key("palette-layer").absolute(0.0, 0.0).w_full().h_full().px(16.0).pt(88.0).pb(16.0).items_center().child(panel));
 }

@@ -173,6 +173,7 @@ impl App {
     pub fn click_row(&mut self, key: &str, tx: &mut Tx) {
         let mods = tx.mods();
         if mods.ctrl || mods.cmd {
+            crate::shell::cancel_shortcut_hold(self, tx);
             self.toggle_mark(key);
         } else if mods.shift {
             self.mark_range(key);
