@@ -79,7 +79,7 @@ O instalador usa o pacote portátil se o formato preferido estiver indisponível
 
 ### Baixar manualmente
 
-O CI gera os pacotes de cada versão e publica os arquivos no GitHub. [Releases](https://github.com/Thiagolino8/jira-but-bearable/releases)
+O CI gera os pacotes de cada versão e publica os arquivos no GitHub. A publicação também inclui as notas da versão e o histórico completo em `CHANGELOG.md`. [Releases](https://github.com/Thiagolino8/jira-but-bearable/releases)
 
 | Sistema | Arquivos |
 | --- | --- |
@@ -165,6 +165,8 @@ Ou, num `.mcp.json`:
 ```
 
 ## Desenvolvimento
+
+Veja o [guia de contribuição](CONTRIBUTING.md) para preparar um pull request e gerar uma prévia do changelog.
 
 ```sh
 cargo test --workspace
