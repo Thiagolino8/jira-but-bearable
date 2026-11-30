@@ -311,3 +311,87 @@ fn the_list_of_openings_on_screen_keeps_its_order_when_the_cache_answers() {
     deliver(&mut rt, Ev::Seen(Vec::new()));
     assert_eq!(listed(&rt).len(), shown.len() - 1);
 }
+
+#[test]
+fn a_right_click_on_a_row_whose_key_passed_on_opens_the_menu_of_the_row_s_issue() {
+    use crate::state::{Menu, Target};
+    let mut rt = demo();
+    let a = opened_as(&mut rt, "101").card;
+    let mut b = moved(detail(&rt, TOP), TOP, 60_000);
+    b.card.id = "202".into();
+    deliver(&mut rt, from_jira(b));
+    rt.state.selected = None;
+    rt.state.open_context(Target::Card { key: TOP.into(), id: "101".into() }, None, &mut Tx::default());
+    assert_eq!(rt.state.menu, None, "no menu over the other issue under the key");
+    deliver(&mut rt, answer(TOP, moved(detail_of(a), "OPS-9", 120_000), false, Need::Show));
+    assert_eq!(rt.state.selected.as_deref(), Some("OPS-9"));
+    assert_eq!(rt.state.menu, Some(Menu::Context(Target::Card { key: "OPS-9".into(), id: "101".into() }, None)));
+}
+
+#[test]
+fn a_right_click_on_the_open_cards_row_after_its_key_passed_on_looks_for_the_row_s_issue() {
+    use crate::state::{Menu, Target};
+    let mut rt = demo();
+    let a = opened_as(&mut rt, "101").card;
+    let mut b = moved(detail(&rt, TOP), TOP, 60_000);
+    b.card.id = "202".into();
+    deliver(&mut rt, from_jira(b));
+    assert_eq!(rt.state.selected.as_deref(), Some(TOP), "the key stays open, another issue under it");
+    rt.state.open_context(Target::Card { key: TOP.into(), id: "101".into() }, None, &mut Tx::default());
+    assert_eq!(rt.state.menu, None);
+    deliver(&mut rt, answer(TOP, moved(detail_of(a), "OPS-9", 120_000), false, Need::Show));
+    assert_eq!(rt.state.menu, Some(Menu::Context(Target::Card { key: "OPS-9".into(), id: "101".into() }, None)));
+}
+
+#[test]
+fn a_menu_opened_meanwhile_keeps_its_place_when_the_right_clicked_card_is_found() {
+    use crate::state::{Menu, Target};
+    let mut rt = demo();
+    let a = opened_as(&mut rt, "101").card;
+    let mut b = moved(detail(&rt, TOP), TOP, 60_000);
+    b.card.id = "202".into();
+    deliver(&mut rt, from_jira(b));
+    rt.state.selected = None;
+    rt.state.open_context(Target::Card { key: TOP.into(), id: "101".into() }, None, &mut Tx::default());
+    rt.state.open_context(Target::View("sprint".into()), None, &mut Tx::default());
+    rt.frame(TICK);
+    deliver(&mut rt, answer(TOP, moved(detail_of(a), "OPS-9", 120_000), false, Need::Show));
+    assert_eq!(rt.state.selected.as_deref(), Some("OPS-9"));
+    assert_eq!(rt.state.menu, Some(Menu::Context(Target::View("sprint".into()), None)), "the menu opened since stays, no card menu over it");
+}
+
+#[test]
+fn a_right_click_on_the_board_after_the_open_cards_key_passed_on_looks_for_the_card_s_issue() {
+    use crate::state::{Menu, Target};
+    let mut rt = demo();
+    let a = opened_as(&mut rt, "101").card;
+    typed(&mut rt, "v");
+    assert!(rt.state.on_board());
+    let mut b = moved(detail(&rt, TOP), TOP, 60_000);
+    b.card.id = "202".into();
+    deliver(&mut rt, from_jira(b));
+    rt.state.open_context(Target::Card { key: TOP.into(), id: "101".into() }, None, &mut Tx::default());
+    assert_eq!(rt.state.menu, None);
+    deliver(&mut rt, answer(TOP, moved(detail_of(a), "OPS-9", 120_000), false, Need::Show));
+    assert_eq!(rt.state.menu, Some(Menu::Context(Target::Card { key: "OPS-9".into(), id: "101".into() }, None)));
+}
+
+#[test]
+fn a_bulk_menu_open_meanwhile_stays_while_its_cards_stay_marked() {
+    use crate::state::{Menu, Target};
+    let mut rt = demo();
+    let a = opened_as(&mut rt, "101").card;
+    let mut b = moved(detail(&rt, TOP), TOP, 60_000);
+    b.card.id = "202".into();
+    deliver(&mut rt, from_jira(b));
+    rt.state.selected = None;
+    rt.state.open_context(Target::Card { key: TOP.into(), id: "101".into() }, None, &mut Tx::default());
+    let others: Vec<String> = rt.state.visible_keys().into_iter().filter(|k| k != TOP).take(2).collect();
+    others.iter().for_each(|k| rt.state.toggle_mark(k));
+    rt.state.open_bulk_menu(Menu::BulkStatus);
+    rt.frame(TICK);
+    deliver(&mut rt, answer(TOP, moved(detail_of(a), "OPS-9", 120_000), false, Need::Show));
+    assert_eq!(rt.state.selected.as_deref(), Some("OPS-9"));
+    assert!(rt.state.bulk_on());
+    assert_eq!(rt.state.menu, Some(Menu::BulkStatus));
+}

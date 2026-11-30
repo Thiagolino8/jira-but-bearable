@@ -8,7 +8,7 @@ use rune_kit::{ControlSize, IconButton, IconButtonVariant, Loader, Menu, MenuIte
 use super::{list, pending};
 use crate::filters::{Dim, Key};
 use crate::kanban::{Col, Columns, Lane, Lanes, Layout};
-use crate::state::{App, BOARD_PAD, BoardCatalog, CardSync, Menu as Open, Sync};
+use crate::state::{App, BOARD_PAD, BoardCatalog, CardSync, Menu as Open, Sync, Target};
 use crate::theme::{self, Look};
 
 pub const COL_W: f32 = 280.0;
@@ -413,6 +413,7 @@ fn column(s: &App, lay: &Layout, c: &Col, l: &Look, body: impl FnOnce(El) -> El)
         _ => (k.c.layer_01, k.c.border_weak.alpha(0.0)),
     };
     let id = c.id.clone();
+    let menu_id = c.id.clone();
     let mark = theme::status_mark(l, c.category, 13.0);
     // Jira's limit counts the whole board; the count here is only this list's cards.
     let limit = c.max.map(|m| text(format!("{} · máx {m}", c.count)).font(l.mono(11.0)).color(k.c.text_faint).help(format!("Limite do board no Jira: {m} cards nesta coluna (a contagem é desta lista)")));
@@ -452,7 +453,7 @@ fn column(s: &App, lay: &Layout, c: &Col, l: &Look, body: impl FnOnce(El) -> El)
         .label(format!("{}, {} {}", c.title, c.count, if c.count == 1 { "card" } else { "cards" }))
         .help(if folded { c.title.clone() } else { String::new() })
         .animate_layout()
-        .child(head.key(format!("khead-{}", c.id)));
+        .child(head.key(format!("khead-{}", c.id)).on_secondary_press(move |s: &mut App, at, tx| s.open_context(Target::Column(menu_id.clone()), Some(at), tx)));
     body(frame)
 }
 
@@ -572,6 +573,7 @@ fn card(c: &Card, col_id: &str, selected: bool, sync: CardSync, compact: bool, l
     let k = &l.k;
     let key = c.key.clone();
     let drag_key = c.key.clone();
+    let target = Target::Card { key: c.key.clone(), id: c.id.clone() };
     let held = (c.id.clone(), c.status.id.clone());
     let from = col_id.to_owned();
     face(c, selected, sync, compact, l)
@@ -591,6 +593,7 @@ fn card(c: &Card, col_id: &str, selected: bool, sync: CardSync, compact: bool, l
         .transition(Transition::offset(0.0, 8.0).combined(Transition::opacity()))
         .on_press_tx(move |s: &mut App, tx| s.open_board_detail(&key, tx))
         .on_drag(move |s: &mut App, d, tx| s.board_drag(&drag_key, &held, &from, d, tx))
+        .on_secondary_press(move |s: &mut App, at, tx| s.open_context(target.clone(), Some(at), tx))
 }
 
 fn empty(s: &App, l: &Look) -> El {

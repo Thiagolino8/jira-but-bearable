@@ -3,6 +3,7 @@
 
 mod board;
 mod capture;
+mod context;
 mod detail;
 mod list;
 mod overlays;
@@ -13,7 +14,7 @@ use rune::{Cx, El, col, row, text};
 use rune_kit::shell::{PaneMotion, SidebarRow, SidebarSection, SidebarToggle, SplitView, TOOLBAR_HEIGHT, Toolbar, Sidebar};
 use rune_kit::{ControlSize, Keybind};
 
-use crate::state::{App, ThemeMode, ViewKind};
+use crate::state::{App, Target, ThemeMode, ViewKind};
 use crate::theme::{self, Look};
 
 /// The open card's panel beside the board, at its narrowest and widest.
@@ -151,6 +152,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     // The form's fields scroll within what the window has room for (as last laid out).
     let room = cx.layout_size("panes").map_or(840.0, |[_, h]| h);
     capture::view(s, l, room, &mut layer);
+    context::menu(s, l, cx, &mut layer);
     overlays::palette(s, l, &mut layer);
     overlays::toast(s, l, &mut layer);
     // Keys already on their way when an event closed a menu act as nothing, before Rune's own
@@ -174,7 +176,8 @@ fn sidebar(s: &App, l: &Look) -> El {
                 .children(loading.then(|| rune_kit::Loader::new().size(12.0).build(k).key(format!("nav-loading-{id}")).a11y_hidden()))
                 .children(shortcut.then(|| Keybind::new(&[(index + 1).to_string()]).build(k).key(format!("list-shortcut-{id}")))));
         }
-        r.build(k).key(format!("nav-{id}"))
+        let target = id.to_owned();
+        r.build(k).key(format!("nav-{id}")).on_secondary_press(move |s: &mut App, at, tx| s.open_context(Target::View(target.clone()), Some(at), tx))
     };
     let count = |id: &str| s.lists.get(id).map(|l| l.cards.len());
     let icon_for = |id: &str| -> &'static rune::Icon {

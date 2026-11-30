@@ -202,6 +202,11 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if typing || s.menu.is_some() || s.help || s.capture_open() || ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
         return false;
     }
+    // With focus somewhere, Rune takes the key to that element's own menu.
+    if tx.focused().is_none() && (ev.key == Key::ContextMenu || (ev.key == Key::Function(10) && ev.mods.shift)) {
+        s.open_card_context(tx);
+        return true;
+    }
     // "Pode esperar" opens and closes with Tab until something has focus (Shift Tab moves it).
     if ev.key == Key::Tab && !ev.mods.shift && tx.focused().is_none() && s.rows.iter().any(|r| matches!(r, state::Row::Band(jbb_core::inbox::Band::Later, _))) {
         s.toggle_later();
@@ -387,6 +392,13 @@ pub fn scene_menu(s: &mut App) {
     let col = |name: &str| jbb_core::board::Column { name: name.into(), statuses: vec![name.into()], max: None };
     let board = jbb_core::board::Board { id: 1, name: "Pagamentos".into(), columns: vec![col("A fazer"), col("Em desenvolvimento"), col("Em revisão"), col("Homologação"), col("Concluído")], ..Default::default() };
     s.boards.insert(demo::TOP.into(), vec![board]);
+}
+
+/// The open card's context menu, as a right-click on its row opens it.
+pub fn scene_context(s: &mut App) {
+    scene_demo(s);
+    let target = state::Target::Card { key: demo::TOP.into(), id: String::new() };
+    s.open_context(target, Some(rune::PointerPress { x: 260.0, y: 190.0 }), &mut Tx::default());
 }
 
 pub fn scene_filter(s: &mut App) {

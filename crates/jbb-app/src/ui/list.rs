@@ -11,7 +11,7 @@ use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant
 
 use super::pending;
 use crate::filters::{self, Dim};
-use crate::state::{App, CardSync, Menu as Open, Row, cards};
+use crate::state::{App, CardSync, Menu as Open, Row, Target, cards};
 use crate::theme::{self, Look};
 
 pub const WIDTH: f32 = 392.0;
@@ -407,6 +407,7 @@ fn reason_chip(l: &Look, t: &str) -> El {
 pub fn card_row(c: &Card, selected: bool, marked: bool, me: Option<&str>, why: &[String], tall: bool, sync: CardSync, l: &Look) -> El {
     let k = &l.k;
     let key = c.key.clone();
+    let target = Target::Card { key: c.key.clone(), id: c.id.clone() };
     let summary = text(c.summary.clone()).font(k.ty.ui_medium).color(if c.status.category == jbb_core::Category::Done { k.c.text_muted } else { k.c.text_base }).truncate().shrink().min_w(0.0);
     let mut meta = row()
         .w_full()
@@ -472,6 +473,7 @@ pub fn card_row(c: &Card, selected: bool, marked: bool, me: Option<&str>, why: &
         })
         .busy(sync != CardSync::default())
         .on_press_tx(move |s: &mut App, tx| s.click_row(&key, tx))
+        .on_secondary_press(move |s: &mut App, at, tx| s.open_context(target.clone(), Some(at), tx))
         .child(bar)
         .child(el().pt(13.0).self_start().child(match sync.status {
             // The ring turns while the new status is on its way.
