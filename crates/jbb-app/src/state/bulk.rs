@@ -117,6 +117,24 @@ impl App {
         self.close_bulk_menu_if_empty();
     }
 
+    /// Whether `key` is marked as the issue `id` (empty: not known, any).
+    pub fn marked_as(&self, key: &str, id: &str) -> bool {
+        self.bulk.marked.get(key).is_some_and(|m| id.is_empty() || m == id)
+    }
+
+    /// Whether `key` is a row of the list showing the issue `id` (empty: not known, any): what
+    /// a mark of it would take.
+    pub fn can_mark(&self, key: &str, id: &str) -> bool {
+        self.visible_keys().iter().any(|k| k == key) && (id.is_empty() || self.row_id(key) == id)
+    }
+
+    /// Unmarks `key`, if marked.
+    pub fn unmark(&mut self, key: &str) {
+        if self.bulk.marked.remove(key).is_some() {
+            self.close_bulk_menu_if_empty();
+        }
+    }
+
     /// `x`: marks or unmarks the open card and goes to the next, so a run of `x` marks a run of cards.
     pub fn mark_and_step(&mut self, tx: &mut Tx) {
         let Some(key) = self.selected.clone().filter(|k| self.visible_keys().contains(k)) else { return };

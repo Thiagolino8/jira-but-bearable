@@ -4,6 +4,7 @@
 mod board;
 mod bulk;
 mod capture;
+mod context;
 mod identity;
 mod inbox;
 mod nav;

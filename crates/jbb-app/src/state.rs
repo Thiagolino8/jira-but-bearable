@@ -8,7 +8,7 @@ use std::sync::Arc;
 use jbb_core::board::Board;
 use jbb_core::model::{Card, Category, Detail, Filter, Status, Transition, User, looks_like_key};
 use jbb_core::{Config, time, views};
-use rune::{TextEdit, Tx};
+use rune::{PointerPress, TextEdit, Tx};
 use rune_kit::shell::PaneState;
 
 use jbb_core::ipc::Message;
@@ -189,7 +189,7 @@ pub enum ThemeMode {
     SnapshotLight,
 }
 
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 pub enum Menu {
     Status,
     Assignee,
@@ -205,6 +205,32 @@ pub enum Menu {
     /// Where to move the marked cards (see `bulk`).
     BulkStatus,
     BulkAssignee,
+    /// What a right-click (or the Menu key, Shift F10) landed on, and where: its menu (see
+    /// `ui::context`). No point: the keys opened the open card's, under it.
+    Context(Target, Option<PointerPress>),
+}
+
+/// What a context menu acts on.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Target {
+    /// A card of the list or the board, by key and the issue id its row has (empty: not known):
+    /// selected as its menu opens (see [`App::open_context`]).
+    Card { key: String, id: String },
+    /// A list of the sidebar, by view id.
+    View(String),
+    /// A column of the board, by id.
+    Column(String),
+    /// A card the open one names (a child, a link), by key and issue id (empty: not known).
+    Related { key: String, id: String },
+    /// A pull request of the open card, by URL.
+    Pr(String),
+    /// A comment of the open card, by the id Jira gave it (one sent from here too, until a
+    /// reading has it).
+    Comment(String),
+    /// A comment sent from here Jira gave no id: by its text.
+    Sent(String),
+    /// An attachment of the open card, by URL.
+    File(String),
 }
 
 pub struct Toast {
@@ -346,6 +372,11 @@ pub struct Posted {
 }
 
 impl Posted {
+    /// The id Jira gave it.
+    pub fn id(&self) -> &str {
+        &self.made.id
+    }
+
     /// Whether it was posted on the issue of `card`.
     fn on(&self, card: &Card) -> bool {
         match self.slot.strip_prefix('#') {
@@ -509,6 +540,8 @@ pub struct App {
     /// A row clicked whose key passed on to another issue: the key and the row's issue, asked of
     /// Jira by id and selected under the key it has now when the answer comes (see `select`).
     reopening: Option<(String, String)>,
+    /// The card of `reopening` was right-clicked: its menu opens once it's selected.
+    reopen_menu: bool,
     pub palette: Option<Palette>,
     pub help: bool,
     pub shortcuts_held: bool,
@@ -681,6 +714,7 @@ impl App {
             awaited: HashSet::new(),
             identified: Vec::new(),
             reopening: None,
+            reopen_menu: false,
             palette: None,
             help: false,
             shortcuts_held: false,
@@ -1189,10 +1223,12 @@ impl App {
         // say) nothing is selected under the key, so nothing done here reaches the other issue.
         if let Some(row) = self.meant(key).filter(|m| self.card(key).is_some_and(|c| !c.same_issue(m))).cloned() {
             self.reopening = Some((key.to_owned(), row.id.clone()));
+            self.reopen_menu = false;
             self.send_detail(key.to_owned(), row.id, Need::Show);
             return;
         }
         self.reopening = None; // another card chosen since: a late answer selects nothing
+        self.reopen_menu = false;
         if self.selected.as_deref() != Some(key) {
             // The card's menus go with it; the list's filter stays open.
             self.menu = self.menu.take().filter(|m| *m == Menu::Filter);
@@ -1412,6 +1448,58 @@ impl App {
             }
             m => self.menu = Some(m),
         }
+    }
+
+    /// Opens the context menu of `t` at `at`. A card not open is opened first, so what its menu
+    /// does acts on it, unless it's one of the cards marked: its menu acts on all of them.
+    pub fn open_context(&mut self, t: Target, at: Option<PointerPress>, tx: &mut Tx) {
+        if self.drops_keys(self.now) {
+            return;
+        }
+        self.reopen_menu = false; // this menu takes the place of one still waiting
+        if let Target::Card { key, id } = &t
+            && !self.context_holds(key, id)
+            && !(self.bulk_on() && self.marked_as(key, id))
+        {
+            // The same key over another issue: `select` looks for the one clicked.
+            if self.on_board() && self.selected.as_deref() != Some(key.as_str()) {
+                self.board_select(key, false, tx);
+            } else {
+                self.select(key, false, tx);
+            }
+            // The key passed on to another issue: the row's is looked for (see `select`), its
+            // menu opening once it's found.
+            if !self.context_holds(key, id) {
+                self.reopen_menu = self.reopening.as_ref().is_some_and(|(k, _)| k == key);
+                return;
+            }
+        }
+        self.menu = Some(Menu::Context(t, at));
+    }
+
+    /// Whether menu `m` still stands after another card got selected under it: not one of the
+    /// card's, and what it acts on (the cards marked) still there.
+    fn menu_stays(&self, m: &Menu) -> bool {
+        match m {
+            Menu::Status | Menu::Assignee | Menu::ChildActions { .. } | Menu::Snooze => false,
+            Menu::BulkStatus | Menu::BulkAssignee => self.bulk_on(),
+            Menu::Context(Target::Card { key, id }, _) => self.bulk_on() && self.marked_as(key, id),
+            Menu::Context(t, _) => matches!(t, Target::View(_) | Target::Column(_)),
+            Menu::Filter | Menu::BoardPicker | Menu::BoardColumns | Menu::BoardLanes | Menu::BoardAuto => true,
+        }
+    }
+
+    /// Whether the open card is still the issue a context menu on `key` (`id`: the issue its
+    /// row had, empty if not known) was opened for: none of its actions reach another.
+    pub fn context_holds(&self, key: &str, id: &str) -> bool {
+        self.selected.as_deref() == Some(key) && self.card(key).is_none_or(|c| id.is_empty() || c.id == id)
+    }
+
+    /// The Menu key (or Shift F10) nothing focused took: the open card's menu, under it.
+    pub fn open_card_context(&mut self, tx: &mut Tx) {
+        let Some(key) = self.selected.clone() else { return };
+        let id = self.card(&key).map(|c| c.id.clone()).unwrap_or_default();
+        self.open_context(Target::Card { key, id }, None, tx);
     }
 
     pub fn open_status_menu(&mut self) {
@@ -2464,6 +2552,10 @@ impl App {
 
     /// Handles everything the engine has said since the last frame. True when the view changed.
     pub fn absorb(&mut self, tx: &mut Tx) -> bool {
+        // A menu up since a right-click waits on its card: that card opens without its menu.
+        if self.menu.is_some() {
+            self.reopen_menu = false;
+        }
         let events = self.engine.drain();
         if events.is_empty() {
             return false;
@@ -2767,10 +2859,21 @@ impl App {
                         }
                         if let Some(issue) = reopened {
                             self.reopening = None;
+                            // Unless another menu came up since.
+                            let menu = std::mem::take(&mut self.reopen_menu) && self.menu.is_none();
                             // Selected only where the window now shows that issue: never back into
                             // the other one's place.
                             if self.card(&now_key).is_some_and(|c| c.same_issue(&issue)) {
+                                // A menu of something else open meanwhile stays (the card's go with it).
+                                let other = self.menu.take();
                                 self.select(&now_key, true, tx);
+                                if self.menu.is_none() {
+                                    self.menu = other.filter(|m| self.menu_stays(m));
+                                }
+                                // Its right-click's menu, under it now (the row may have moved).
+                                if menu && self.selected.as_deref() == Some(now_key.as_str()) {
+                                    self.menu = Some(Menu::Context(Target::Card { key: now_key.clone(), id: issue.id.clone() }, None));
+                                }
                             } else {
                                 self.toast(format!("Não deu para abrir o card que estava em {key}."), true);
                             }
@@ -2801,6 +2904,7 @@ impl App {
                         }
                         if self.reopening.as_ref().is_some_and(|(k, _)| *k == key) {
                             self.reopening = None;
+                            self.reopen_menu = false;
                             self.toast(format!("Não deu para abrir o card que estava em {key}: {e}"), true);
                         }
                         self.detail_error.insert(key, e);

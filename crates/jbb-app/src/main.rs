@@ -75,6 +75,7 @@ fn main() {
             ("palette", shell::scene_palette),
             ("menu", shell::scene_menu),
             ("bulk", shell::scene_bulk),
+            ("context", shell::scene_context),
             ("help", shell::scene_help),
             ("capture", shell::scene_capture),
             ("filter", shell::scene_filter),

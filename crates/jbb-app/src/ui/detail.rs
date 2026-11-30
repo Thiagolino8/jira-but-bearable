@@ -9,7 +9,7 @@ use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant
 use jbb_core::inbox::{Snooze, TriageState};
 
 use super::pending;
-use crate::state::{App, Menu as Open, Sync};
+use crate::state::{App, Menu as Open, Posted, Sync, Target};
 use crate::theme::{self, Look};
 
 const MEASURE: f32 = 720.0;
@@ -151,7 +151,17 @@ fn head(s: &App, c: &Card, d: Option<&Detail>, l: &Look, layer: &mut Vec<El>) ->
     let web = IconButton::new(&theme::EXTERNAL).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Small).help("Abrir no Jira (O)").on_press_tx(|s: &mut App, tx: &mut Tx| s.open_in_browser(tx)).build(k).key("open-web");
     // Shown from what's here while Jira is read again for what's changed since.
     let rereading = (d.is_some() && s.rereading(&c.key)).then(|| pending::note(l, "detail-rereading", "atualizando"));
-    crumbs = crumbs.child(text("/").font(k.ty.small).color(k.c.text_faint)).child(text(c.key.clone()).font(l.mono(11.0)).color(k.c.text_muted)).child(el().grow(1.0)).children(rereading).child(copy).child(link).child(web);
+    let target = Target::Card { key: c.key.clone(), id: c.id.clone() };
+    crumbs = crumbs
+        .key("crumbs")
+        .child(text("/").font(k.ty.small).color(k.c.text_faint))
+        .child(text(c.key.clone()).font(l.mono(11.0)).color(k.c.text_muted))
+        .child(el().grow(1.0))
+        .children(rereading)
+        .child(copy)
+        .child(link)
+        .child(web)
+        .on_secondary_press(move |s: &mut App, at, tx| s.open_context(target.clone(), Some(at), tx));
 
     let mut title_font = k.ty.body_medium;
     title_font.size = 22.0;
@@ -387,6 +397,7 @@ fn issue_in(url: &str) -> Option<&str> {
 fn mini((key, id): (&str, &str), summary: &str, (category, status): (Category, Option<&str>), relation: Option<&str>, assignee: Option<&User>, l: &Look) -> El {
     let k = &l.k;
     let (open, open_id) = (key.to_owned(), id.to_owned());
+    let menu = Target::Related { key: key.to_owned(), id: id.to_owned() };
     let mut said = relation.map_or(String::new(), |r| format!("{r} "));
     said.push_str(&format!("{key}: {summary}"));
     for part in [status, assignee.map(|u| u.name.as_str())].into_iter().flatten() {
@@ -408,6 +419,7 @@ fn mini((key, id): (&str, &str), summary: &str, (category, status): (Category, O
         .role("link")
         .label(said)
         .on_press_tx(move |s: &mut App, tx| s.open_issue(&open, &open_id, tx))
+        .on_secondary_press(move |s: &mut App, at, tx| s.open_context(menu.clone(), Some(at), tx))
         .child(theme::status_mark(l, category, 13.0));
     if let Some(rel) = relation {
         r = r.child(text(rel.to_owned()).font(k.ty.small).color(k.c.text_faint).max_w(140.0).truncate());
@@ -504,6 +516,8 @@ fn reading(s: &App, d: &Detail, l: &'static Look, layer: &mut Vec<El>) -> El {
         let rows = children.into_iter().zip(&d.children).map(|(x, original)| {
             let link = mini((&x.key, &x.id), &x.summary, (x.status.category, Some(&x.status.name)), None, x.assignee.as_ref(), l);
             if epic {
+                let (key, issue) = (x.key.clone(), original.id.clone());
+                let link = link.on_secondary_press(move |s: &mut App, _, _| s.open_child_actions(&key, &issue));
                 row().key(format!("epic-child-{}", x.key)).w_full().center_y().gap(4.0).child(link.grow(1.0).shrink().min_w(0.0)).child(child_actions(s, x, &original.id, l, layer))
             } else {
                 link
@@ -524,8 +538,14 @@ fn reading(s: &App, d: &Detail, l: &'static Look, layer: &mut Vec<El>) -> El {
     if !d.attachments.is_empty() {
         page = page.child(section(l, "sec-files", "Anexos", Some(d.attachments.len())));
         let files = d.attachments.iter().enumerate().map(|(i, a)| {
+            let url = a.url.clone();
             row()
                 .key(format!("file-{i}"))
+                .on_secondary_press(move |s: &mut App, at, tx| s.open_context(Target::File(url.clone()), Some(at), tx))
+                .focusable(true)
+                .focus_ring(2.0, 1.0, k.c.border_focus)
+                .role("group")
+                .label(format!("Anexo {}, {}", a.name, size_label(a.size)))
                 .h(28.0)
                 .px(8.0)
                 .gap(8.0)
@@ -543,6 +563,7 @@ fn reading(s: &App, d: &Detail, l: &'static Look, layer: &mut Vec<El>) -> El {
         let who = cm.author.as_ref();
         let name = who.map_or("Alguém".to_owned(), |u| u.name.clone());
         let av = who.map_or_else(|| theme::nobody(l, 26.0), |u| theme::avatar(l, &u.account_id, &u.name, 26.0));
+        let id = cm.id.clone();
         let when = text(format!("{}{}", time::relative(cm.created(), time::now()), if cm.edited { " · editado" } else { "" })).font(k.ty.small).color(k.c.text_faint);
         page = page.child(
             row()
@@ -557,7 +578,7 @@ fn reading(s: &App, d: &Detail, l: &'static Look, layer: &mut Vec<El>) -> El {
                         .shrink()
                         .min_w(0.0)
                         .gap(4.0)
-                        .child(row().gap(8.0).center_y().child(text(name).font(k.ty.small_medium).color(k.c.text_base)).child(when))
+                        .child(comment_head(l, name, when, Target::Comment(id)))
                         .child(markdown(&format!("comment-{}", cm.id), &cm.body, l)),
                 ),
         );
@@ -571,7 +592,7 @@ fn reading(s: &App, d: &Detail, l: &'static Look, layer: &mut Vec<El>) -> El {
     }
     // Comments Jira took, until the card read again brings them in their place above.
     for (i, p) in s.posted_on(c).enumerate() {
-        page = page.child(posted(s, &c.key, i, &p.body, l));
+        page = page.child(posted(s, &c.key, i, p, l));
     }
     page.child(composer(s, l))
 }
@@ -658,8 +679,10 @@ fn pr_row(pr: &jbb_core::github::Pr, l: &Look) -> El {
         said.push_str(&format!(", {part}"));
     }
     let url = pr.url.clone();
+    let menu_url = pr.url.clone();
     row()
         .key(format!("pr-{}", pr.number))
+        .on_secondary_press(move |s: &mut App, at, tx| s.open_context(Target::Pr(menu_url.clone()), Some(at), tx))
         .w_full()
         .h(34.0)
         .px(8.0)
@@ -693,7 +716,7 @@ fn size_label(b: u64) -> String {
 
 /// A comment Jira took (the `i`th sent to `key`), as it'll show once the card is read again:
 /// by me, just now, a little faint with a faint loader by its time while the card is.
-fn posted(s: &App, key: &str, i: usize, body: &str, l: &Look) -> El {
+fn posted(s: &App, key: &str, i: usize, p: &Posted, l: &Look) -> El {
     let checking = s.rereading(key);
     let k = &l.k;
     let (name, av) = match &s.me {
@@ -712,7 +735,24 @@ fn posted(s: &App, key: &str, i: usize, body: &str, l: &Look) -> El {
         .busy(checking)
         .transition(rune::Transition::offset(0.0, 6.0).combined(rune::Transition::opacity()))
         .child(el().self_start().child(av))
-        .child(col().grow(1.0).shrink().min_w(0.0).gap(4.0).child(row().gap(8.0).center_y().child(text(name).font(k.ty.small_medium).color(k.c.text_base)).child(when)).child(markdown(&format!("posted-{key}-{i}"), body, l)))
+        .child(col().grow(1.0).shrink().min_w(0.0).gap(4.0).child(comment_head(l, name, when, if p.id().is_empty() { Target::Sent(p.body.clone()) } else { Target::Comment(p.id().to_owned()) })).child(markdown(&format!("posted-{key}-{i}"), &p.body, l)))
+}
+
+/// A comment's author and time: where its menu opens (its body keeps the menus of its
+/// selection and links), focusable so the Menu key reaches it.
+fn comment_head(l: &Look, name: String, when: El, target: Target) -> El {
+    let k = &l.k;
+    let said = format!("Comentário de {name}");
+    row()
+        .gap(8.0)
+        .center_y()
+        .focusable(true)
+        .focus_ring(2.0, 1.0, k.c.border_focus)
+        .role("group")
+        .label(said)
+        .on_secondary_press(move |s: &mut App, at, tx| s.open_context(target.clone(), Some(at), tx))
+        .child(text(name).font(k.ty.small_medium).color(k.c.text_base))
+        .child(when)
 }
 
 fn composer(s: &App, l: &'static Look) -> El {
