@@ -1,7 +1,8 @@
 //! A one-line protocol to the running app over a Unix socket, so `jbb PROD-123` from a terminal
 //! and the MCP server's `jbb_open` tool can bring a card up in the window that's already open.
 //!
-//! Messages are single lines: `open <KEY>`, `search <text>`, `focus`. The app answers `ok` when it
+//! Messages are single lines: `open <KEY>`, `search <text>`, `focus`, `themes` (read the themes
+//! again). The app answers `ok` when it
 //! took the message. The socket lives in a folder only its owner can enter and is itself 0600,
 //! so other users of the machine can't send anything.
 
@@ -62,6 +63,8 @@ pub enum Message {
     Open(String),
     Search(String),
     Focus,
+    /// The themes or the choice among them changed on disk (the MCP server saved them).
+    Themes,
 }
 
 impl Message {
@@ -76,6 +79,7 @@ impl Message {
             }
             "search" => Some(Self::Search(arg.to_owned())),
             "focus" => Some(Self::Focus),
+            "themes" => Some(Self::Themes),
             _ => None,
         }
     }
@@ -85,6 +89,7 @@ impl Message {
             Self::Open(k) => format!("open {k}\n"),
             Self::Search(q) => format!("search {}\n", q.replace(['\n', '\r'], " ")),
             Self::Focus => "focus\n".into(),
+            Self::Themes => "themes\n".into(),
         }
     }
 }

@@ -288,6 +288,10 @@ pub enum Cmd {
     LoadBoardPrefs,
     /// Makes a change to them on disk.
     SaveBoardPrefs(crate::kanban::Edit),
+    /// Reads the themes and the choice among them (`jbb_core::themes::load`), for change `seq`.
+    LoadThemes { seq: u64 },
+    /// Makes a change to them on disk (change `seq`), then reads them again.
+    WriteThemes { seq: u64, change: jbb_core::themes::Change },
 }
 
 /// Why a detail is fetched.
@@ -396,6 +400,11 @@ pub enum Ev {
     BoardPrefs(Result<crate::kanban::Prefs, String>),
     /// The board's preferences couldn't be written: they hold in this window only.
     BoardPrefsNotSaved,
+    /// A [`Cmd::LoadThemes`] read them.
+    Themes { seq: u64, catalog: jbb_core::themes::Catalog },
+    /// A [`Cmd::WriteThemes`] failed: why, and the theme it wrote before failing (see
+    /// `jbb_core::themes::Failed`).
+    ThemesNotSaved { seq: u64, why: String, saved: Option<String> },
     /// Another process (the CLI, the MCP server) asked the window for something.
     External(jbb_core::ipc::Message),
 }
@@ -434,6 +443,7 @@ struct Queues {
     disk_failed: usize,
     /// Board preferences not saved (see [`Lost::board`]).
     board_failed: usize,
+    themes_failed: usize,
     /// Openings that couldn't be recorded, since the start.
     visits_lost: usize,
     /// Readings and triages of the inbox that couldn't be recorded, since the start.
@@ -533,6 +543,8 @@ pub struct Lost {
     pub marks: usize,
     /// Changes to the board's preferences not saved.
     pub board: usize,
+    /// Changes to the themes not saved.
+    pub themes: usize,
 }
 
 /// What a worker takes besides a session's job: the account's and the disk's own work.
@@ -694,7 +706,7 @@ impl Engine {
         match job.cmd {
             Cmd::Load | Cmd::SignIn(_) | Cmd::Forget => q.account.push_back(job.cmd),
             // Each edit in turn: one is a change, not the whole list, so none can stand for another.
-            Cmd::SaveFilters { .. } | Cmd::LoadFilters { .. } | Cmd::LoadBoardPrefs | Cmd::SaveBoardPrefs(_) => q.disk.push_back(job.cmd),
+            Cmd::SaveFilters { .. } | Cmd::LoadFilters { .. } | Cmd::LoadBoardPrefs | Cmd::SaveBoardPrefs(_) | Cmd::LoadThemes { .. } | Cmd::WriteThemes { .. } => q.disk.push_back(job.cmd),
             // Board discovery waits behind what was asked for now (the transitions themselves),
             // runs on one worker at a time, and a newer one replaces any still waiting: only the
             // open card's matters.
@@ -1057,7 +1069,7 @@ impl Engine {
         if !q.disk.is_empty() || !q.visits.is_empty() || q.disk_busy {
             return None;
         }
-        Some(Lost { filters: q.disk_failed, visits: q.visits_lost, marks: q.marks_lost, board: q.board_failed })
+        Some(Lost { filters: q.disk_failed, visits: q.visits_lost, marks: q.marks_lost, board: q.board_failed, themes: q.themes_failed })
     }
 
     /// Prefetching that hasn't started yet is dropped: the person moved on.
@@ -1407,6 +1419,29 @@ impl Engine {
                     if failed.is_some() {
                         self.emit(Ev::BoardPrefsNotSaved);
                     }
+                    continue;
+                }
+                Err(Own::Cmd(Cmd::LoadThemes { seq })) => {
+                    self.emit(Ev::Themes { seq, catalog: jbb_core::themes::load() });
+                    self.disk_done(false);
+                    continue;
+                }
+                Err(Own::Cmd(Cmd::WriteThemes { seq, change })) => {
+                    let done = jbb_core::themes::change(&change);
+                    if let Err(e) = &done {
+                        eprintln!("jbb: não deu para guardar o tema: {}", e.why);
+                        lock(&self.queues).themes_failed += 1;
+                    }
+                    // What is saved now, the change made or not, replaces what the window shows.
+                    let (catalog, failed) = match done {
+                        Ok((c, _)) => (c, None),
+                        Err(e) => (jbb_core::themes::load(), Some(e)),
+                    };
+                    self.disk_done(false);
+                    if let Some(e) = failed {
+                        self.emit(Ev::ThemesNotSaved { seq, why: e.why, saved: e.saved });
+                    }
+                    self.emit(Ev::Themes { seq, catalog });
                     continue;
                 }
                 Err(Own::Cmd(account)) => {
@@ -2090,7 +2125,7 @@ impl Engine {
                 }
                 self.emit_in(id, Ev::Jql { seq, cards });
             }
-            Cmd::Load | Cmd::SignIn(_) | Cmd::Forget | Cmd::SaveFilters { .. } | Cmd::LoadFilters { .. } | Cmd::Seen { .. } | Cmd::Identified { .. } | Cmd::KeepDevelopment { .. } | Cmd::MarkRead { .. } | Cmd::Triage { .. } | Cmd::Narrow { .. } | Cmd::LoadBoardPrefs | Cmd::SaveBoardPrefs(_) => unreachable!("account and disk commands never reach `run`"),
+            Cmd::Load | Cmd::SignIn(_) | Cmd::Forget | Cmd::SaveFilters { .. } | Cmd::LoadFilters { .. } | Cmd::Seen { .. } | Cmd::Identified { .. } | Cmd::KeepDevelopment { .. } | Cmd::MarkRead { .. } | Cmd::Triage { .. } | Cmd::Narrow { .. } | Cmd::LoadBoardPrefs | Cmd::SaveBoardPrefs(_) | Cmd::LoadThemes { .. } | Cmd::WriteThemes { .. } => unreachable!("account and disk commands never reach `run`"),
         }
     }
 }

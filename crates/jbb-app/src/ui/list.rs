@@ -2,6 +2,7 @@
 //! the viewport is.
 
 use std::borrow::Cow;
+use std::rc::Rc;
 
 use jbb_core::inbox::{Band, Signal};
 use jbb_core::model::Card;
@@ -20,7 +21,7 @@ const CARD_H: f32 = 62.0;
 const NOW_H: f32 = 88.0;
 const GROUP_H: f32 = 32.0;
 
-pub fn pane(s: &App, l: &'static Look, layer: &mut Vec<El>) -> El {
+pub fn pane(s: &App, l: &Rc<Look>, layer: &mut Vec<El>) -> El {
     let k = &l.k;
     let list = s.list();
     let view = s.view(&s.current);
@@ -111,7 +112,10 @@ pub fn pane(s: &App, l: &'static Look, layer: &mut Vec<El>) -> El {
                     .transition(Transition::opacity())
                     .pb(24.0)
                     .growth(GrowthSpec::default())
-                    .virtual_rows(s.rows.len(), CARD_H, row_key, move |s: &App, i| build_row(s, i, l))
+                    .virtual_rows(s.rows.len(), CARD_H, row_key, {
+                        let l = Rc::clone(l);
+                        move |s: &App, i| build_row(s, i, &l)
+                    })
                     .virtual_rows_version(s.rows_version),
             )
             .scroll_bar(k)
@@ -353,7 +357,7 @@ fn build_row(s: &App, i: usize, l: &Look) -> El {
             let me = s.me.as_ref().map(|u| u.account_id.as_str());
             let (why, tall) = reasons(s, card);
             let sync = s.card_sync(&card.key);
-            memo(&card.key, (card, selected, marked, l.dark, me, &why, tall, sync), || card_row(card, selected, marked, me, &why, tall, sync, l))
+            memo(&card.key, (card, selected, marked, l.stamp, me, &why, tall, sync), || card_row(card, selected, marked, me, &why, tall, sync, l))
         }
         None => el(),
     }
@@ -420,7 +424,7 @@ pub fn ago(at: i64) -> String {
 
 fn reason_chip(l: &Look, t: &str) -> El {
     let k = &l.k;
-    row().h(20.0).px(7.0).center_y().radius(k.radius.md).fill(l.accent.alpha(0.12)).child(text(t.to_owned()).font(k.ty.small_medium).color(l.accent).truncate().max_w(220.0))
+    row().h(20.0).px(7.0).center_y().radius(k.radius.md).fill(l.tint(0.12)).child(text(t.to_owned()).font(k.ty.small_medium).color(l.accent).truncate().max_w(220.0))
 }
 
 /// `me`: the signed-in account, whose avatar would only repeat on every row of "Meu trabalho".
@@ -466,7 +470,7 @@ pub fn card_row(c: &Card, selected: bool, marked: bool, me: Option<&str>, why: &
     let bar = el().absolute(0.0, 10.0).w(2.5).h(h - 20.0).radius(1.25).fill(if selected { l.accent } else { l.accent.alpha(0.0) });
     let fill = match (selected, marked) {
         (true, _) => k.c.layer_02,
-        (false, true) => l.accent.alpha(0.08),
+        (false, true) => l.tint(0.08),
         (false, false) => k.c.layer_02.alpha(0.0),
     };
     row()

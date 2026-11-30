@@ -17,6 +17,7 @@ pub mod settings;
 pub mod state_db;
 pub mod store;
 pub mod t3;
+pub mod themes;
 pub mod time;
 pub mod views;
 

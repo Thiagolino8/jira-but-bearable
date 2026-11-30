@@ -10,12 +10,13 @@ mod list;
 mod overlays;
 pub(crate) mod pending;
 mod signin;
+mod themes;
 
 use rune::{Cx, El, col, row, text};
 use rune_kit::shell::{PaneMotion, Sidebar, SidebarHeader, SidebarRow, SidebarToggle, SplitView, TOOLBAR_HEIGHT, Toolbar};
 use rune_kit::{ControlSize, Keybind, SegmentedControl};
 
-use crate::state::{ALL_WORK, App, MY_WORK, Target, ThemeMode, ViewKind};
+use crate::state::{ALL_WORK, App, MY_WORK, Target, ViewKind};
 use crate::theme::{self, Look};
 
 /// The open card's panel beside the board, at its narrowest and widest.
@@ -26,7 +27,7 @@ const BOARD_MIN_W: f32 = 400.0;
 const COMMAND: &str = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl" };
 
 fn show_shortcuts(s: &App) -> bool {
-    s.shortcuts_visible && !s.composer.focused && s.menu.is_none() && s.palette.is_none() && !s.help && !s.capture_open() && !s.fields_open() && s.board_choice.is_none()
+    s.shortcuts_visible && !s.composer.focused && s.menu.is_none() && s.palette.is_none() && !s.help && s.themes_screen.is_none() && !s.capture_open() && !s.fields_open() && s.board_choice.is_none()
 }
 
 fn hint(l: &Look, keys: &[&str], label: &str) -> El {
@@ -42,12 +43,9 @@ fn hints(l: &Look, shortcuts: &[(&[&str], &str)]) -> El {
 
 pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     s.drawing_offer.set(None); // set again below if the status menu offers a choice
-    let dark = match s.theme_mode {
-        ThemeMode::System => cx.system_dark(),
-        ThemeMode::InvertedSystem => !cx.system_dark(),
-        ThemeMode::SnapshotLight => false,
-    };
-    let l = theme::look(dark);
+    // Owned for the frame: the list's rows and the composer's button keep it past it.
+    let look = s.look(s.dark_now(cx.system_dark()));
+    let l = &*look;
     let k = &l.k;
     // The app draws the titlebar (`main`): the window's buttons over it take the theme's ink.
     cx.caption_color(k.c.text_base);
@@ -95,12 +93,12 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
                             .key("board-detail-close"),
                     ),
                 )
-                .child(detail::pane(s, l, &mut layer))
+                .child(detail::pane(s, &look, &mut layer))
         });
         let board = (!covered).then(|| board::pane(s, l, cx, &mut layer));
         row().key("panes").w_full().grow(1.0).min_h(0.0).children(board).children(side)
     } else {
-        row().key("panes").w_full().grow(1.0).min_h(0.0).child(list::pane(s, l, &mut layer)).child(detail::pane(s, l, &mut layer))
+        row().key("panes").w_full().grow(1.0).min_h(0.0).child(list::pane(s, &look, &mut layer)).child(detail::pane(s, &look, &mut layer))
     };
     let global = reveal.then(|| {
         hints(l, &[
@@ -149,6 +147,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         .reduced_motion(cx.is_reduced_motion())
         .build(k);
     overlays::help(s, l, &mut layer);
+    themes::view(s, l, cx.system_dark(), &mut layer);
     board::choice(s, l, &mut layer);
     // The form's fields scroll within what the window has room for (as last laid out).
     let room = cx.layout_size("panes").map_or(840.0, |[_, h]| h);
@@ -248,6 +247,15 @@ fn sidebar(s: &App, l: &Look) -> El {
                     .min_w(0.0)
                     .child(text(u.name.clone()).font(k.ty.small_medium).color(k.c.text_base).truncate())
                     .child(text(s.cfg.as_ref().map(|c| c.base_url().trim_start_matches("https://").to_owned()).unwrap_or_default()).font(k.ty.small).color(k.c.text_faint).truncate()),
+            )
+            .child(
+                rune_kit::IconButton::new(&theme::PALETTE)
+                    .variant(rune_kit::IconButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Small)
+                    .help("Temas")
+                    .on_press(|s: &mut App| s.open_themes())
+                    .build(k)
+                    .key("open-themes"),
             )
     });
     let section = |key: &'static str, title: &str, count: Option<usize>, rows: Vec<El>| {

@@ -21,6 +21,7 @@ O repositório tem três crates:
 - Ver qualquer lista como quadro (`v`), com as colunas do board do Jira (e seus limites de WIP), por status ou por categoria, e raias por pessoa, pai, prioridade ou tipo. Arrastar um card para outra coluna, ou `Shift L`/`Shift H`, faz a transição no Jira. Sem transição direta para uma coluna mais à direita do board do Jira, o card avança pelas colunas do caminho. Começar um card sem responsável (levá-lo para "em andamento" de outra categoria) o atribui a você, se ninguém o tiver assumido no Jira. As automações ficam no menu do raio e valem para todos os quadros, assim como os cards compactos; colunas, raias, colunas dobradas e o board escolhido ficam guardados por lista.
 - Agir em vários cards de uma vez na lista: marque com `x` (ou `Ctrl`/`Cmd` + clique, `Shift` + clique para um intervalo, `Shift X` para todos) e use a barra que aparece sob o título. Com cards marcados, `s`, `a`, `i`, `y`, `Shift Y` e `o` valem para todos eles: o menu de status mostra os destinos que cada card alcança, cada card segue pela própria transição, e um único aviso diz quantos foram e quais falharam.
 - Clicar com o botão direito (ou usar a tecla Menu ou `Shift F10`) num card da lista ou do quadro, numa lista da barra lateral, numa coluna do quadro ou, no card aberto, em filhos, vínculos, pull requests, anexos e comentários abre um menu com as ações do item. Num card marcado, o menu age sobre todos os marcados.
+- Escolher o tema. Além do Clássico, vêm os temas do T3 Code (T3 Code, T3 Chat, Grove, Ocean, Ember e Iris) e versões próprias de Dracula, Monokai, Tokyo Night e Ayu, todos adaptados ao app, com texto secundário e destaque legíveis e versão clara e escura. O modo claro e o escuro usam temas escolhidos à parte, então dá para combinar o claro de um com o escuro de outro. O modo segue o do sistema, e `t` inverte. A tela de temas abre pelo ícone de paleta no rodapé da barra lateral ou por "Tema — Escolher ou criar temas" no `Ctrl K`, e também cria, edita e exclui temas próprios.
 - Fazer tudo pelo teclado. `?` mostra todos os atalhos.
 
 | Tecla | Ação |
@@ -37,7 +38,7 @@ O repositório tem três crates:
 | `y` / `Shift Y` | Copiar chave / link |
 | `o` | Abrir no navegador |
 | `r` | Recarregar lista |
-| `t` | Alternar entre o tema do sistema e o inverso |
+| `t` | Alternar entre o modo do sistema e o inverso |
 | `v` | Lista ou quadro |
 | `h` `j` `k` `l` / setas | No quadro: andar entre colunas e cards |
 | `Shift H` / `Shift L` | No quadro: levar o card para a coluna ao lado |
@@ -155,6 +156,12 @@ Ferramentas expostas:
 | `jira_update_issue` | Edita título e descrição. A descrição é substituída inteira, e a ferramenta recusa a troca quando a descrição atual tem conteúdo que o Markdown não representa (menções, imagens, painéis, cores) ou uma estrutura que voltaria diferente, como uma tabela sem linha de cabeçalho |
 | `jira_create_issue` | Cria card |
 | `jbb_open` | Abre o card na janela do app. Com o app fechado, inicia o `jbb` que está na mesma pasta do `jbb-mcp` |
+| `jbb_themes` | Lista os temas, com as cores de cada modo, e qual tema cada modo usa |
+| `jbb_theme_save` | Cria um tema (`light`, `dark` ou os dois) ou, com `id`, substitui um criado. Por padrão, passa a usá-lo. O app aberto aplica na hora |
+| `jbb_theme_use` | Escolhe o tema do modo claro e o do escuro, e se o app inverte o modo do sistema |
+| `jbb_theme_delete` | Exclui um tema criado. Um modo que o usava volta ao Clássico |
+
+Os temas criados ficam em `~/.config/jira-but-bearable/themes/<id>.toml` e a escolha em `~/.config/jira-but-bearable/theme.json`. Cada modo de um tema tem `canvas`, `text` e `accent` em `#rrggbb`, e opcionalmente `sidebar`, `paper`, `muted` e `border`. `text`, `muted` e `accent` precisam de contraste mínimo de 4,5:1 sobre `canvas`, `sidebar` e `paper`, e `text` também quando selecionado (sobre o `accent` a 30%); as cores omitidas são derivadas já legíveis.
 
 ### T3 Code / Claude Code
 
@@ -189,4 +196,4 @@ Builds de debug renderizam cenas com dados fictícios sem precisar de conta no J
 cargo run -p jbb-app -- --snap /tmp/demo.png --scene demo --size 1320x840 --theme dark
 ```
 
-Cenas disponíveis: `demo`, `light`, `palette`, `menu`, `bulk`, `help` e `signin`.
+Cenas disponíveis: `demo`, `light`, `palette`, `menu`, `bulk`, `help`, `themes`, `theme-draft` e `signin`.
