@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::filters;
+use crate::state::{ALL_WORK, MY_WORK};
 
 #[test]
 fn j_and_k_walk_the_list_in_its_grouped_order() {
@@ -33,6 +34,62 @@ fn digit_zero_opens_no_view() {
     typed(&mut rt, "0");
     assert_eq!(rt.state.current, "mine");
     go_to(&mut rt, "sprint"); // a digit of a view opens it
+}
+
+#[test]
+fn my_work_switches_who_is_included_in_the_list_and_board() {
+    let mut rt = demo();
+    let pick_scope = |rt: &mut Runtime<App>, segment| {
+        let (x, y) = rt.find(&format!("work-scope/segment{segment}")).expect("work scope control");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(TICK);
+    };
+    let own = "PAG-1209";
+    let other = "PAG-1219";
+    let unassigned = "PAG-1232";
+    let visible = |rt: &Runtime<App>, key| rt.state.visible_keys().iter().any(|k| k == key);
+    assert_eq!(rt.state.current, MY_WORK);
+    assert!(!visible(&rt, other) && !visible(&rt, unassigned));
+    assert!(rt.state.list().unwrap().jql.contains("assignee = currentUser()"));
+    assert!(!rt.state.lists.contains_key(ALL_WORK));
+    typed(&mut rt, "j");
+    assert_eq!(rt.state.selected.as_deref(), Some(own));
+
+    pick_scope(&mut rt, 1);
+    assert_eq!(rt.state.current, ALL_WORK);
+    assert_eq!(rt.state.current_section(), MY_WORK);
+    assert_eq!(rt.state.selected.as_deref(), Some(own));
+    let list = rt.state.list().unwrap();
+    assert_eq!(list.jql, "project in (\"PAG\") AND statusCategory != Done ORDER BY updated DESC");
+    let req = list.req;
+    let cards = rt.state.lists["sprint"].cards.iter().filter(|c| [TOP, own, other, unassigned].contains(&c.key.as_str())).cloned().collect();
+    list_answer(&mut rt, ALL_WORK, req, cards);
+    assert!(visible(&rt, TOP) && visible(&rt, other) && visible(&rt, unassigned));
+    assert_eq!(rt.state.selected.as_deref(), Some(own));
+
+    typed(&mut rt, "v");
+    assert!(rt.state.on_board());
+    assert!(rt.find(&format!("bcard-{other}")).is_some());
+    assert!(rt.find(&format!("bcard-{unassigned}")).is_some());
+    pick_scope(&mut rt, 0);
+    assert_eq!(rt.state.current, MY_WORK);
+    assert!(rt.state.on_board());
+    assert!(!visible(&rt, other) && !visible(&rt, unassigned));
+
+    pick_scope(&mut rt, 1);
+    let req = rt.state.list().unwrap().req;
+    let mine = &rt.state.lists[MY_WORK];
+    let reply = Ev::List { id: MY_WORK.into(), jql: mine.jql.clone(), req: mine.req, cards: Ok(mine.cards.clone()), projects: Some((1, vec!["PAG".into(), "OPS".into()])) };
+    deliver(&mut rt, reply);
+    let list = rt.state.list().unwrap();
+    assert!(list.req > req);
+    assert_eq!(list.jql, "project in (\"PAG\", \"OPS\") AND statusCategory != Done ORDER BY updated DESC");
+    typed(&mut rt, "]");
+    assert_eq!(rt.state.current, "sprint");
+    assert!(rt.find("work-scope").is_none());
+    typed(&mut rt, "[");
+    assert_eq!(rt.state.current, MY_WORK);
 }
 
 #[test]
