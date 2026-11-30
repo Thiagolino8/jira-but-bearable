@@ -33,7 +33,7 @@ O repositório tem três crates:
 | `y` / `Shift Y` | Copiar chave / link |
 | `o` | Abrir no navegador |
 | `r` | Recarregar lista |
-| `t` | Tema claro/escuro |
+| `t` | Alternar entre o tema do sistema e o inverso |
 | `v` | Lista ou quadro |
 | `h` `j` `k` `l` / setas | No quadro: andar entre colunas e cards |
 | `Shift H` / `Shift L` | No quadro: levar o card para a coluna ao lado |

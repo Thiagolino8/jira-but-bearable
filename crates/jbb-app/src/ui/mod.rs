@@ -13,7 +13,7 @@ use rune::{Cx, El, col, row, text};
 use rune_kit::shell::{PaneMotion, SidebarRow, SidebarSection, SidebarToggle, SplitView, TOOLBAR_HEIGHT, Toolbar, Sidebar};
 use rune_kit::{ControlSize, Keybind};
 
-use crate::state::{App, ViewKind};
+use crate::state::{App, ThemeMode, ViewKind};
 use crate::theme::{self, Look};
 
 /// The open card's panel beside the board, at its narrowest and widest.
@@ -21,13 +21,14 @@ const BOARD_DETAIL_W: (f32, f32) = (320.0, 560.0);
 /// The least the board keeps beside that panel: its header's title, switch and tools.
 const BOARD_MIN_W: f32 = 400.0;
 
-pub fn dark(s: &App, cx: &Cx<App>) -> bool {
-    s.dark.unwrap_or_else(|| cx.system_dark())
-}
-
 pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     s.drawing_offer.set(None); // set again below if the status menu offers a choice
-    let l = theme::look(dark(s, cx));
+    let dark = match s.theme_mode {
+        ThemeMode::System => cx.system_dark(),
+        ThemeMode::InvertedSystem => !cx.system_dark(),
+        ThemeMode::SnapshotLight => false,
+    };
+    let l = theme::look(dark);
     let k = &l.k;
     // The app draws the titlebar (`main`): the window's buttons over it take the theme's ink.
     cx.caption_color(k.c.text_base);

@@ -7,7 +7,7 @@ use rune::{Key, KeyEvent, Tx};
 use crate::demo;
 use crate::engine::{Engine, Lost};
 use crate::{filters, kanban};
-use crate::state::{self, Action, App, Menu};
+use crate::state::{self, Action, App, Menu, ThemeMode};
 
 /// What a close that finds `lost` (every write lost since the start) warns of, past what `told`
 /// (the last such warning) already said; none when nothing new was lost.
@@ -232,7 +232,13 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         "o" => s.open_in_browser(tx),
         "r" => s.act(Action::Refresh, tx),
         "?" => s.act(Action::Help, tx),
-        "t" => s.act(Action::ToggleTheme, tx),
+        "t" => {
+            let action = match s.theme_mode {
+                ThemeMode::System => Action::InvertSystemTheme,
+                ThemeMode::InvertedSystem | ThemeMode::SnapshotLight => Action::UseSystemTheme,
+            };
+            s.act(action, tx);
+        }
         d if d.len() == 1 && d.as_bytes()[0].is_ascii_digit() && d != "0" => {
             let i = usize::from(d.as_bytes()[0] - b'1');
             if let Some(id) = s.views.get(i).map(|v| v.id.clone()) {
@@ -308,7 +314,7 @@ pub fn scene_inbox(s: &mut App) {
 
 pub fn scene_light(s: &mut App) {
     scene_demo(s);
-    s.dark = Some(false);
+    s.theme_mode = ThemeMode::SnapshotLight;
 }
 
 pub fn scene_palette(s: &mut App) {

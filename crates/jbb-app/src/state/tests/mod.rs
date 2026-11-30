@@ -51,6 +51,44 @@ pub fn demo() -> Runtime<App> {
     runtime(scene_demo)
 }
 
+#[test]
+fn theme_shortcut_and_palette_follow_or_invert_the_system() {
+    let mut rt = demo();
+    let assert_theme = |rt: &mut Runtime<App>, dark| {
+        // Inspect the rendered color after the theme transition.
+        advance(rt, 1.0);
+        let shell = rt.elements().into_iter().find(|el| el.key.as_deref() == Some("shell")).expect("app background");
+        assert_eq!(shell.fill, crate::theme::look(dark).k.c.bg_base);
+    };
+
+    assert_theme(&mut rt, true);
+    rt.set_system_dark(false);
+    advance(&mut rt, TICK);
+    assert_theme(&mut rt, false);
+
+    typed(&mut rt, "t");
+    assert_theme(&mut rt, true);
+    rt.set_system_dark(true);
+    advance(&mut rt, TICK);
+    assert_theme(&mut rt, false);
+
+    typed(&mut rt, "t");
+    assert_theme(&mut rt, true);
+
+    palette(&mut rt, "tema");
+    let seq = rt.state.search_seq;
+    deliver(&mut rt, Ev::Local { seq, cards: Vec::new() });
+    press(&mut rt, Key::Down, Mods::default());
+    press(&mut rt, Key::Enter, Mods::default());
+    assert_theme(&mut rt, false);
+
+    palette(&mut rt, "tema");
+    let seq = rt.state.search_seq;
+    deliver(&mut rt, Ev::Local { seq, cards: Vec::new() });
+    press(&mut rt, Key::Enter, Mods::default());
+    assert_theme(&mut rt, true);
+}
+
 /// The demo on its inbox, [`TOP`] open.
 pub fn inbox() -> Runtime<App> {
     runtime(scene_inbox)
