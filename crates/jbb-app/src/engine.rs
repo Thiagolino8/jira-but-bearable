@@ -32,6 +32,75 @@ const VISITS_KEPT: usize = 500;
 const SEEN_SHOWN: usize = 30;
 /// The cache's key for the project of the last card captured.
 const CAPTURE_PROJECT: &str = "capture:project";
+/// See [`KeptBoards`].
+const KEPT_BOARDS: &str = "board:kept";
+/// Answers kept per filter, the cards updated last.
+const MEMBERS_KEPT: usize = 1000;
+/// Filters whose answers are kept, the ones answered last.
+const FILTERS_KEPT: usize = 20;
+
+/// Which issues (by id) a board filter picks: whether it does, and the card's `updated_ms`
+/// the answer was for.
+pub type Picks = HashMap<String, (bool, i64)>;
+
+/// Each board filter's (its JQL) [`Picks`].
+pub type Members = HashMap<String, Picks>;
+
+/// The boards as last read, kept in the cache: the next start shows the board as it was (its
+/// columns, the cards where its filter put them) while each is read again.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct KeptBoards {
+    /// Each project's boards, with when the last reading of the whole list started, and each
+    /// board with when the reading that brought it did (Unix ms).
+    pub projects: HashMap<String, (i64, Vec<(i64, Board)>)>,
+    /// The boards picked by hand, by id, with when they were read (Unix ms); `None`: found gone
+    /// or out of reach then.
+    pub picked: HashMap<u64, (i64, Option<Board>)>,
+    /// Each filter's answers, with when they last came (Unix ms).
+    pub members: HashMap<String, (i64, KeptPicks)>,
+}
+
+impl KeptBoards {
+    /// Keeps `project`'s boards read at `read_ms` (Unix ms), whole or in part, over older
+    /// readings only (another window's may be newer).
+    pub fn keep_project(&mut self, project: &str, read_ms: i64, boards: &[Board], complete: bool) {
+        let (listed, by) = self.projects.entry(project.to_owned()).or_default();
+        if complete {
+            if read_ms < *listed {
+                return;
+            }
+            *listed = read_ms;
+            // A copy read since (in part) stays, even of a board this reading didn't have yet.
+            let old = std::mem::take(by);
+            *by = boards.iter().map(|b| old.iter().find(|(at, o)| o.id == b.id && *at > read_ms).cloned().unwrap_or_else(|| (read_ms, b.clone()))).collect();
+            by.extend(old.into_iter().filter(|(at, o)| *at > read_ms && !boards.iter().any(|b| b.id == o.id)));
+        } else {
+            // Only the boards it brought, each over an older copy; one new to the list only if the
+            // list isn't newer (it may have left since).
+            for b in boards {
+                match by.iter_mut().find(|(_, o)| o.id == b.id) {
+                    Some(c) if c.0 <= read_ms => *c = (read_ms, b.clone()),
+                    Some(_) => {}
+                    None if read_ms >= *listed => by.push((read_ms, b.clone())),
+                    None => {}
+                }
+            }
+        }
+    }
+
+    /// Keeps board `id` picked by hand as read at `read_ms` (`None`: gone or out of reach), over
+    /// an older reading only.
+    pub fn keep_picked(&mut self, id: u64, read_ms: i64, board: Option<Board>) {
+        if self.picked.get(&id).is_none_or(|(at, _)| read_ms >= *at) {
+            self.picked.insert(id, (read_ms, board));
+        }
+    }
+}
+
+/// A filter's answers as kept: whether it picks the issue, the card's `updated_ms` the answer
+/// was for, and when its question was asked (Unix ms; a filter edited in Jira may change the
+/// answer about the same version).
+pub type KeptPicks = HashMap<String, (bool, i64, i64)>;
 
 use jbb_core::jira::pause;
 
@@ -114,9 +183,10 @@ pub enum Cmd {
     /// and nobody's, as Jira has it now (the board's "take on start"). Answers with an
     /// [`Ev::Taken`].
     TakeIfFree { key: String, issue: String, me: Box<User> },
-    /// Which of the issues `ids` board `board`'s filter (`predicate`) picks.
-    /// `seq` numbers the asking: an answer counts for the cards it's still the latest ask of.
-    BoardMembers { board: u64, predicate: String, ids: Vec<String>, seq: u64 },
+    /// Which of the issues `ids` (with the card's `updated_ms` asked about) board `board`'s
+    /// filter (`predicate`) picks. `seq` numbers the asking: an answer counts for the cards it's
+    /// still the latest ask of.
+    BoardMembers { board: u64, predicate: String, ids: Vec<(String, i64)>, seq: u64 },
     /// Palette search in the cache, then in Jira.
     Local { seq: u64, query: String },
     Remote { seq: u64, query: String },
@@ -206,7 +276,8 @@ pub enum Ev {
     /// `projects`: the sprint lists' scope, with its version (see [`Store::projects`]).
     /// "Abertos aqui" comes after, as [`Ev::Seen`].
     /// `capture_project`: the project of the last card captured here.
-    Booted { me: Option<User>, lists: Vec<(String, Vec<Card>, i64)>, filters: Vec<Filter>, projects: Scope, capture_project: Option<String> },
+    /// `boards`: the boards as last read.
+    Booted { me: Option<User>, lists: Vec<(String, Vec<Card>, i64)>, filters: Vec<Filter>, projects: Scope, capture_project: Option<String>, boards: Box<KeptBoards> },
     Me(User),
     Filters(Vec<Filter>),
     /// `projects`: the scope this answer of "mine" (or "recent") set for the sprint lists, with
@@ -489,6 +560,26 @@ impl Engine {
             checking: Mutex::new(()),
             moving: Mutex::default(),
         })
+    }
+
+    /// Changes the boards kept in the cache (see [`KeptBoards`]), read and written in one
+    /// transaction (other workers and windows write them too).
+    fn keep_boards(store: &Option<Store>, change: impl FnOnce(&mut KeptBoards)) {
+        if let Some(s) = store
+            && let Err(e) = s.update(KEPT_BOARDS, change)
+        {
+            eprintln!("jbb: não deu para guardar os boards: {e}");
+        }
+    }
+
+    /// Keeps boards read at `epoch` (see [`KeptBoards`]) unless a board was found changed since:
+    /// the window drops that reading, and so does the cache. The boards' lock, held throughout,
+    /// keeps a finding (see `forget_board`) from landing between the check and the write.
+    fn keep_boards_read(&self, store: &Option<Store>, epoch: u64, change: impl FnOnce(&mut KeptBoards)) {
+        let _held = lock(&self.boards);
+        if epoch == self.boards_epoch() {
+            Self::keep_boards(store, change);
+        }
     }
 
     /// Starts the workers and reads the saved credentials on one of them ([`Ev::Loaded`]).
@@ -1122,6 +1213,12 @@ impl Engine {
         q.now.iter().chain(&q.projects).any(|j| cmd(&j.cmd))
     }
 
+    /// As a worker does on taking the pull requests' lookup: running, no longer waiting.
+    #[cfg(test)]
+    pub fn run_prs(&self) -> bool {
+        lock(&self.queues).prs.take().is_some()
+    }
+
     #[cfg(test)]
     pub fn forget_board_now(&self, board: u64) {
         self.forget_board(self.generation(), board);
@@ -1550,6 +1647,7 @@ impl Engine {
                         filters,
                         projects,
                         capture_project: s.and_then(|s| s.get(CAPTURE_PROJECT)),
+                        boards: Box::new(s.and_then(|s| s.get(KEPT_BOARDS)).unwrap_or_default()),
                     },
                 );
                 // The inbox as last read, with my readings and triage as they are now.
@@ -1689,6 +1787,14 @@ impl Engine {
                     eprintln!("jbb: status de {project}: {e}");
                     Vec::new()
                 });
+                // A reading in part keeps the boards it left out (as the window does).
+                if let Ok((boards, complete, _)) = &read {
+                    // Not over a newer reading (another window's, say).
+                    let read_ms = time::now_ms() - i64::try_from(read_at.elapsed().as_millis()).unwrap_or(i64::MAX);
+                    self.keep_boards_read(store, epoch, |kept| {
+                        kept.keep_project(&project, read_ms, boards, *complete);
+                    });
+                }
                 self.emit_in(id, Ev::ProjectBoards { project, boards: read.map(|(b, ..)| b), statuses, epoch, read_at, complete });
             }
             Cmd::BoardCatalog => {
@@ -1698,17 +1804,49 @@ impl Engine {
             Cmd::BoardConfig { board } => {
                 let epoch = self.boards_epoch();
                 let read_at = std::time::Instant::now();
+                let read_ms = time::now_ms();
                 let config = match client.board(board) {
                     Ok(config) => Ok(Some(config)),
                     Err(jbb_core::Error::Http(403 | 404, _)) => Ok(None),
                     Err(e) => Err(e.to_string()),
                 };
+                if let Ok(config) = &config {
+                    self.keep_boards_read(store, epoch, |kept| kept.keep_picked(board, read_ms, config.clone()));
+                }
                 self.emit_in(id, Ev::BoardConfig { id: board, board: config, epoch, read_at });
             }
             Cmd::BoardMembers { board, predicate, ids, seq } => {
-                let (picked, settled) = match client.members(&predicate, &ids) {
+                let asked: Vec<String> = ids.iter().map(|(id, _)| id.clone()).collect();
+                let asked_ms = time::now_ms();
+                let (picked, settled) = match client.members(&predicate, &asked) {
                     Ok(m) => {
-                        let settled = m.settled.into_iter().chain(m.picked.iter().cloned()).collect();
+                        let settled: HashSet<String> = m.settled.into_iter().chain(m.picked.iter().cloned()).collect();
+                        if !settled.is_empty() {
+                            let now = time::now_ms();
+                            Self::keep_boards(store, |kept| {
+                                let (at, by) = kept.members.entry(predicate.clone()).or_default();
+                                *at = now;
+                                // Each answer over an older one only: about an older version, or
+                                // the same asked before (another window's may be newer).
+                                for (id, v) in ids.iter().filter(|(id, _)| settled.contains(id)) {
+                                    if by.get(id).is_none_or(|&(_, old, at)| (*v, asked_ms) >= (old, at)) {
+                                        by.insert(id.clone(), (m.picked.contains(id), *v, asked_ms));
+                                    }
+                                }
+                                if by.len() > MEMBERS_KEPT {
+                                    let mut all: Vec<_> = by.drain().collect();
+                                    all.sort_unstable_by_key(|&(_, (_, v, at))| std::cmp::Reverse((v, at)));
+                                    all.truncate(MEMBERS_KEPT);
+                                    by.extend(all);
+                                }
+                                if kept.members.len() > FILTERS_KEPT {
+                                    let mut all: Vec<_> = kept.members.drain().collect();
+                                    all.sort_unstable_by_key(|(_, (at, _))| std::cmp::Reverse(*at));
+                                    all.truncate(FILTERS_KEPT);
+                                    kept.members.extend(all);
+                                }
+                            });
+                        }
                         (m.picked, settled)
                     }
                     Err(e) => {

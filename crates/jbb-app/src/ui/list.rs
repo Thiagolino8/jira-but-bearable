@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use jbb_core::inbox::{Band, Signal};
 use jbb_core::model::Card;
 use jbb_core::time;
-use rune::{El, GrowthSpec, ScrollSpec, Tx, col, el, icon, memo, row, text};
+use rune::{El, GrowthSpec, ScrollSpec, Transition, Tx, col, el, icon, memo, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Menu, MenuItem, ScrollBar};
 
 use super::pending;
@@ -100,7 +100,8 @@ pub fn pane(s: &App, l: &'static Look, layer: &mut Vec<El>) -> El {
                 col()
                     .key("list-rows")
                     .w_full()
-                    .opacity(if s.showing_previous_query() { 0.55 } else { 1.0 })
+                    .opacity(if loading || s.showing_previous_query() { pending::STALE } else { 1.0 })
+                    .transition(Transition::opacity())
                     .pb(24.0)
                     .growth(GrowthSpec::default())
                     .virtual_rows(s.rows.len(), CARD_H, row_key, move |s: &App, i| build_row(s, i, l))

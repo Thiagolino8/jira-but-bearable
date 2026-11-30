@@ -7,7 +7,7 @@ mod context;
 mod detail;
 mod list;
 mod overlays;
-mod pending;
+pub(crate) mod pending;
 mod signin;
 
 use rune::{Cx, El, col, row, text};

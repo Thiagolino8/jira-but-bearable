@@ -67,6 +67,18 @@ impl Board {
     }
 }
 
+/// A project's boards `known`, with what a reading in part brought (`read`): each board read
+/// takes its place, the ones it left out stay, and the new ones go last. The order holds, so the
+/// board picked by position stays the same.
+pub fn merge_read(known: &mut Vec<Board>, read: Vec<Board>) {
+    for b in read {
+        match known.iter_mut().find(|k| k.id == b.id) {
+            Some(k) => *k = b,
+            None => known.push(b),
+        }
+    }
+}
+
 /// What to do next on the way to a column.
 #[derive(Debug, PartialEq)]
 pub enum Step<'a> {

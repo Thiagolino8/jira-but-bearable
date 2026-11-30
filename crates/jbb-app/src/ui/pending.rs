@@ -8,6 +8,10 @@ use rune_kit::Loader;
 use crate::state::{CardSync, Sync};
 use crate::theme::Look;
 
+/// The opacity of what's shown while it's read again (or another query's, till this one's
+/// comes): still there to read and use, plainly not the last word.
+pub const STALE: f32 = 0.55;
+
 /// One breath of a skeleton, in seconds.
 const BREATH: f64 = 1.6;
 /// How far behind the one before each bone breathes: a stack of them ripples down.

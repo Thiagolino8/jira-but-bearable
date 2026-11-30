@@ -76,8 +76,9 @@ fn the_palette_keeps_previous_cards_visible_until_the_current_search_finishes() 
     deliver(&mut rt, Ev::Local { seq, cards: vec![local] });
     assert_eq!(offered(&rt), ["PAG-1"]);
     advance(&mut rt, 0.25);
-    let fresh = rt.presented("pal-card-PAG-1");
-    assert!(fresh.is_some_and(|(_, o)| o > 0.99), "fresh card presentation: {fresh:?}");
+    // The cache's match, selectable, faded while Jira is still asked.
+    let cached = rt.presented("pal-card-PAG-1");
+    assert!(cached.is_some_and(|(_, o)| (o - crate::ui::pending::STALE).abs() < 0.01), "cached card presentation: {cached:?}");
     assert!(matches!(rt.state.palette_items(true).as_slice(), [PaletteItem::Card(_), PaletteItem::Previous(c)] if c.key == "PAG-2"));
     deliver(&mut rt, Ev::Remote { seq: first, cards: Ok(Vec::new()) });
     assert!(rt.find("pal-card-PAG-2").is_some(), "an old response cannot end the current search");
@@ -85,6 +86,9 @@ fn the_palette_keeps_previous_cards_visible_until_the_current_search_finishes() 
     deliver(&mut rt, Ev::Remote { seq, cards: Ok(Vec::new()) });
     assert!(rt.find("pal-card-PAG-2").is_none());
     assert_eq!(offered(&rt), ["PAG-1"]);
+    advance(&mut rt, 0.25);
+    let fresh = rt.presented("pal-card-PAG-1");
+    assert!(fresh.is_some_and(|(_, o)| o > 0.99), "fresh card presentation: {fresh:?}");
 }
 
 #[test]

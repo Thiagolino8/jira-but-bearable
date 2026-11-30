@@ -3,7 +3,7 @@
 use jbb_core::board::Board;
 use jbb_core::model::{Card, Category, Detail, Kind, User};
 use jbb_core::time;
-use rune::{El, ScrollSpec, Tx, col, el, icon, memo, row, text};
+use rune::{El, ScrollSpec, Transition, Tx, col, el, icon, memo, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Loader, Markdown, MarkdownStyle, Menu, MenuItem, Placement, ScrollBar, TextArea};
 
 use jbb_core::inbox::{Snooze, TriageState};
@@ -490,12 +490,15 @@ fn reading(s: &App, d: &Detail, l: &'static Look, layer: &mut Vec<El>) -> El {
     // The header shows the newest version of the card; the body is as of `d.card`.
     let c = s.card(&d.card.key).unwrap_or(&d.card);
     let mut page = col().key(format!("reading-{}", c.key)).w_full().child(head(s, c, Some(d), l, layer));
+    // What the reading has (description, children, links, files, comments) fades while Jira is
+    // read again for it; the header (the newest card) and the composer stay as they are.
+    let stale = |e: El| e.opacity(if s.rereading(&d.card.key) { pending::STALE } else { 1.0 }).transition(Transition::opacity());
 
-    page = page.child(col().key("description").w_full().pt(26.0).child(if d.description.trim().is_empty() {
+    page = page.child(stale(col().key("description").w_full().pt(26.0).child(if d.description.trim().is_empty() {
         text("Sem descrição.").font(k.ty.ui).color(k.c.text_faint)
     } else {
         markdown(&format!("desc-{}", c.key), &d.description, l)
-    }));
+    })));
 
     if !d.children.is_empty() || d.children_partial {
         // Each child as the window shows it now (a newer reading, a change of ours), if the window's
@@ -523,7 +526,7 @@ fn reading(s: &App, d: &Detail, l: &'static Look, layer: &mut Vec<El>) -> El {
                 link
             }
         });
-        page = page.child(section(l, "sec-children", "Filhos", Some(total))).child(body.child(col().w_full().children(rows)));
+        page = page.child(section(l, "sec-children", "Filhos", Some(total))).child(stale(body.key("detail-children").child(col().w_full().children(rows))));
     }
     if !d.links.is_empty() {
         page = page.child(section(l, "sec-links", "Vínculos", Some(d.links.len())));
@@ -532,7 +535,7 @@ fn reading(s: &App, d: &Detail, l: &'static Look, layer: &mut Vec<El>) -> El {
             let category = lk.status.as_ref().map_or(Category::ToDo, |st| st.category);
             mini((&lk.key, &lk.issue_id), &lk.summary, (category, lk.status.as_ref().map(|st| st.name.as_str())), Some(&lk.relation), None, l)
         });
-        page = page.child(col().w_full().children(rows));
+        page = page.child(stale(col().key("detail-links").w_full().children(rows)));
     }
     page = page.child(prs(s, c, l));
     if !d.attachments.is_empty() {
@@ -554,7 +557,7 @@ fn reading(s: &App, d: &Detail, l: &'static Look, layer: &mut Vec<El>) -> El {
                 .child(text(a.name.clone()).font(k.ty.small).color(k.c.text_base).truncate().shrink().min_w(0.0))
                 .child(text(size_label(a.size)).font(l.mono(11.0)).color(k.c.text_faint))
         });
-        page = page.child(col().w_full().children(files));
+        page = page.child(stale(col().key("detail-files").w_full().children(files)));
     }
 
     // Those sent and shown below count too.
@@ -565,7 +568,7 @@ fn reading(s: &App, d: &Detail, l: &'static Look, layer: &mut Vec<El>) -> El {
         let av = who.map_or_else(|| theme::nobody(l, 26.0), |u| theme::avatar(l, &u.account_id, &u.name, 26.0));
         let id = cm.id.clone();
         let when = text(format!("{}{}", time::relative(cm.created(), time::now()), if cm.edited { " · editado" } else { "" })).font(k.ty.small).color(k.c.text_faint);
-        page = page.child(
+        page = page.child(stale(
             row()
                 .key(format!("comment-{}", cm.id))
                 .w_full()
@@ -581,7 +584,7 @@ fn reading(s: &App, d: &Detail, l: &'static Look, layer: &mut Vec<El>) -> El {
                         .child(comment_head(l, name, when, Target::Comment(id)))
                         .child(markdown(&format!("comment-{}", cm.id), &cm.body, l)),
                 ),
-        );
+        ));
     }
     if d.missing_comments() {
         let note = match d.comments_total.checked_sub(d.comments.len()).filter(|&n| n > 0) {
@@ -654,7 +657,9 @@ fn prs(s: &App, c: &Card, l: &Look) -> El {
             Some(f.linked.len())
         }
     };
-    col().w_full().child(section(l, "sec-prs", "Pull requests", count)).child(body)
+    // The last answer, while they're looked up again: faded.
+    let stale = count.is_some() && s.prs_searching(&c.key);
+    col().w_full().child(section(l, "sec-prs", "Pull requests", count)).child(body.key("detail-prs").opacity(if stale { pending::STALE } else { 1.0 }).transition(Transition::opacity()))
 }
 
 /// One PR: its state, number and title, its review and its checks; a press opens it.

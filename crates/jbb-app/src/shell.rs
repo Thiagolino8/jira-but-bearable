@@ -57,6 +57,7 @@ pub fn may_close(s: &mut App) -> Option<bool> {
 
 pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     s.now = now;
+    let reading = s.reading_shown();
     let open = s.menu.is_some();
     let mut changed = s.absorb(tx);
     changed |= s.mark_drawn_read();
@@ -82,6 +83,8 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     }
     s.palette_tick(now, tx);
     s.boards_tick(now, tx);
+    // A reading a tick started: its data shows faded from now.
+    changed |= s.reading_shown() != reading;
     // Its time counts from the frame that shows it, however late that comes.
     if s.toast.as_ref().is_none_or(|t| !t.live(now)) && s.toast_done() {
         changed = true;
