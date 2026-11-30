@@ -7,7 +7,7 @@ use rune::{Key, KeyEvent, Mods, Tx};
 use crate::demo;
 use crate::engine::{Engine, Lost};
 use crate::{filters, kanban};
-use crate::state::{self, Action, App, Menu, ThemeMode};
+use crate::state::{self, Action, App, Menu, ShortcutHold, ThemeMode};
 
 /// What a close that finds `lost` (every write lost since the start) warns of, past what `told`
 /// (the last such warning) already said; none when nothing new was lost.
@@ -60,6 +60,7 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     let reading = s.reading_shown();
     let open = s.menu.is_some();
     let mut changed = s.absorb(tx);
+    changed |= poll_shortcut_hints(s, now, tx);
     changed |= s.mark_drawn_read();
     changed |= s.inbox_tick(tx);
     if let Some(at) = s.development_tick() {
@@ -124,15 +125,74 @@ pub const KEYS_DROPPED_FOR: f64 = 0.25;
 /// Where letters are text, not shortcuts (the sign-in form returns before any shortcut).
 const TEXT_FIELDS: [&str; 2] = ["palette-input", "composer"];
 
+const SHORTCUT_HOLD_SECONDS: f64 = 1.0;
+
 pub fn on_modifiers(s: &mut App, mods: Mods, tx: &mut Tx) {
-    let held = (mods.ctrl || mods.cmd) && !mods.alt;
-    if s.shortcuts_held == held {
+    let held = mods.ctrl || mods.cmd;
+    // Rune also sets cmd for Ctrl on Linux/Windows and logo for Command on macOS.
+    let alone = !mods.alt && !mods.shift && (!mods.logo || (mods.cmd && !mods.ctrl));
+    s.shortcut_hold = match s.shortcut_hold {
+        _ if !held => ShortcutHold::Idle,
+        _ if !alone => ShortcutHold::Cancelled,
+        ShortcutHold::Idle => {
+            tx.wake_at(tx.clock());
+            ShortcutHold::Starting
+        }
+        active => active,
+    };
+    if s.shortcuts_visible && !matches!(s.shortcut_hold, ShortcutHold::Pressed(_)) {
+        s.shortcuts_visible = false;
+        // A modifier release can arrive outside the animated input queue.
+        tx.animated();
+    } else {
         tx.live_only();
     }
-    s.shortcuts_held = held;
+}
+
+fn poll_shortcut_hints(s: &mut App, now: f64, tx: &mut Tx) -> bool {
+    if matches!(s.shortcut_hold, ShortcutHold::Starting) {
+        // A modifier observed between frames can still carry the previous poll's clock.
+        let due = now + SHORTCUT_HOLD_SECONDS;
+        s.shortcut_hold = ShortcutHold::Pressed(due);
+        tx.wake_at(due);
+    }
+    let visible = matches!(s.shortcut_hold, ShortcutHold::Pressed(due) if now >= due);
+    if s.shortcuts_visible == visible {
+        return false;
+    }
+    if visible && tx.input_waiting() {
+        // Process a queued release or chord before revealing the hints.
+        tx.wake_at(now);
+        return false;
+    }
+    s.shortcuts_visible = visible;
+    if !visible {
+        tx.animated();
+    }
+    true
+}
+
+pub fn observe_shortcut_chord(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let held = tx.mods();
+    // A queued chord can arrive after its modifier was released.
+    if (ev.mods.ctrl || ev.mods.cmd)
+        && (!matches!(s.shortcut_hold, ShortcutHold::Idle) || held.ctrl || held.cmd)
+    {
+        s.shortcut_hold = ShortcutHold::Cancelled;
+        if s.shortcuts_visible {
+            tx.request_poll();
+        }
+    }
+    false
+}
+
+pub fn on_key_preview(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    observe_shortcut_chord(s, ev, tx);
+    s.drops_keys(tx.clock())
 }
 
 pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    observe_shortcut_chord(s, ev, tx);
     // Before the sign-in form's own return: a sign-in an event brought up gets no key typed
     // for the menu it closed.
     if s.drops_keys(tx.clock()) {

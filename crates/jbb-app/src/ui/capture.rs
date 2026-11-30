@@ -159,7 +159,7 @@ pub fn view(s: &App, l: &Look, room: f32, layer: &mut Vec<El>) {
             .disabled(!ready)
             .shortcut("mod+enter")
             .on_press(|s: &mut App| s.submit_capture(false));
-        let send = if s.shortcuts_held && c.menu.is_none() { send.show_shortcut() } else { send };
+        let send = if s.shortcuts_visible && c.menu.is_none() { send.show_shortcut() } else { send };
         let send = send.build(k).key("capture-send");
         row().child(send)
     };
@@ -199,7 +199,7 @@ pub fn view(s: &App, l: &Look, room: f32, layer: &mut Vec<El>) {
         .fit()
         .width(520.0)
         .on_close(|s: &mut App| s.close_capture())
-        .child(col().key("capture-body").w_full().child(fields).child(notes).child(footer))
+        .child(col().key("capture-body").w_full().on_key_preview(crate::shell::observe_shortcut_chord).child(fields).child(notes).child(footer))
         .build(k, layer);
     layer.append(&mut menus);
 }

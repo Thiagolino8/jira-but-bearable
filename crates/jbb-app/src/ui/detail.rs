@@ -932,7 +932,7 @@ fn composer(s: &App, l: &'static Look) -> El {
         .disabled(sending || s.composer.text.trim().is_empty())
         .shortcut("mod+enter")
         .on_press_tx(|s: &mut App, tx: &mut Tx| s.send_comment(tx));
-    let send = if s.shortcuts_held && (s.composer.focused || super::show_shortcuts(s)) { send.show_shortcut() } else { send };
+    let send = if s.shortcuts_visible && (s.composer.focused || super::show_shortcuts(s)) { send.show_shortcut() } else { send };
     let send = send.build(k).key("send-comment");
     col().key("composer-box").w_full().pt(20.0).gap(10.0).child(area).child(row().w_full().child(el().grow(1.0)).child(send))
 }
