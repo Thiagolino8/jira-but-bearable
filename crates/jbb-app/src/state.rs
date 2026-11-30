@@ -17,11 +17,13 @@ use crate::engine::{Change, Cmd, Engine, Ev, Made, Need, Read};
 use crate::filters::{Choice, Dim, Edit, Filters, Saved};
 
 mod board;
+mod bulk;
 mod capture;
 mod inbox;
 #[cfg(test)]
 mod tests;
 pub use board::{BOARD_PAD, BoardCatalog, Dragging, Move, MoveChoice};
+pub use bulk::{Bulk, cards};
 pub use capture::Capture;
 pub use inbox::{Inbox, VIEW as INBOX};
 
@@ -177,6 +179,9 @@ pub enum Menu {
     BoardColumns,
     BoardLanes,
     BoardAuto,
+    /// Where to move the marked cards (see `bulk`).
+    BulkStatus,
+    BulkAssignee,
 }
 
 pub struct Toast {
@@ -185,6 +190,8 @@ pub struct Toast {
     pub until: f64,
     /// Says nothing of any account's cards (a filters change not saved): stays across a switch.
     pub keep: bool,
+    /// Must be seen (a failure, how a batch went): news never replaces it on screen.
+    pub must: bool,
     /// Handed to the screen reader (once, whatever has focus: a menu open hides the toast).
     pub said: bool,
 }
@@ -334,6 +341,16 @@ struct Asked {
     refetches: Vec<u64>,
 }
 
+/// A toast waiting for the one on screen (see `App::toast`).
+struct Queued {
+    text: String,
+    error: bool,
+    /// A lost-writes warning (`Toast::keep`).
+    keep: bool,
+    /// `Toast::must`.
+    must: bool,
+}
+
 /// A toast as announced.
 pub struct Spoken {
     pub text: String,
@@ -475,9 +492,9 @@ pub struct App {
     pub toast: Option<Toast>,
     /// The losses (see [`engine::Lost`]) a closing already warned about.
     pub lost_told: crate::engine::Lost,
-    /// Failures that came while a lost filters change was on screen: shown after it, in order.
-    /// With whether each is a lost-writes warning (`Toast::keep`).
-    queued: VecDeque<(String, bool)>,
+    /// Failures (and news that must be seen, see `toast_always`) that came while a failure was
+    /// on screen: shown after it, in order.
+    queued: VecDeque<Queued>,
     pub sidebar: PaneState,
     pub projects: Vec<String>,
     /// The revision of `projects` (see `Scope`): an older scope never replaces it.
@@ -584,6 +601,8 @@ pub struct App {
     move_asks: HashMap<String, (u64, String, String)>,
     /// Cards to assign to me once their move lands (`Prefs::take_on_start`), as they were then.
     take_after: HashMap<String, Card>,
+    /// Cards marked in the list, and the changes sent to all of them at once.
+    pub bulk: Bulk,
 }
 
 impl App {
@@ -699,6 +718,7 @@ impl App {
             moving: HashMap::new(),
             move_asks: HashMap::new(),
             take_after: HashMap::new(),
+            bulk: Bulk::default(),
         };
         app.rebuild_views();
         app
@@ -860,6 +880,7 @@ impl App {
         if self.in_inbox() {
             self.rows = self.inbox_rows();
             self.rows_version += 1;
+            self.prune_marks();
             return;
         }
         let cards = self.cards();
@@ -880,6 +901,7 @@ impl App {
         }
         self.rows = rows;
         self.rows_version += 1;
+        self.prune_marks();
     }
 
     /// The open list's filters, if any are set.
@@ -995,6 +1017,7 @@ impl App {
         // Out of the inbox, its selected row kept out of place goes where it belongs.
         if !same {
             self.inbox_left();
+            self.clear_marks();
         }
         self.menu = self.menu.take().filter(|m| same && *m == Menu::Filter);
         match v.kind {
@@ -1526,7 +1549,7 @@ impl App {
             self.toast(format!("O board {} mudou no Jira. Abra o menu de status de novo para ver as colunas atuais.", board.name), true);
             return;
         }
-        if self.advancing.contains(&key) || self.taking.contains(&key) || self.pending.get(&key).is_some_and(|p| !p.confirmed) {
+        if self.saving(&key) {
             self.toast(format!("{key} ainda está salvando a mudança anterior"), true);
             return;
         }
@@ -1537,12 +1560,17 @@ impl App {
         self.engine.send(Cmd::Advance { key, board: Box::new(board), column, from, issue });
     }
 
+    /// A change of card `key` still on its way to Jira: no other starts meanwhile.
+    fn saving(&self, key: &str) -> bool {
+        self.advancing.contains(key) || self.taking.contains(key) || self.pending.get(key).is_some_and(|p| !p.confirmed)
+    }
+
     /// Shows a status or assignee change of card `key` at once and remembers how the card was,
     /// so a refusal from Jira puts it back. One change per card at a time.
     fn change_card_of(&mut self, key: &str, field: Field) -> Option<String> {
         let key = key.to_owned();
         self.menu = None;
-        if self.advancing.contains(&key) || self.taking.contains(&key) || self.pending.get(&key).is_some_and(|p| !p.confirmed) {
+        if self.saving(&key) {
             self.toast(format!("{key} ainda está salvando a mudança anterior"), true);
             return None;
         }
@@ -1589,10 +1617,12 @@ impl App {
         self.assign_of(&key, to);
     }
 
-    pub fn assign_of(&mut self, key: &str, to: Option<User>) {
-        let Some(key) = self.change_card_of(key, Field::Assignee(to.clone())) else { return };
+    /// Assigns card `key` to `to` (none: nobody); whether it went (none while another change settles).
+    pub fn assign_of(&mut self, key: &str, to: Option<User>) -> bool {
+        let Some(key) = self.change_card_of(key, Field::Assignee(to.clone())) else { return false };
         let issue = self.pending[&key].shown.id.clone();
         self.engine.send(Cmd::Assign { key, issue, to });
+        true
     }
 
     pub fn assign_child(&mut self, key: &str, id: &str, to: Option<User>) {
@@ -1680,25 +1710,25 @@ impl App {
     /// unless `now` (the one that stops a closing): then that one comes back after.
     pub fn warn_lost(&mut self, text: &str, now: bool) {
         match self.toast.take().filter(|t| t.live(self.now)) {
-            Some(t) if t.keep && now => self.queued.push_front((t.text, true)),
+            Some(t) if t.keep && now => self.queued.push_front(Queued { text: t.text, error: true, keep: true, must: true }),
             Some(t) if t.keep => {
                 self.toast = Some(t);
-                self.queued.push_back((text.to_owned(), true));
+                self.queued.push_back(Queued { text: text.to_owned(), error: true, keep: true, must: true });
                 return;
             }
-            Some(t) if t.error => self.queued.push_front((t.text, false)),
+            Some(t) if t.must => self.queued.push_front(Queued { text: t.text, error: t.error, keep: false, must: true }),
             _ => {}
         }
-        self.show(text.to_owned(), true, true);
+        self.show(Queued { text: text.to_owned(), error: true, keep: true, must: true });
     }
 
-    /// The toast's time is up (or there's none): the next failure waiting, if any, takes its
+    /// The toast's time is up (or there's none): the next one waiting, if any, takes its
     /// place. Whether anything changed.
     pub fn toast_done(&mut self) -> bool {
         let had = self.toast.take().is_some();
         match self.queued.pop_front() {
-            Some((text, keep)) => {
-                self.show(text, true, keep);
+            Some(q) => {
+                self.show(q);
                 true
             }
             None => had,
@@ -1708,29 +1738,44 @@ impl App {
     /// Shows `text` for a few seconds. Failures show one after another, in order, each its full
     /// time; news never hides one.
     pub fn toast(&mut self, text: String, error: bool) {
-        // A failure on screen stays its time: another waits its turn, news is dropped.
-        if self.toast.as_ref().is_some_and(|t| t.live(self.now) && (t.keep || t.error)) {
-            if error {
-                self.queued.push_back((text, false));
+        self.toast_as(text, error, error);
+    }
+
+    /// [`App::toast`] for news that must be seen too (how a batch of changes went): behind a
+    /// failure on screen it waits its turn instead of being dropped.
+    pub fn toast_always(&mut self, text: String, error: bool) {
+        self.toast_as(text, error, true);
+    }
+
+    /// `waits`: must be seen ([`Toast::must`]): behind another on screen, it's shown after it
+    /// (else dropped).
+    fn toast_as(&mut self, text: String, error: bool, waits: bool) {
+        let this = Queued { text, error, keep: false, must: waits };
+        // A failure (or a batch's summary) on screen stays its time: another waits its turn,
+        // news is dropped.
+        if self.toast.as_ref().is_some_and(|t| t.live(self.now) && t.must) {
+            if waits {
+                self.queued.push_back(this);
             }
             return;
         }
         // Failures still waiting (the warning's time just ran out) go first, in order; news
         // never goes ahead of them.
         match self.queued.pop_front() {
-            Some((first, keep)) => {
-                if error {
-                    self.queued.push_back((text, false));
+            Some(first) => {
+                if waits {
+                    self.queued.push_back(this);
                 }
-                self.show(first, true, keep);
+                self.show(first);
             }
-            None => self.show(text, error, false),
+            None => self.show(this),
         }
     }
 
-    fn show(&mut self, text: String, error: bool, keep: bool) {
+    fn show(&mut self, q: Queued) {
+        let Queued { text, error, keep, must } = q;
         // Its time starts when it shows (see `poll`).
-        self.toast = Some(Toast { text, error, until: f64::INFINITY, keep, said: false });
+        self.toast = Some(Toast { text, error, until: f64::INFINITY, keep, must, said: false });
     }
 
     pub fn submit_signin(&mut self) {
@@ -2313,6 +2358,7 @@ impl App {
 
     /// Forgets everything that belonged to the signed-in account.
     fn reset_account(&mut self) {
+        self.bulk = Bulk::default();
         self.me = None;
         self.booted = false;
         self.lists.clear();
@@ -2367,7 +2413,7 @@ impl App {
         self.filters_ready = false;
         self.filters_account += 1;
         // It may name a card of the account that left; a lost filters change stays until read.
-        self.queued.retain(|(_, keep)| *keep);
+        self.queued.retain(|q| q.keep);
         // Said this frame about the account left: not said again (see `say`).
         if let Some(s) = self.said.as_mut() {
             s.retract |= s.notice.take().is_some() || s.toasts.iter().any(|t| !t.keep);
@@ -2732,14 +2778,17 @@ impl App {
                 }
                 Err(e) => {
                     self.moves_failed(&key);
-                    if self.status_menu_key() == Some(key.as_str()) {
-                        if let Some(Menu::ChildActions { status_failed, .. }) = &mut self.menu {
-                            *status_failed = true;
-                        } else {
-                            self.menu = None;
+                    // The bulk menu says which cards it couldn't read: no toast for each.
+                    if !self.bulk_transitions_failed(&key) {
+                        if self.status_menu_key() == Some(key.as_str()) {
+                            if let Some(Menu::ChildActions { status_failed, .. }) = &mut self.menu {
+                                *status_failed = true;
+                            } else {
+                                self.menu = None;
+                            }
                         }
+                        self.toast(e, true);
                     }
-                    self.toast(e, true);
                 }
             },
             Ev::Columns { key, status, boards, epoch, req } => {
@@ -2912,9 +2961,13 @@ impl App {
                         (_, None) => {}
                     },
                 }
-                match result {
-                    Ok(()) => self.toast(what, false),
-                    Err(e) => self.toast(e, true),
+                // A change sent with others (see `bulk`): one toast for all, the list read again
+                // once the last answers.
+                let batch = if change == Change::Card && !walked { self.batch_answered(&key, &result) } else { None };
+                match (batch, result) {
+                    (Some(_), _) => {}
+                    (None, Ok(())) => self.toast(what, false),
+                    (None, Err(e)) => self.toast(e, true),
                 }
                 // The truth after any change: refetch the card and the open list. Only a card
                 // change's own refetch may settle it (0 numbers no change).
@@ -2935,7 +2988,9 @@ impl App {
                     Some(id) => self.send_detail(key, id, Need::Refetch(change)),
                     None => self.ask_detail(key, Need::Refetch(change)),
                 }
-                self.refresh();
+                if batch != Some(false) {
+                    self.refresh();
+                }
             }
             Ev::Local { seq, cards } => {
                 // The cache may hold newer versions than the window (another window wrote them).

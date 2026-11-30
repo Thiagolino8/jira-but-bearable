@@ -6,12 +6,12 @@ use std::borrow::Cow;
 use jbb_core::inbox::{Band, Signal};
 use jbb_core::model::Card;
 use jbb_core::time;
-use rune::{El, GrowthSpec, ScrollSpec, col, el, icon, memo, row, text};
-use rune_kit::{ControlSize, IconButton, IconButtonVariant, Menu, MenuItem, ScrollBar};
+use rune::{El, GrowthSpec, ScrollSpec, Tx, col, el, icon, memo, row, text};
+use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Menu, MenuItem, ScrollBar};
 
 use super::pending;
 use crate::filters::{self, Dim};
-use crate::state::{App, CardSync, Menu as Open, Row};
+use crate::state::{App, CardSync, Menu as Open, Row, cards};
 use crate::theme::{self, Look};
 
 pub const WIDTH: f32 = 392.0;
@@ -48,6 +48,7 @@ pub fn pane(s: &App, l: &'static Look, layer: &mut Vec<El>) -> El {
             (&["F"], "Filtrar"),
             (&["R"], "Recarregar"),
         ];
+        shortcuts.push((&["X"], "Marcar"));
         if s.in_inbox() {
             shortcuts.push((&["U"], "Desfazer triagem"));
             if s.rows.iter().any(|r| matches!(r, Row::Band(Band::Later, _))) {
@@ -77,7 +78,10 @@ pub fn pane(s: &App, l: &'static Look, layer: &mut Vec<El>) -> El {
                 .child(filter_menu(s, l, layer))
                 .children((!s.in_inbox()).then(|| super::board::switch(s, l))),
         )
-        .child(text(view.map_or(String::new(), |v| v.hint.clone())).font(k.ty.small).color(k.c.text_faint).truncate())
+        .child(match bulk_bar(s, l, layer) {
+            Some(bar) => bar,
+            None => text(view.map_or(String::new(), |v| v.hint.clone())).font(k.ty.small).color(k.c.text_faint).truncate(),
+        })
         .children(shortcuts)
         .children(active_filters(s, l));
 
@@ -170,6 +174,86 @@ pub(super) fn filter_menu(s: &App, l: &Look, layer: &mut Vec<El>) -> El {
     menu.build(k, layer)
 }
 
+/// In the hint's place while cards are marked: how many, and what can be done to all of them.
+fn bulk_bar(s: &App, l: &Look, layer: &mut Vec<El>) -> Option<El> {
+    if !s.bulk_on() {
+        return None;
+    }
+    let k = &l.k;
+    let n = s.marked_keys().len();
+    let reveal = super::show_shortcuts(s);
+    let button = |label: &str, shortcut: &str, open: Option<bool>| {
+        let b = Button::new(label).variant(ButtonVariant::Outline).control_size(ControlSize::Small).shortcut(shortcut);
+        let b = match open {
+            Some(open) => b.expanded(open),
+            None => b,
+        };
+        if reveal { b.show_shortcut() } else { b }
+    };
+
+    let status_open = s.menu == Some(Open::BulkStatus);
+    let trigger = button("Status", "S", Some(status_open)).on_press(|s: &mut App| s.open_bulk_menu(Open::BulkStatus)).build(k).key("bulk-status");
+    let mut status = Menu::new("bulk-status-menu").trigger(trigger).open(status_open).on_close(|s: &mut App| s.menu = None).label(format!("Mover {n} cards para")).min_width(320.0);
+    if status_open {
+        let t = s.bulk_targets();
+        // Nothing chosen before every card's answer is in: the counts would still change.
+        let waiting = t.loading > 0;
+        for (to, count) in &t.options {
+            let to = to.clone();
+            let item = MenuItem::new(to.name.clone())
+                .key(format!("bulk-to-{}", to.id))
+                .lead(theme::status_mark(l, to.category, 13.0))
+                .badge(format!("{count}/{n}"))
+                .a11y_label(format!("{}: {count} de {n} cards podem ir", to.name))
+                .disabled(waiting);
+            status = status.item(item.on_select(move |s: &mut App| s.bulk_transition(&to)));
+        }
+        if t.loading > 0 {
+            status = status.item(MenuItem::new(format!("Carregando transições de {}…", cards(t.loading))).key("bulk-loading").disabled(true));
+        } else if t.options.is_empty() {
+            status = status.item(MenuItem::new("Nenhuma transição disponível").key("bulk-none").disabled(true));
+        }
+        if t.unknown > 0 {
+            status = status.item(MenuItem::new(format!("{} sem opções agora. Reabra para tentar de novo.", cards(t.unknown))).key("bulk-unknown").disabled(true));
+        }
+    }
+    let status = status.build(k, layer);
+
+    let assignee_open = s.menu == Some(Open::BulkAssignee);
+    let trigger = button("Responsável", "A", Some(assignee_open)).on_press(|s: &mut App| s.open_bulk_menu(Open::BulkAssignee)).build(k).key("bulk-assignee");
+    let mut assignee = Menu::new("bulk-assignee-menu").trigger(trigger).open(assignee_open).on_close(|s: &mut App| s.menu = None).label(format!("Responsável de {n} cards"));
+    if s.me.is_some() {
+        assignee = assignee.item(MenuItem::new("Pegar para mim").key("bulk-take").shortcut("I").on_select(|s: &mut App| s.bulk_take()));
+    }
+    assignee = assignee.item(MenuItem::new("Remover responsável").key("bulk-unassign").on_select(|s: &mut App| s.bulk_assign(None)));
+    let assignee = assignee.build(k, layer);
+
+    let icon_button = |glyph, help: &str| IconButton::new(glyph).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Small).help(help);
+    let copy = icon_button(&theme::COPY, "Copiar chaves (Y) · links (Shift Y)").on_press_tx(|s: &mut App, tx: &mut Tx| s.bulk_copy(false, tx)).build(k).key("bulk-copy");
+    let web = icon_button(&theme::EXTERNAL, "Abrir todos no Jira (O)").on_press_tx(|s: &mut App, tx: &mut Tx| s.bulk_open(tx)).build(k).key("bulk-open");
+    let clear = icon_button(&theme::CLOSE, "Desmarcar todos (Esc)").on_press(|s: &mut App| {
+        s.clear_marks();
+    });
+    let clear = clear.build(k).key("bulk-clear");
+    Some(
+        row()
+            .key("bulk-bar")
+            .w_full()
+            .pt(4.0)
+            .gap(6.0)
+            .center_y()
+            .role("toolbar")
+            .label(format!("Ações para {} marcados", cards(n)))
+            .child(text(format!("{n} {}", if n == 1 { "marcado" } else { "marcados" })).key("bulk-count").font(k.ty.small_medium).color(l.accent))
+            .child(status)
+            .child(assignee)
+            .child(el().grow(1.0))
+            .child(copy)
+            .child(web)
+            .child(clear),
+    )
+}
+
 /// One chip per filtered dimension under the title; its × drops that dimension.
 pub(super) fn active_filters(s: &App, l: &Look) -> Option<El> {
     let k = &l.k;
@@ -223,10 +307,11 @@ fn build_row(s: &App, i: usize, l: &Look) -> El {
         Some(Row::Card(c)) => {
             let Some(card) = s.cards().get(*c) else { return el() };
             let selected = s.selected.as_deref() == Some(card.key.as_str());
+            let marked = s.is_marked(&card.key);
             let me = s.me.as_ref().map(|u| u.account_id.as_str());
             let (why, tall) = reasons(s, card);
             let sync = s.card_sync(&card.key);
-            memo(&card.key, (card, selected, l.dark, me, &why, tall, sync), || card_row(card, selected, me, &why, tall, sync, l))
+            memo(&card.key, (card, selected, marked, l.dark, me, &why, tall, sync), || card_row(card, selected, marked, me, &why, tall, sync, l))
         }
         None => el(),
     }
@@ -316,7 +401,9 @@ fn reason_chip(l: &Look, t: &str) -> El {
 /// `me`: the signed-in account, whose avatar would only repeat on every row of "Meu trabalho".
 /// `why`: the inbox's reasons; `tall`: on a line of their own (else the first stands in for the
 /// parent). `sync`: changes of ours still settling, each shown on the field it changes.
-pub fn card_row(c: &Card, selected: bool, me: Option<&str>, why: &[String], tall: bool, sync: CardSync, l: &Look) -> El {
+/// `marked`: in the cards a bulk action takes (see `state::bulk`).
+#[allow(clippy::too_many_arguments)]
+pub fn card_row(c: &Card, selected: bool, marked: bool, me: Option<&str>, why: &[String], tall: bool, sync: CardSync, l: &Look) -> El {
     let k = &l.k;
     let key = c.key.clone();
     let summary = text(c.summary.clone()).font(k.ty.ui_medium).color(if c.status.category == jbb_core::Category::Done { k.c.text_muted } else { k.c.text_base }).truncate().shrink().min_w(0.0);
@@ -351,6 +438,11 @@ pub fn card_row(c: &Card, selected: bool, me: Option<&str>, why: &[String], tall
         .child(row().gap(6.0).center_y().children(c.priority.as_deref().and_then(|p| theme::priority_mark(l, p))).children(assigning).children(who));
     let h = if tall { NOW_H } else { CARD_H };
     let bar = el().absolute(0.0, 10.0).w(2.5).h(h - 20.0).radius(1.25).fill(if selected { l.accent } else { l.accent.alpha(0.0) });
+    let fill = match (selected, marked) {
+        (true, _) => k.c.layer_02,
+        (false, true) => l.accent.alpha(0.08),
+        (false, false) => k.c.layer_02.alpha(0.0),
+    };
     row()
         .key(format!("card-{}", c.key))
         .w_full()
@@ -359,13 +451,16 @@ pub fn card_row(c: &Card, selected: bool, me: Option<&str>, why: &[String], tall
         .pr(14.0)
         .gap(10.0)
         .center_y()
-        .fill(if selected { k.c.layer_02 } else { k.c.layer_02.alpha(0.0) })
+        .fill(fill)
         .hover_fill(k.c.hover)
         .cursor(rune::Cursor::Pointer)
         .role("option")
         .checked(selected)
         .label({
             let mut said = format!("{} {}", c.key, c.summary);
+            if marked {
+                said.push_str(", marcado");
+            }
             if let Some(sync) = pending::sync_said(sync) {
                 said.push_str(&format!(", {sync}"));
             }
@@ -375,11 +470,13 @@ pub fn card_row(c: &Card, selected: bool, me: Option<&str>, why: &[String], tall
             said
         })
         .busy(sync != CardSync::default())
-        .on_press_tx(move |s: &mut App, tx| s.select(&key, false, tx))
+        .on_press_tx(move |s: &mut App, tx| s.click_row(&key, tx))
         .child(bar)
         .child(el().pt(13.0).self_start().child(match sync.status {
             // The ring turns while the new status is on its way.
             Some(st) => pending::syncing(l, st, 15.0),
+            // Marked: the check takes the status's place (its name stays below the title).
+            None if marked => icon(&theme::MARKED, 15.0).color(l.accent),
             None => theme::status_mark(l, c.status.category, 15.0),
         }))
         .child(col().grow(1.0).shrink().min_w(0.0).gap(5.0).child(summary).child(meta).children(tall.then(|| row().gap(6.0).children(why.iter().map(|w| reason_chip(l, w))))))

@@ -178,6 +178,9 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if s.menu.take().is_some() || std::mem::take(&mut s.help) {
             return true;
         }
+        if !s.on_board() && s.clear_marks() {
+            return true;
+        }
         if s.on_board() && s.board_escape(tx) {
             tx.animated();
             return true;
@@ -223,6 +226,19 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         "/" => s.open_palette(""),
         ":" => s.open_palette(":"),
         "c" if s.selected.is_some() => s.composer.focused = true,
+        // With cards marked, the card's actions act on them all (see `state::bulk`).
+        "x" if !s.on_board() => s.mark_and_step(tx),
+        "X" if !s.on_board() => s.mark_all(),
+        "s" if s.bulk_on() => s.open_bulk_menu(Menu::BulkStatus),
+        "a" if s.bulk_on() => s.open_bulk_menu(Menu::BulkAssignee),
+        "i" if s.bulk_on() => {
+            if !tx.key_repeat() {
+                s.bulk_take();
+            }
+        }
+        "y" if s.bulk_on() => s.bulk_copy(false, tx),
+        "Y" if s.bulk_on() => s.bulk_copy(true, tx),
+        "o" if s.bulk_on() => s.bulk_open(tx),
         "s" => s.open_menu(Menu::Status),
         "a" if s.selected.is_some() => s.menu = Some(Menu::Assignee),
         "f" => s.menu = Some(Menu::Filter),
@@ -332,6 +348,33 @@ pub fn scene_palette(s: &mut App) {
     if let Some(p) = s.palette.as_mut() {
         p.local = cards;
         p.remote_pending = false;
+    }
+}
+
+/// Three cards marked, the bulk status menu open with what each can reach.
+pub fn scene_bulk(s: &mut App) {
+    scene_demo(s);
+    // Known by their ids, as Jira's readings have them.
+    for c in s.lists.values_mut().flat_map(|l| l.cards.iter_mut()) {
+        c.id = format!("id-{}", c.key);
+    }
+    if let Some(mut d) = s.details.get(demo::TOP).cloned() {
+        d.card.id = format!("id-{}", d.card.key);
+        s.keep_detail(d, None, state::Source::Jira);
+    }
+    let keys: Vec<String> = s.visible_keys().into_iter().take(3).collect();
+    for k in &keys {
+        s.toggle_mark(k);
+    }
+    s.open_bulk_menu(Menu::BulkStatus); // as a person opens it; the answers below stand in for Jira's
+    let to = |id: &str, name: &str, cat| jbb_core::model::Transition { id: id.into(), name: name.into(), to: jbb_core::model::Status { id: name.into(), name: name.into(), category: cat } };
+    use jbb_core::model::Category::*;
+    for (i, k) in keys.iter().enumerate() {
+        let mut ts = vec![to("21", "Em revisão", InProgress), to("31", "Concluído", Done)];
+        if i == 0 {
+            ts.push(to("11", "A fazer", ToDo));
+        }
+        s.transitions.insert(k.clone(), ts);
     }
 }
 
