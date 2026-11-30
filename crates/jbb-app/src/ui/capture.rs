@@ -30,6 +30,8 @@ pub(super) struct Slots {
     /// The select open: a field's id.
     pub menu: for<'a> fn(&'a mut App) -> &'a mut Option<String>,
     pub submit: fn(&mut App),
+    /// What a user field left as is says it takes.
+    pub default: &'static str,
 }
 
 /// What a form holds now, for [`input`].
@@ -46,6 +48,7 @@ const SLOTS: Slots = Slots {
     picks: |s| &mut draft(s).picks,
     menu: |s| &mut draft(s).menu,
     submit: |s| s.submit_capture(false),
+    default: DEFAULT,
 };
 
 fn shown(c: &Capture) -> Shown<'_> {
@@ -285,11 +288,11 @@ pub(super) fn input(form: &Shown, slots: Slots, f: &Field, l: &Look, layer: &mut
         }
         // Jira's default when it has one; nobody only when Jira takes nobody (see `capture::values_of`).
         Input::User => {
-            let names: Vec<&str> = [(f.default, DEFAULT), (true, ME), (!f.required, NOBODY)].into_iter().filter_map(|(on, n)| on.then_some(n)).collect();
+            let names: Vec<&str> = [(f.default, slots.default), (true, ME), (!f.required, NOBODY)].into_iter().filter_map(|(on, n)| on.then_some(n)).collect();
             let current = match form.picks.get(&f.id).map(String::as_str).unwrap_or_default() {
                 capture::ME => Some(ME),
                 capture::NOBODY => Some(NOBODY),
-                _ if f.default => Some(DEFAULT),
+                _ if f.default => Some(slots.default),
                 _ if !f.required => Some(NOBODY),
                 _ => None,
             };

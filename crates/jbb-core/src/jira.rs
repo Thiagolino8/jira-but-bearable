@@ -20,9 +20,10 @@ pub use development::{DevelopmentItem, DevelopmentItems, DevelopmentKind, Develo
 pub enum Error {
     /// Jira answered with an error status; the message is Jira's own when it sent one.
     Http(u16, String),
-    /// Jira refused (400) naming the fields at fault, by id (its `errors`); the message is all
-    /// it said.
-    Fields { fields: Vec<String>, message: String },
+    /// Jira refused (400) for want of fields, by id: those it named (its `errors`, or labels its
+    /// message quotes), or, `guessed`, it named none and these are the transition's screen. The
+    /// message is all it said.
+    Fields { fields: Vec<String>, message: String, guessed: bool },
     /// Jira asked to slow down (429, or 503 with `Retry-After`): nothing was done. `retry_after`
     /// is how long it asked to wait, in seconds, when it said.
     RateLimited { status: u16, retry_after: Option<u64> },
@@ -324,6 +325,59 @@ fn issue(key: &str) -> Result<&str> {
     if looks_like_key(key) { Ok(key) } else { Err(Error::Invalid(format!("“{key}” não é uma chave de card (ex.: ABC-123)."))) }
 }
 
+/// The labels `message` quotes as fields' ("…", “…”, '…', ‘…’ or «…», with the word "campo" or
+/// "field" out of quotes before them in the same clause, from the last `.`, `;`, `!` or `?` out of
+/// quotes; or listed right after one: `, ` `e` `and` `ou` `or`), trimmed. Each line (one of Jira's messages, see `finish`) on its own. A quote inside
+/// another is part of it; an apostrophe (a `'` or `’` after a letter, or between letters) neither
+/// opens nor closes one.
+fn quoted_fields(message: &str) -> Vec<&str> {
+    message.lines().flat_map(quoted_in_line).collect()
+}
+
+/// [`quoted_fields`] of one line.
+fn quoted_in_line(line: &str) -> Vec<&str> {
+    const PAIRS: [(char, char); 5] = [('"', '"'), ('“', '”'), ('\'', '\''), ('‘', '’'), ('«', '»')];
+    let of_field = |plain: &str| plain.split(|c: char| !c.is_alphanumeric()).any(|w| matches!(w.to_lowercase().as_str(), "campo" | "campos" | "field" | "fields"));
+    let after_letter = |k: usize| line[..k].chars().next_back().is_some_and(char::is_alphanumeric);
+    let opens = |k: usize, c: char| PAIRS.iter().any(|(open, _)| *open == c) && !(c == '\'' && after_letter(k));
+    let closes = |k: usize, c: char, close: char| {
+        let before_letter = line[k + c.len_utf8()..].chars().next().is_some_and(char::is_alphanumeric);
+        c == close && !(matches!(c, '\'' | '’') && after_letter(k) && before_letter)
+    };
+    // Commas and conjunctions only: a `:` or `=` after a label leads to its value, not a field.
+    let listing = |plain: &str| plain.split(|c: char| c == ',' || c.is_whitespace()).all(|w| matches!(w.to_lowercase().as_str(), "" | "e" | "and" | "ou" | "or"));
+    let mut out = Vec::new();
+    // `field`: the clause, out of quotes, names a field since the last label taken; `taken`: the
+    // quote before was one.
+    let (mut at, mut field, mut taken) = (0, false, false);
+    while let Some((i, c)) = line[at..].char_indices().map(move |(k, c)| (at + k, c)).find(|&(k, c)| opens(k, c)) {
+        let plain = &line[at..i];
+        let asked = match plain.rfind(['.', ';', '!', '?']) {
+            Some(end) => {
+                field = of_field(&plain[end + 1..]);
+                field
+            }
+            None => {
+                field = field || of_field(plain);
+                field || (taken && listing(plain))
+            }
+        };
+        let close = PAIRS.iter().find(|(open, _)| *open == c).map_or(c, |&(_, close)| close);
+        let start = i + c.len_utf8();
+        let Some(end) = line[start..].char_indices().map(|(k, c)| (start + k, c)).find(|&(k, c)| closes(k, c, close)).map(|(k, _)| k) else {
+            at = start;
+            continue;
+        };
+        if asked {
+            out.push(line[start..end].trim());
+            field = false;
+        }
+        taken = asked;
+        at = end + close.len_utf8();
+    }
+    out
+}
+
 /// The fields of a `fields` object of `editmeta` or a transition's screen, keyed by id. An entry
 /// that isn't an object is still there, unsupported: only Jira knows what it takes.
 fn meta_fields(fields: &Value) -> Vec<capture::Field> {
@@ -410,9 +464,10 @@ impl Client {
             if let Some(map) = fields {
                 msgs.extend(map.iter().map(|(k, m)| format!("{k}: {}", m.as_str().unwrap_or_default())));
             }
-            let message = msgs.join(" ");
+            // One per line: each says its own thing (see `quoted_fields`).
+            let message = msgs.join("\n");
             return Err(match fields.filter(|m| code == 400 && !m.is_empty()) {
-                Some(map) => Error::Fields { fields: map.keys().cloned().collect(), message },
+                Some(map) => Error::Fields { fields: map.keys().cloned().collect(), message, guessed: false },
                 None => Error::Http(code, message),
             });
         }
@@ -1029,7 +1084,47 @@ impl Client {
         if !fields.is_empty() {
             body["fields"] = Value::Object(fields.clone());
         }
-        self.send("POST", &format!("/rest/api/3/issue/{}/transitions", issue_or_id(key)?), &body).map(drop)
+        let sent = self.send("POST", &format!("/rest/api/3/issue/{}/transitions", issue_or_id(key)?), &body).map(drop);
+        let Err(Error::Http(400, message)) = sent else { return sent };
+        // A workflow validator may name what it wants only in its message, by the field's label;
+        // or not at all: then the transition's screen is what Jira's own form would show.
+        let screen = self.transition_fields(key, id).ok();
+        if let Some(fields) = self.named_in(key, screen.as_deref(), &message) {
+            return Err(Error::Fields { fields, message, guessed: false });
+        }
+        let shown: Vec<String> = screen.into_iter().flatten().filter(|f| f.input != capture::Input::Unsupported).map(|f| f.id).collect();
+        Err(if shown.is_empty() { Error::Http(400, message) } else { Error::Fields { fields: shown, message, guessed: true } })
+    }
+
+    /// The ids of the fields `message` asks for by their whole label in quotes (`quoted_fields`):
+    /// each on the transition's `screen` (when read), else on card `key`. A label two fields share
+    /// names none.
+    fn named_in(&self, key: &str, screen: Option<&[capture::Field]>, message: &str) -> Option<Vec<String>> {
+        let mut wanted = quoted_fields(message);
+        wanted.sort_unstable();
+        wanted.dedup();
+        let mut ids = Vec::new();
+        // A label found here is done with, named or (shared) not; one absent is looked for next.
+        let mut resolve = |all: &[capture::Field], wanted: &mut Vec<&str>| {
+            wanted.retain(|label| {
+                let same: Vec<&capture::Field> = all.iter().filter(|f| f.name == *label).collect();
+                if let [f] = same[..] {
+                    ids.push(f.id.clone());
+                }
+                same.is_empty()
+            });
+        };
+        if !wanted.is_empty()
+            && let Some(screen) = screen
+        {
+            resolve(screen, &mut wanted);
+        }
+        if !wanted.is_empty()
+            && let Ok(card) = self.edit_fields(key)
+        {
+            resolve(&card, &mut wanted);
+        }
+        (!ids.is_empty()).then_some(ids)
     }
 
     /// The fields on the screen of transition `id` of card `key` (none when it has no screen);
@@ -1496,10 +1591,81 @@ mod tests {
     }
 
     #[test]
+    fn a_validator_naming_a_field_in_its_message_asks_for_it() {
+        let refusal = |text: &str| response("400 Bad Request", "Content-Type: application/json\r\n", &json!({ "errorMessages": [text], "errors": {} }).to_string());
+        let qa = json!({ "required": false, "name": "QA irá testar?", "schema": { "type": "option", "custom": "x:select" }, "allowedValues": [{ "id": "1", "value": "Sim" }] });
+        let team = json!({ "name": "Equipe", "schema": { "type": "string", "custom": "x:textfield" } });
+        let screen = json_response(json!({ "transitions": [{ "id": "9", "hasScreen": true, "fields": { "customfield_11472": qa, "customfield_9": team } }] }));
+        let edit = json_response(json!({ "fields": { "customfield_7": { "name": "Motivo da entrega", "schema": { "type": "string", "custom": "x:textfield" } } } }));
+        let wants = "Falta adicionar uma resposta para o campo \"QA irá testar?\"";
+        let both = "Preencha os campos “Motivo da entrega” e \"QA irá testar?\".";
+        let other = "O grupo \"Equipe\" não pode mover este card.";
+        let (client, server) = Server::start([
+            refusal(wants), screen.clone(),
+            refusal(both), screen.clone(), edit,
+            refusal(other), screen,
+        ]);
+        let e = client.transition("ACC-1", "9", &Map::new()).unwrap_err();
+        assert!(matches!(&e, Error::Fields { fields, guessed: false, .. } if fields == &["customfield_11472"]), "{e:?}");
+        assert_eq!(e.to_string(), format!("O Jira respondeu 400. {wants}"));
+        // Each label named where it is: on the screen, else on the card.
+        let e = client.transition("ACC-1", "9", &Map::new()).unwrap_err();
+        assert!(matches!(&e, Error::Fields { fields, guessed: false, .. } if fields == &["customfield_11472", "customfield_7"]), "{e:?}");
+        // A label quoted but not as a field's: the screen, as Jira's own form shows it.
+        let e = client.transition("ACC-1", "9", &Map::new()).unwrap_err();
+        assert!(matches!(&e, Error::Fields { fields, guessed: true, message } if fields == &["customfield_11472", "customfield_9"] && message == other), "{e:?}");
+        let screen = || request("GET", "/rest/api/3/issue/ACC-1/transitions?transitionId=9&expand=transitions.fields", Value::Null);
+        let post = || request("POST", "/rest/api/3/issue/ACC-1/transitions", json!({ "transition": { "id": "9" } }));
+        let edit = || request("GET", "/rest/api/3/issue/ACC-1/editmeta", Value::Null);
+        assert_eq!(server.finish(), [post(), screen(), post(), screen(), edit(), post(), screen()]);
+    }
+
+    #[test]
+    fn a_refusal_naming_nothing_asks_for_the_screen_or_stays_as_it_came() {
+        let refusal = || response("400 Bad Request", "", &json!({ "errorMessages": ["Transição inválida"] }).to_string());
+        let only_jira = json_response(json!({ "transitions": [{ "id": "9", "hasScreen": true, "fields": { "labels": { "name": "Labels", "schema": { "type": "array" } } } }] }));
+        let none = json_response(json!({ "transitions": [{ "id": "9", "hasScreen": false }] }));
+        let (client, _server) = Server::start([refusal(), only_jira, refusal(), none, refusal(), json_response(json!({ "transitions": [] }))]);
+        for _ in 0..3 {
+            let e = client.transition("ACC-1", "9", &Map::new()).unwrap_err();
+            assert!(matches!(&e, Error::Http(400, m) if m == "Transição inválida"), "{e:?}");
+        }
+    }
+
+    #[test]
+    fn a_label_two_fields_share_names_neither() {
+        let refusal = response("400 Bad Request", "", &json!({ "errorMessages": ["Preencha o campo \"Data\"."] }).to_string());
+        let field = |name: &str| json!({ "name": name, "schema": { "type": "date" } });
+        let screen = json_response(json!({ "transitions": [{ "id": "9", "hasScreen": true, "fields": { "customfield_1": field("Data"), "customfield_2": field("Data") } }] }));
+        let (client, server) = Server::start([refusal, screen]);
+        let e = client.transition("ACC-1", "9", &Map::new()).unwrap_err();
+        assert!(matches!(&e, Error::Fields { fields, guessed: true, .. } if fields == &["customfield_1", "customfield_2"]), "the whole screen: {e:?}");
+        assert_eq!(server.finish().len(), 2, "not looked for on the card, where a third may share it");
+    }
+
+    #[test]
+    fn quoted_fields_are_the_labels_quoted_as_fields() {
+        assert_eq!(quoted_fields("Falta adicionar uma resposta para o campo \"QA irá testar?\""), ["QA irá testar?"]);
+        assert_eq!(quoted_fields("Preencha o campo \"Critério 'Equipe'\"."), ["Critério 'Equipe'"]);
+        assert_eq!(quoted_fields("Field 'Story Points' is required; won't move « Sprint »."), ["Story Points"]);
+        assert_eq!(quoted_fields("O campo « Sprint » é obrigatório."), ["Sprint"]);
+        assert!(quoted_fields("O grupo \"Equipe\" não pode mover este card.").is_empty());
+        assert!(quoted_fields("O campo \"aberto").is_empty());
+        assert_eq!(quoted_fields("Please fill in the field 'Owner's approval'. Or ‘Owner’s note’ field."), ["Owner's approval"]);
+        assert_eq!(quoted_fields("Preencha os campos “Data” e \"Hora\"; o grupo \"Equipe\" não pode."), ["Data", "Hora"]);
+        assert_eq!(quoted_fields("Preencha o campo \"QA irá testar?\"\nO grupo \"Equipe\" não pode mover este card"), ["QA irá testar?"]);
+        assert_eq!(quoted_fields("Preencha o campo \"Data\nPreencha o campo \"Hora\"."), ["Hora"]);
+        assert!(quoted_fields("O grupo \"Time de campo\" não pode mover para \"Equipe\".").is_empty());
+        assert_eq!(quoted_fields("O campo \"Motivo da entrega\" deve ser preenchido pelo grupo \"QA\"."), ["Motivo da entrega"]);
+        assert_eq!(quoted_fields("Preencha o campo \"Equipe responsável\": \"QA\"; os campos \"Data\" E \"Hora\" também."), ["Equipe responsável", "Data", "Hora"]);
+        assert_eq!(quoted_fields("Fields \"A\", \"B\" and \"C\" are required, as is the field \"D\" for \"Ops\"."), ["A", "B", "C", "D"]);
+    }
+
+    #[test]
     fn only_a_bad_request_naming_fields_is_told_apart() {
         for (status, body, fields) in [
             ("400 Bad Request", json!({ "errors": { "summary": "obrigatório" } }), true),
-            ("400 Bad Request", json!({ "errorMessages": ["Transição inválida"], "errors": {} }), false),
+            ("400 Bad Request", json!({ "errorMessages": [], "errors": {} }), false),
             ("403 Forbidden", json!({ "errors": { "summary": "sem permissão" } }), false),
         ] {
             let (client, _server) = Server::start([response(status, "", &body.to_string())]);

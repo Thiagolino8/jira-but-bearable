@@ -4,7 +4,7 @@ use rune::{El, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, ScrollBar};
 
 use super::capture::{Shown, Slots, input, problem};
-use crate::state::{App, FieldsForm};
+use crate::state::{App, FieldsForm, on_move};
 use crate::theme::Look;
 
 fn form(s: &mut App) -> &mut FieldsForm {
@@ -17,6 +17,7 @@ const SLOTS: Slots = Slots {
     picks: |s| &mut form(s).picks,
     menu: |s| &mut form(s).menu,
     submit: App::submit_fields,
+    default: "Manter atual",
 };
 
 /// `room`: the window's height, about: the fields scroll past what fits.
@@ -26,9 +27,12 @@ pub fn view(s: &App, l: &Look, room: f32, layer: &mut Vec<El>) {
     // The selects' menus go above the dialog (they open over it).
     let mut menus = Vec::new();
     let shown = Shown { texts: &f.texts, picks: &f.picks, menu: f.menu.as_deref(), disabled: false };
+    let only_jira = |said: String| col().w_full().px(20.0).child(text(said).font(k.ty.ui).color(k.c.text_base).wrap());
+    let blocked = f.blocker().is_some() || f.shown().next().is_none();
     let body = match f.blocker() {
-        Some(b) => col().w_full().px(20.0).child(text(format!("{} só pode ser preenchido no Jira; mova o card por lá.", b.name)).font(k.ty.ui).color(k.c.text_base).wrap()),
-        None => col().key("fields-list").w_full().px(20.0).pb(4.0).gap(12.0).children(f.fields().map(|field| input(&shown, SLOTS, field, l, &mut menus))),
+        Some(b) => only_jira(format!("{} só pode ser preenchido no Jira; mova o card por lá.", b.name)),
+        None if blocked => only_jira("Nenhum campo desta mudança pode ser preenchido aqui; mova o card pelo Jira.".to_owned()),
+        None => col().key("fields-list").w_full().px(20.0).pb(4.0).gap(12.0).children(f.shown().map(|field| input(&shown, SLOTS, &on_move(field), l, &mut menus))),
     };
     let fields = col().key("fields-scroll").w_full().max_h((room - 220.0).max(160.0)).scroll(rune::ScrollSpec { stick_bottom: false }).child(body).scroll_bar(k);
     // Above the buttons, out of the scrolling (the screen reader hears it from `poll`).
@@ -37,7 +41,7 @@ pub fn view(s: &App, l: &Look, room: f32, layer: &mut Vec<El>) {
     let send = Button::new("Mover")
         .variant(ButtonVariant::Submit)
         .control_size(ControlSize::Regular)
-        .disabled(f.blocker().is_some())
+        .disabled(blocked)
         .shortcut("mod+enter")
         .on_press(|s: &mut App| s.submit_fields());
     let send = if s.shortcuts_visible && f.menu.is_none() { send.show_shortcut() } else { send };
@@ -52,7 +56,7 @@ pub fn view(s: &App, l: &Look, room: f32, layer: &mut Vec<El>) {
     };
     // Its own key per card: a press begun on one form never lands on the next one's controls.
     Dialog::new(format!("fields-{}", f.key), format!("Mover {} para {}", f.key, f.transition.to.name))
-        .description(format!("O Jira pede estes campos para essa mudança. Esc cancela.{saved}{waiting}"))
+        .description(format!("Campos desta mudança no Jira; o motivo da recusa aparece abaixo. Esc cancela.{saved}{waiting}"))
         .close_label("Fechar")
         .open(true)
         .fit()
