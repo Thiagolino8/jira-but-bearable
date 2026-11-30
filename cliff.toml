@@ -1,0 +1,41 @@
+[changelog]
+header = """
+# Changelog
+
+As mudanças seguem a estrutura do [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/).
+
+"""
+body = """
+{% if version -%}
+## [{{ version | trim_start_matches(pat="v") }}](https://github.com/Thiagolino8/jira-but-bearable/{% if previous.version %}compare/{{ previous.version }}...{{ version }}{% else %}releases/tag/{{ version }}{% endif %}) - {{ timestamp | date(format="%Y-%m-%d") }}
+{% else -%}
+## Não publicado
+{% endif %}
+{% if version and not commits %}
+Esta versão não tem alterações registradas no changelog.
+{% endif %}
+{% for group, commits in commits | group_by(attribute="group") %}
+### {{ group }}
+
+{% for commit in commits -%}
+- {% if commit.breaking %}**Mudança incompatível.** {% endif %}{{ commit.message | upper_first }}{% if commit.breaking_description and commit.breaking_description != commit.message %}. {{ commit.breaking_description | upper_first }}{% endif %}
+{% endfor -%}
+{% endfor %}
+"""
+trim = true
+format = true
+
+[git]
+conventional_commits = true
+filter_unconventional = true
+use_branch_tags = true
+tag_pattern = '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'
+commit_parsers = [
+  { message = '^fix\(segurança\)[!:]', group = "Segurança" },
+  { field = "breaking", pattern = "^true$", group = "Modificado" },
+  { message = '^fix\(ci\):', skip = true },
+  { message = '^feat[(:]', group = "Adicionado" },
+  { message = '^fix[(:]', group = "Corrigido" },
+  { message = '^(perf|revert)[(:]', group = "Modificado" },
+  { message = '.*', skip = true },
+]
