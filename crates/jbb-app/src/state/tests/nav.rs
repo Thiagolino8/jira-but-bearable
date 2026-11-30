@@ -155,6 +155,7 @@ fn shortcuts_stay_off_with_modifiers_or_while_typing() {
 }
 
 fn hold_modifiers(rt: &mut Runtime<App>, mods: Mods) {
+    rt.physical_input(rune::PhysicalInput::Modifiers(mods));
     rt.update(|s, tx| crate::shell::on_modifiers(s, mods, tx));
     rt.frame(TICK);
 }
@@ -214,6 +215,25 @@ fn a_modifier_chord_cancels_the_hold_until_release() {
         advance(&mut rt, 1.1);
         assert!(rt.find("global-shortcuts").is_none());
     }
+    hold_modifiers(&mut rt, Mods::default());
+    hold_modifiers(&mut rt, ctrl());
+    advance(&mut rt, 1.01);
+    assert!(rt.find("global-shortcuts").is_some());
+}
+
+#[test]
+fn a_modified_click_marks_the_row_and_cancels_shortcut_hints() {
+    let mut rt = demo();
+    hold_modifiers(&mut rt, ctrl());
+    advance(&mut rt, 0.5);
+    let (x, y) = rt.find("row-PAG-1230").expect("row is built");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(TICK);
+    assert!(rt.state.is_marked("PAG-1230"));
+    advance(&mut rt, 1.1);
+    assert!(rt.find("global-shortcuts").is_none());
+
     hold_modifiers(&mut rt, Mods::default());
     hold_modifiers(&mut rt, ctrl());
     advance(&mut rt, 1.01);

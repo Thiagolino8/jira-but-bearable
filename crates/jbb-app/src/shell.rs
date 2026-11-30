@@ -178,12 +178,16 @@ pub fn observe_shortcut_chord(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if (ev.mods.ctrl || ev.mods.cmd)
         && (!matches!(s.shortcut_hold, ShortcutHold::Idle) || held.ctrl || held.cmd)
     {
-        s.shortcut_hold = ShortcutHold::Cancelled;
-        if s.shortcuts_visible {
-            tx.request_poll();
-        }
+        cancel_shortcut_hold(s, tx);
     }
     false
+}
+
+pub fn cancel_shortcut_hold(s: &mut App, tx: &mut Tx) {
+    s.shortcut_hold = ShortcutHold::Cancelled;
+    if s.shortcuts_visible {
+        tx.request_poll();
+    }
 }
 
 pub fn on_key_preview(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
