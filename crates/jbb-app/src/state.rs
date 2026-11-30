@@ -20,12 +20,14 @@ use crate::filters::{Choice, Dim, Edit, Filters, Saved};
 mod board;
 mod bulk;
 mod capture;
+mod fields;
 mod inbox;
 #[cfg(test)]
 mod tests;
 pub use board::{BOARD_PAD, BoardCatalog, Dragging, Move, MoveChoice};
 pub use bulk::{Bulk, cards};
 pub use capture::Capture;
+pub use fields::FieldsForm;
 pub use inbox::{Inbox, VIEW as INBOX};
 
 /// Details kept in memory; the cache on disk keeps the rest.
@@ -500,6 +502,10 @@ pub struct App {
     development_asked: HashSet<String>,
     /// The quick capture's draft, kept while the form is closed.
     pub capture: Option<Capture>,
+    /// The fields Jira asked for to take a transition, being filled.
+    pub fields_form: Option<FieldsForm>,
+    /// Other cards' forms, shown once that one closes.
+    pub fields_waiting: VecDeque<FieldsForm>,
     /// The draft of a session Jira refused (the token went stale), with its site and account:
     /// back once the same account signs in on the same site, else dropped.
     held_capture: Option<(String, String, Capture)>,
@@ -726,6 +732,8 @@ impl App {
             development_waiting: None,
             development_asked: HashSet::new(),
             capture: None,
+            fields_form: None,
+            fields_waiting: VecDeque::new(),
             held_capture: None,
             capture_project: None,
             status_reqs: HashMap::new(),
@@ -1795,19 +1803,28 @@ impl App {
         self.pending.get(key).map(|p| p.id)
     }
 
+    /// Takes transition `t` of the selected card, from where it shows (Jira must still have it
+    /// there: a refusal's form starts from there too).
     pub fn transition(&mut self, t: &Transition) {
         let Some(key) = self.selected.clone() else { return };
-        self.transition_of(&key, t, None);
+        let was = self.card(&key).cloned();
+        self.transition_of(&key, t, was.as_ref());
     }
 
     /// Takes transition `t` of card `key`; whether it went (none while another change settles).
     /// `was`: the card as the person moved it, which Jira must still have under that key, in
     /// that status (none: not checked).
     pub fn transition_of(&mut self, key: &str, t: &Transition, was: Option<&Card>) -> bool {
-        let was = was.map(|c| Box::new(crate::engine::Was { issue: c.id.clone(), status: c.status.id.clone() }));
+        self.transition_with(key, t, was.map(|c| crate::engine::Was { issue: c.id.clone(), status: c.status.id.clone() }), None)
+    }
+
+    /// [`App::transition_of`], with `was` as Jira had it, and the values `fill` (see
+    /// [`crate::engine::Fill`]).
+    fn transition_with(&mut self, key: &str, t: &Transition, was: Option<crate::engine::Was>, fill: Option<crate::engine::Fill>) -> bool {
+        let was = was.map(Box::new);
         let Some(key) = self.change_card_of(key, Field::Status(t.to.clone())) else { return false };
         self.forget_status(&key);
-        self.engine.send(Cmd::Transition { key, id: t.id.clone(), to: t.to.name.clone(), was });
+        self.engine.send(Cmd::Transition { key, transition: Box::new(t.clone()), was, fill: fill.map(Box::new) });
         true
     }
 
@@ -2616,6 +2633,8 @@ impl App {
         self.development_waiting = None;
         self.development_asked.clear();
         self.capture = None;
+        self.fields_form = None;
+        self.fields_waiting.clear();
         self.capture_project = None;
         self.status_asked.clear();
         self.advancing.clear();
@@ -2780,6 +2799,7 @@ impl App {
                     }
                 }
             }
+            Ev::Fields { key, was, transition, fields, saved } => self.on_fields(key, was, transition, fields, &saved),
             Ev::CaptureKinds { project, kinds } => self.on_capture_kinds(project, kinds),
             Ev::CaptureFields { project, kind, fields } => self.on_capture_fields(project, kind, fields),
             Ev::CaptureParent { key, card } => self.on_capture_parent(key, card),
@@ -3240,8 +3260,11 @@ impl App {
                 // A change sent with others (see `bulk`): one toast for all, the list read again
                 // once the last answers.
                 let batch = if change == Change::Card && !walked { self.batch_answered(&key, &result) } else { None };
+                // A refusal for want of fields shows in their form instead.
+                let in_form = change == Change::Card && self.fields_answered(&key, result.as_ref().err().map(String::as_str), result.is_ok() || walk_id.is_some());
                 match (batch, result) {
                     (Some(_), _) => {}
+                    (None, Err(_)) if in_form => {}
                     (None, Ok(())) => self.toast(what, false),
                     (None, Err(e)) => self.toast(e, true),
                 }

@@ -1,7 +1,9 @@
 //! The quick capture form (Ctrl N): project, type, and the fields Jira asks for.
 
+use std::collections::BTreeMap;
+
 use jbb_core::capture::{self, Field, Input};
-use rune::{El, KeyEvent, Tx, col, row, text};
+use rune::{El, KeyEvent, TextEdit, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, ScrollBar, Select, SelectAppearance, Loader, TextArea, TextInput};
 
 use crate::state::{App, Capture};
@@ -17,12 +19,45 @@ fn draft(s: &mut App) -> &mut Capture {
     s.capture.as_mut().expect("capturing")
 }
 
+/// Where a form keeps what's typed and chosen in it, for [`input`].
+#[derive(Clone, Copy)]
+pub(super) struct Slots {
+    /// Its elements' keys start so.
+    pub prefix: &'static str,
+    pub texts: for<'a> fn(&'a mut App) -> &'a mut BTreeMap<String, TextEdit>,
+    /// Chosen options and users, by field id (see `capture::values_of`).
+    pub picks: for<'a> fn(&'a mut App) -> &'a mut BTreeMap<String, String>,
+    /// The select open: a field's id.
+    pub menu: for<'a> fn(&'a mut App) -> &'a mut Option<String>,
+    pub submit: fn(&mut App),
+}
+
+/// What a form holds now, for [`input`].
+pub(super) struct Shown<'a> {
+    pub texts: &'a BTreeMap<String, TextEdit>,
+    pub picks: &'a BTreeMap<String, String>,
+    pub menu: Option<&'a str>,
+    pub disabled: bool,
+}
+
+const SLOTS: Slots = Slots {
+    prefix: "capture",
+    texts: |s| &mut draft(s).texts,
+    picks: |s| &mut draft(s).picks,
+    menu: |s| &mut draft(s).menu,
+    submit: |s| s.submit_capture(false),
+};
+
+fn shown(c: &Capture) -> Shown<'_> {
+    Shown { texts: &c.texts, picks: &c.picks, menu: c.menu.as_deref(), disabled: c.sending }
+}
+
 /// Ctrl Enter sends from any field; Enter too from a one-line one. A held key sends once.
-fn keys(one_line: bool) -> impl Fn(&mut App, &KeyEvent, &mut Tx) -> bool + 'static {
+fn keys(submit: fn(&mut App), one_line: bool) -> impl Fn(&mut App, &KeyEvent, &mut Tx) -> bool + 'static {
     move |s: &mut App, ev: &KeyEvent, tx: &mut Tx| {
         if ev.key == rune::Key::Enter && (one_line || ev.mods.ctrl || ev.mods.cmd) {
             if !tx.key_repeat() {
-                s.submit_capture(false);
+                submit(s);
             }
             return true;
         }
@@ -45,7 +80,7 @@ pub fn view(s: &App, l: &Look, room: f32, layer: &mut Vec<El>) {
         .disabled(c.sending || c.unsure())
         .on_edit(|s: &mut App| &mut draft(s).project)
         .on_change(|s: &mut App, tx: &mut Tx| s.capture_edited(tx))
-        .on_key(keys(true))
+        .on_key(keys(SLOTS.submit, true))
         .build(k)
         .key("capture-project");
     body = body.child(labeled(l, "Projeto", project));
@@ -169,83 +204,89 @@ pub fn view(s: &App, l: &Look, room: f32, layer: &mut Vec<El>) {
     layer.append(&mut menus);
 }
 
-/// Field `id`'s text in the draft.
-fn text_of(id: String) -> impl for<'a> Fn(&'a mut App) -> &'a mut rune::TextEdit + 'static {
-    move |s| draft(s).texts.entry(id.clone()).or_insert_with(|| rune::TextEdit::new(""))
-}
-
 fn toggle(s: &mut App, menu: &str) {
     let c = draft(s);
     c.menu = if c.menu.as_deref() == Some(menu) { None } else { Some(menu.to_owned()) };
 }
 
+/// The draft's field `f`: the parent with the card it names, any other as [`input`] has it.
 fn field(c: &Capture, f: &Field, l: &Look, layer: &mut Vec<El>) -> El {
+    if f.input != Input::Parent {
+        return input(&shown(c), SLOTS, f, l, layer);
+    }
     let k = &l.k;
-    let name = if f.needed() { format!("{} *", f.name) } else { f.name.clone() };
+    let found = match c.parent() {
+        None if c.parent_key().is_some() => Some(text("Procurando…").font(k.ty.small).color(k.c.text_faint)),
+        None => None,
+        Some(Ok(p)) => Some(text(format!("{} · {}", p.key, p.summary)).font(k.ty.small).color(k.c.text_muted).wrap()),
+        Some(Err(e)) => Some(text(e.clone()).font(k.ty.small).color(k.c.danger.fg).wrap()),
+    };
+    let typed = text_input(&shown(c), SLOTS, f, "ABC-123").on_change(|s: &mut App, tx: &mut Tx| s.capture_edited(tx)).build(k).key(format!("capture-{}", f.id)).required(f.needed());
+    labeled(l, &title(f), col().w_full().gap(4.0).child(typed).children(found))
+}
+
+/// The field's name, marked when the form must fill it.
+fn title(f: &Field) -> String {
+    if f.needed() { format!("{} *", f.name) } else { f.name.clone() }
+}
+
+/// A one-line editor of field `f`'s text.
+fn text_input(form: &Shown, slots: Slots, f: &Field, placeholder: &str) -> TextInput {
     // The editor's own name says it's required: Rune's text fields take no required state.
     let spoken = if f.needed() { format!("{}, obrigatório", f.name) } else { f.name.clone() };
-    let key = format!("capture-{}", f.id);
-    let edit = text_of(f.id.clone());
     let id = f.id.clone();
-    let empty = rune::TextEdit::new("");
-    let typed = c.texts.get(&f.id).unwrap_or(&empty);
+    TextInput::new(form.texts.get(&f.id).unwrap_or(&TextEdit::new("")))
+        .label(spoken)
+        .placeholder(placeholder.to_owned())
+        .width(None)
+        .disabled(form.disabled)
+        .on_edit(move |s: &mut App| (slots.texts)(s).entry(id.clone()).or_insert_with(|| TextEdit::new("")))
+        .on_key(keys(slots.submit, true))
+}
+
+/// Field `f` of a form, labeled: an editor or a select, by what Jira takes in it.
+pub(super) fn input(form: &Shown, slots: Slots, f: &Field, l: &Look, layer: &mut Vec<El>) -> El {
+    let k = &l.k;
+    let key = format!("{}-{}", slots.prefix, f.id);
     let input = match &f.input {
-        Input::Text | Input::Date => TextInput::new(typed)
-            .label(spoken.clone())
-            .placeholder(if f.input == Input::Date { "AAAA-MM-DD" } else { "" })
-            .width(None)
-            .disabled(c.sending)
-            .on_edit(edit)
-            .on_key(keys(true))
-            .build(k)
-            .key(key)
-            .required(f.needed()),
-        Input::LongText => TextArea::new(typed)
-            .label(spoken.clone())
-            .placeholder("Markdown funciona.")
-            .width(None)
-            .auto_grow(3, 10)
-            .disabled(c.sending)
-            .on_edit(edit)
-            // Return in a paragraph would submit (nothing): a new line, as everywhere in it.
-            .on_submit(move |s: &mut App, _: &mut Tx| draft(s).texts.entry(id.clone()).or_insert_with(|| rune::TextEdit::new("")).insert("\n"))
-            .on_key(keys(false))
-            .build(k)
-            .key(key)
-            .required(f.needed()),
-        Input::Parent => {
-            let found = match c.parent() {
-                None if c.parent_key().is_some() => Some(text("Procurando…").font(k.ty.small).color(k.c.text_faint)),
-                None => None,
-                Some(Ok(p)) => Some(text(format!("{} · {}", p.key, p.summary)).font(k.ty.small).color(k.c.text_muted).wrap()),
-                Some(Err(e)) => Some(text(e.clone()).font(k.ty.small).color(k.c.danger.fg).wrap()),
+        Input::Text | Input::Date | Input::Number | Input::Parent => {
+            let placeholder = match f.input {
+                Input::Date => "AAAA-MM-DD",
+                Input::Parent => "ABC-123",
+                _ => "",
             };
-            let input = TextInput::new(typed)
-                .label(spoken.clone())
-                .placeholder("ABC-123")
+            text_input(form, slots, f, placeholder).build(k).key(key).required(f.needed())
+        }
+        Input::LongText => {
+            let (edit, id) = (f.id.clone(), f.id.clone());
+            let spoken = if f.needed() { format!("{}, obrigatório", f.name) } else { f.name.clone() };
+            TextArea::new(form.texts.get(&f.id).unwrap_or(&TextEdit::new("")))
+                .label(spoken)
+                .placeholder("Markdown funciona.")
                 .width(None)
-                .disabled(c.sending)
-                .on_edit(edit)
-                .on_change(|s: &mut App, tx: &mut Tx| s.capture_edited(tx))
-                .on_key(keys(true))
+                .auto_grow(3, 10)
+                .disabled(form.disabled)
+                .on_edit(move |s: &mut App| (slots.texts)(s).entry(edit.clone()).or_insert_with(|| TextEdit::new("")))
+                // Return in a paragraph would submit (nothing): a new line, as everywhere in it.
+                .on_submit(move |s: &mut App, _: &mut Tx| (slots.texts)(s).entry(id.clone()).or_insert_with(|| TextEdit::new("")).insert("\n"))
+                .on_key(keys(slots.submit, false))
                 .build(k)
                 .key(key)
-                .required(f.needed());
-            col().w_full().gap(4.0).child(input).children(found)
+                .required(f.needed())
         }
         Input::Choice(options) => {
             let names: Vec<&str> = (!f.needed()).then_some(NONE).into_iter().chain(options.iter().map(|(_, n)| n.as_str())).collect();
-            let current = c.picks.get(&f.id).and_then(|v| options.iter().find(|(id, _)| id == v)).map(|(_, n)| n.as_str());
+            let current = form.picks.get(&f.id).and_then(|v| options.iter().find(|(id, _)| id == v)).map(|(_, n)| n.as_str());
             let (id, options) = (f.id.clone(), options.clone());
-            select(c, f, &names, current, k, layer, move |s: &mut App, chosen: &str| {
+            select(form, slots, f, &names, current, k, layer, move |s: &mut App, chosen: &str| {
                 let v = options.iter().find(|(_, n)| n == chosen).map(|(id, _)| id.clone()).unwrap_or_default();
-                draft(s).picks.insert(id.clone(), v);
+                (slots.picks)(s).insert(id.clone(), v);
             })
         }
-        // Jira's default when it has one; nobody only when Jira takes nobody (see `capture::body`).
+        // Jira's default when it has one; nobody only when Jira takes nobody (see `capture::values_of`).
         Input::User => {
             let names: Vec<&str> = [(f.default, DEFAULT), (true, ME), (!f.required, NOBODY)].into_iter().filter_map(|(on, n)| on.then_some(n)).collect();
-            let current = match c.picks.get(&f.id).map(String::as_str).unwrap_or_default() {
+            let current = match form.picks.get(&f.id).map(String::as_str).unwrap_or_default() {
                 capture::ME => Some(ME),
                 capture::NOBODY => Some(NOBODY),
                 _ if f.default => Some(DEFAULT),
@@ -253,39 +294,40 @@ fn field(c: &Capture, f: &Field, l: &Look, layer: &mut Vec<El>) -> El {
                 _ => None,
             };
             let id = f.id.clone();
-            select(c, f, &names, current, k, layer, move |s: &mut App, chosen: &str| {
+            select(form, slots, f, &names, current, k, layer, move |s: &mut App, chosen: &str| {
                 let v = match chosen {
                     ME => capture::ME,
                     NOBODY => capture::NOBODY,
                     _ => "",
                 };
-                draft(s).picks.insert(id.clone(), v.to_owned());
+                (slots.picks)(s).insert(id.clone(), v.to_owned());
             })
         }
         // Only a required one shows, and it blocks the form (see `capture::blocker`).
         Input::Unsupported => rune::el(),
     };
-    labeled(l, &name, input)
+    labeled(l, &title(f), input)
 }
 
-fn select(c: &Capture, f: &Field, names: &[&str], current: Option<&str>, k: &rune_kit::Kit, layer: &mut Vec<El>, pick: impl Fn(&mut App, &str) + Clone + 'static) -> El {
+#[expect(clippy::too_many_arguments, reason = "the form, the field and its options")]
+fn select(form: &Shown, slots: Slots, f: &Field, names: &[&str], current: Option<&str>, k: &rune_kit::Kit, layer: &mut Vec<El>, pick: impl Fn(&mut App, &str) + Clone + 'static) -> El {
     let (open, close) = (f.id.clone(), f.id.clone());
-    Select::new(format!("capture-{}", f.id), names)
+    Select::new(format!("{}-{}", slots.prefix, f.id), names)
         .label(f.name.clone())
         .appearance(SelectAppearance::Field)
         .fill()
         .current(current)
-        .open(c.menu.as_deref() == Some(f.id.as_str()))
-        .disabled(c.sending)
-        .on_toggle(move |s: &mut App| toggle(s, &open))
+        .open(form.menu == Some(f.id.as_str()))
+        .disabled(form.disabled)
+        .on_toggle(move |s: &mut App| {
+            let menu = (slots.menu)(s);
+            *menu = if menu.as_deref() == Some(open.as_str()) { None } else { Some(open.clone()) };
+        })
         .on_close(move |s: &mut App| {
-            let c = draft(s);
-            if c.menu.as_deref() == Some(close.as_str()) {
-                c.menu = None;
-            }
+            (slots.menu)(s).take_if(|m| *m == close);
         })
         .on_choose(move |s: &mut App, chosen: &str, _: &mut Tx| {
-            draft(s).menu = None;
+            *(slots.menu)(s) = None;
             pick(s, chosen);
         })
         .build(k, layer)
@@ -300,7 +342,7 @@ fn waiting(l: &Look, what: &str) -> El {
     row().gap(8.0).center_y().child(Loader::new().build(&l.k)).child(text(what.to_owned()).font(l.k.ty.small).color(l.k.c.text_muted))
 }
 
-fn problem(l: &Look, e: &str) -> El {
+pub(super) fn problem(l: &Look, e: &str) -> El {
     text(e.to_owned()).key("capture-problem").font(l.k.ty.small).color(l.k.c.danger.fg).wrap()
 }
 

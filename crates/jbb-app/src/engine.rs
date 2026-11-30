@@ -143,12 +143,58 @@ fn shown_visits(cache: &Store, visits: &[jbb_core::state_db::Visit]) -> Vec<Card
     cards
 }
 
+/// A move Jira refused for want of fields.
+#[derive(Debug, Default)]
+struct Refusal {
+    /// The fields it named, by id.
+    bad: Vec<String>,
+    /// Named setting them on the card (before the move), not by the move.
+    on_edit: bool,
+    /// Fields set on the card before the move was refused, by id.
+    saved: Vec<String>,
+}
+
+/// What to ask for before a transition Jira refused naming fields `bad`: each on its `screen`,
+/// else among the fields editing the card may set (`editable`; only there when `on_edit`: the
+/// card refused them), else one only Jira's own form fills. Required, whatever the field's settings
+/// say (a workflow validator may demand it).
+fn needed(mut screen: Vec<capture::Field>, mut editable: Vec<capture::Field>, bad: &[String], on_edit: bool) -> Vec<Needed> {
+    let take = |from: &mut Vec<capture::Field>, id: &str| from.iter().position(|f| f.id == id).map(|at| from.swap_remove(at));
+    bad.iter()
+        .map(|b| {
+            // Refused setting it on the card: only the card's edit screen says how to.
+            let found = if on_edit { take(&mut editable, b).map(|f| (f, false)) } else { take(&mut screen, b).map(|f| (f, true)).or_else(|| take(&mut editable, b).map(|f| (f, false))) };
+            let (field, screen) = match found {
+                Some(found) => found,
+                None => (capture::Field { id: b.clone(), name: b.clone(), input: capture::Input::Unsupported, required: true, default: false }, false),
+            };
+            Needed { field: capture::Field { required: true, default: false, ..field }, screen }
+        })
+        .collect()
+}
+
 /// The card a write was meant for, as the window showed it: the issue (by id) and its status
 /// (by id), each empty when not known.
 #[derive(Clone, Debug, Default)]
 pub struct Was {
     pub issue: String,
     pub status: String,
+}
+
+/// Values a transition takes along (as Jira takes them, by field id): those on its screen go
+/// with it; the rest are set on the card first.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Fill {
+    pub screen: serde_json::Map<String, serde_json::Value>,
+    pub edit: serde_json::Map<String, serde_json::Value>,
+}
+
+/// A field Jira asks for before taking a transition; `screen`: on the transition's own screen
+/// (else set on the card first, see [`Fill`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Needed {
+    pub field: capture::Field,
+    pub screen: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -166,9 +212,9 @@ pub enum Cmd {
     /// `req` numbers the asking (see `App::status_req`): only the latest one's answer counts.
     /// With `issue` (an id; empty: none), that issue's, whatever key it has now.
     Transitions { key: String, req: u64, issue: String },
-    /// Takes transition `id` of card `key`; with `was`, of that issue (by id, whatever key it has
-    /// now) once Jira says it's still in that status.
-    Transition { key: String, id: String, to: String, was: Option<Box<Was>> },
+    /// Takes `transition` of card `key`; with `was`, of that issue (by id, whatever key it has
+    /// now) once Jira says it's still in that status; with `fill`, those values too.
+    Transition { key: String, transition: Box<Transition>, was: Option<Box<Was>>, fill: Option<Box<Fill>> },
     /// The boards that show the card and map its current status (their columns cached per
     /// session and project).
     Columns { key: String, project: String, status: String, req: u64 },
@@ -304,6 +350,11 @@ pub enum Ev {
     DevelopmentSummary { issue: String, summary: Result<DevelopmentSummary, String> },
     Development { issue: String, found: Result<Option<jbb_core::github::Found>, String> },
     DevelopmentSkipped { issue: String },
+    /// Jira refused `transition` of card `key` for want of these fields; `was`: the card's issue
+    /// and status the move started from, where taking it again starts from (empty: unknown, the
+    /// form only offers Jira's). `saved`: fields set on the card before the refusal, by id. The
+    /// refusal's own `Changed` comes next.
+    Fields { key: String, was: Was, transition: Transition, fields: Vec<Needed>, saved: Vec<String> },
     CaptureKinds { project: String, kinds: Result<(String, Vec<capture::Kind>), String> },
     CaptureFields { project: String, kind: String, fields: Result<Vec<capture::Field>, String> },
     /// What came of draft `draft`'s creation; `project` where it was sent.
@@ -1032,7 +1083,8 @@ impl Engine {
     /// `seen`: the last status read from Jira, or that Jira accepted a move to. `issue`: the card's
 /// id, once read.
     #[expect(clippy::too_many_arguments, reason = "the fields of `Cmd::Advance`, borrowed")]
-    fn advance(&self, id: u64, client: &Client, key: &str, shown: &Board, column: &str, (from, was): (&str, &str), seen: &mut Option<Status>, issue: &mut String) -> Result<usize, String> {
+    /// `refused`: the move Jira refused for want of fields, and their ids.
+    fn advance(&self, id: u64, client: &Client, key: &str, shown: &Board, column: &str, (from, was): (&str, &str), seen: &mut Option<Status>, issue: &mut String, refused: &mut Option<(Transition, Refusal)>) -> Result<usize, String> {
         let log = |what: &str, e: &dyn std::fmt::Display, last: &str| {
             eprintln!("jbb: avanço de {key}: {what}: {e}");
             format!("{key}: não deu para {what} no Jira (último status confirmado: {last})")
@@ -1143,7 +1195,12 @@ impl Engine {
                         n => format!("{key} foi para {} por outra mudança depois de {n} {} do avanço; parei antes do próximo", now.name, if n == 1 { "passo" } else { "passos" }),
                     });
                 }
-                client.transition(&at, &t.id).map_err(|e| log(&format!("mover para {}", t.to.name), &e, &last))?;
+                client.transition(&at, &t.id, &serde_json::Map::new()).map_err(|e| {
+                    if let jbb_core::Error::Fields { fields, .. } = &e {
+                        *refused = Some((t.clone(), Refusal { bad: fields.clone(), ..Refusal::default() }));
+                    }
+                    log(&format!("mover para {}", t.to.name), &e, &last)
+                })?;
                 *seen = Some(t.to.clone());
                 // Jira took the move: that's where it is, whatever fails next.
                 last.clone_from(&t.to.name);
@@ -1151,6 +1208,22 @@ impl Engine {
             steps += 1;
             expected = Some(t.to.clone());
         }
+    }
+
+    /// Jira refused `transition` of card `key` (`issue`: its id or key) as `refusal` says: what
+    /// to fill goes to the window ([`Ev::Fields`]), with where the move started (`was`, when
+    /// whole; else read now). Whatever can't be read leaves the fields to Jira's own form.
+    #[expect(clippy::too_many_arguments, reason = "the refused move and where it started")]
+    fn ask_fields(&self, id: u64, client: &Client, key: &str, issue: &str, was: Option<Was>, transition: Transition, refusal: Refusal) {
+        let read = || client.status_of(issue).ok().filter(|(_, id)| !id.is_empty()).map(|(status, issue)| Was { issue, status: status.id });
+        let was = was.filter(|w| !w.issue.is_empty() && !w.status.is_empty()).or_else(read);
+        let screen = was.as_ref().and_then(|_| client.transition_fields(issue, &transition.id).ok());
+        let elsewhere = refusal.on_edit || screen.as_ref().is_some_and(|s| refusal.bad.iter().any(|b| !s.iter().any(|f| f.id == *b)));
+        let editable = if elsewhere && screen.is_some() { client.edit_fields(issue).unwrap_or_default() } else { Vec::new() };
+        let fields = needed(screen.unwrap_or_default(), editable, &refusal.bad, refusal.on_edit);
+        // Nowhere to start from: only Jira's form (the fields stay unsupported, sending refused).
+        let fields = if was.is_some() { fields } else { fields.into_iter().map(|n| Needed { field: capture::Field { input: capture::Input::Unsupported, ..n.field }, ..n }).collect() };
+        self.emit_in(id, Ev::Fields { key: key.to_owned(), was: was.unwrap_or_default(), transition, fields, saved: refusal.saved });
     }
 
     /// The boards of `project`, cached when the list is complete. A board found unusable meanwhile
@@ -1746,18 +1819,43 @@ impl Engine {
                 let list = client.transitions(if issue.is_empty() { &key } else { &issue }).map_err(|e| e.to_string());
                 self.emit_in(id, Ev::Transitions { key, req, list });
             }
-            Cmd::Transition { key, id: transition, to, was } => {
+            Cmd::Transition { key, transition, was, fill } => {
+                let target = was.as_ref().map_or(key.as_str(), |w| if w.issue.is_empty() { key.as_str() } else { w.issue.as_str() });
+                let fill = fill.map(|f| *f).unwrap_or_default();
+                let mut refused: Option<Refusal> = None;
                 let result = self.write(id, || {
-                    let target = was.as_ref().map_or(key.as_str(), |w| if w.issue.is_empty() { key.as_str() } else { w.issue.as_str() });
-                    if let Some(was) = was.as_ref().filter(|w| !w.status.is_empty()) {
-                        let (now, _) = client.status_of(target).map_err(|e| e.to_string())?;
-                        if now.id != was.status {
-                            return Err(format!("{key} está em {} no Jira, não onde estava; nada foi movido", now.name));
+                    // Still where the person moved it from: before setting fields, and again
+                    // before the move (someone may move it in between).
+                    let still = || -> Result<(), String> {
+                        if let Some(was) = was.as_ref().filter(|w| !w.status.is_empty()) {
+                            let (now, _) = client.status_of(target).map_err(|e| e.to_string())?;
+                            if now.id != was.status {
+                                return Err(format!("{key} está em {} no Jira, não onde estava; nada foi movido", now.name));
+                            }
                         }
+                        Ok(())
+                    };
+                    let note = |e: jbb_core::Error, refusal: Refusal, refused: &mut Option<Refusal>| {
+                        if let jbb_core::Error::Fields { fields, .. } = &e {
+                            *refused = Some(Refusal { bad: fields.clone(), ..refusal });
+                        }
+                        e.to_string()
+                    };
+                    still()?;
+                    if fill.edit.is_empty() {
+                        return client.transition(target, &transition.id, &fill.screen).map_err(|e| note(e, Refusal::default(), &mut refused));
                     }
-                    client.transition(target, &transition).map_err(|e| e.to_string())
+                    client.set_fields(target, &fill.edit).map_err(|e| note(e, Refusal { on_edit: true, ..Refusal::default() }, &mut refused))?;
+                    // Set on the card from here on, whatever fails next: said with it.
+                    let saved = fill.edit.keys().cloned().collect();
+                    still()
+                        .and_then(|()| client.transition(target, &transition.id, &fill.screen).map_err(|e| note(e, Refusal { saved, ..Refusal::default() }, &mut refused)))
+                        .map_err(|e| format!("{e} Os campos do formulário já foram gravados no card."))
                 });
-                self.emit_in(id, Ev::Changed { key: key.clone(), change: Change::Card, what: format!("{key} → {to}"), result });
+                if let Some(refusal) = refused {
+                    self.ask_fields(id, client, &key, target, was.as_deref().cloned(), (*transition).clone(), refusal);
+                }
+                self.emit_in(id, Ev::Changed { key: key.clone(), change: Change::Card, what: format!("{key} → {}", transition.to.name), result });
             }
             Cmd::Columns { key, project, status, req } => {
                 let epoch = self.boards_epoch.load(Ordering::SeqCst);
@@ -1857,7 +1955,13 @@ impl Engine {
             Cmd::Advance { key, board, column, from, issue: was } => {
                 let mut seen = None;
                 let mut issue = String::new();
-                let result = self.advance(id, client, &key, &board, &column, (&from, &was), &mut seen, &mut issue);
+                let mut refused = None;
+                let result = self.advance(id, client, &key, &board, &column, (&from, &was), &mut seen, &mut issue, &mut refused);
+                // Refused at a step: it started where the walk last read the card.
+                if let Some((t, refusal)) = refused {
+                    let at = seen.as_ref().map(|s| Was { issue: issue.clone(), status: s.id.clone() });
+                    self.ask_fields(id, client, &key, if issue.is_empty() { &key } else { &issue }, at, t, refusal);
+                }
                 self.emit_in(id, Ev::Walked { key: key.clone(), status: seen, issue });
                 let what = match &result {
                     Ok(0) => format!("{key} já está em {column}"),
@@ -2059,11 +2163,32 @@ mod tests {
     }
 
     #[test]
+    fn a_refusal_naming_fields_asks_for_them_where_they_can_be_set() {
+        use capture::{Field, Input};
+        let f = |id: &str, required| Field { id: id.into(), name: id.into(), input: Input::Text, required, default: false };
+        let bad = |ids: &[&str]| ids.iter().map(|&b| b.to_owned()).collect::<Vec<_>>();
+        let ids = |n: Vec<Needed>| n.into_iter().map(|n| (n.field.id, n.screen, n.field.required, n.field.input)).collect::<Vec<_>>();
+        let screen = || vec![f("comment", false), f("resolution", true), f("points", false)];
+        // Only what Jira named, required now (a validator), even if the screen says otherwise.
+        assert_eq!(ids(needed(screen(), Vec::new(), &bad(&["points"]), false)), [("points".into(), true, true, Input::Text)]);
+        // Refused setting it on the card: set there again, though the screen has it too; only on
+        // the screen, Jira's form sets it.
+        assert_eq!(ids(needed(screen(), vec![f("points", false)], &bad(&["points"]), true)), [("points".into(), false, true, Input::Text)]);
+        assert_eq!(ids(needed(screen(), Vec::new(), &bad(&["points"]), true)), [("points".into(), false, true, Input::Unsupported)]);
+        // Not on the screen: set on the card first. Nowhere to set it: only in Jira.
+        assert_eq!(ids(needed(screen(), vec![f("team", false)], &bad(&["team", "sprint"]), false)), [
+            ("team".into(), false, true, Input::Text),
+            ("sprint".into(), false, true, Input::Unsupported),
+        ]);
+    }
+
+    #[test]
     fn an_ended_session_takes_its_work_and_its_answers_with_it() {
         let e = Engine::idle();
         e.begin_session(Config::default(), true);
         let id = e.generation();
-        e.send(Cmd::Transition { key: "A-1".into(), id: "1".into(), to: "Feito".into(), was: None });
+        let to = Status { id: "3".into(), name: "Feito".into(), category: jbb_core::model::Category::Done };
+        e.send(Cmd::Transition { key: "A-1".into(), transition: Box::new(Transition { id: "1".into(), name: "Feito".into(), to }), was: None, fill: None });
         e.emit_in(id, Ev::Me(User { account_id: "a".into(), name: "A".into() }));
         e.sign_out();
         assert!(lock(&e.queues).now.is_empty(), "queued work of the old session is gone");

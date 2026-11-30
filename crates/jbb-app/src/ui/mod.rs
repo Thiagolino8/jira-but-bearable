@@ -3,6 +3,7 @@
 
 mod board;
 mod capture;
+mod fields;
 mod context;
 mod detail;
 mod list;
@@ -25,7 +26,7 @@ const BOARD_MIN_W: f32 = 400.0;
 const COMMAND: &str = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl" };
 
 fn show_shortcuts(s: &App) -> bool {
-    s.shortcuts_held && !s.composer.focused && s.menu.is_none() && s.palette.is_none() && !s.help && !s.capture_open() && s.board_choice.is_none()
+    s.shortcuts_held && !s.composer.focused && s.menu.is_none() && s.palette.is_none() && !s.help && !s.capture_open() && !s.fields_open() && s.board_choice.is_none()
 }
 
 fn hint(l: &Look, keys: &[&str], label: &str) -> El {
@@ -152,6 +153,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     // The form's fields scroll within what the window has room for (as last laid out).
     let room = cx.layout_size("panes").map_or(840.0, |[_, h]| h);
     capture::view(s, l, room, &mut layer);
+    fields::view(s, l, room, &mut layer);
     context::menu(s, l, cx, &mut layer);
     overlays::palette(s, l, &mut layer);
     overlays::toast(s, l, &mut layer);

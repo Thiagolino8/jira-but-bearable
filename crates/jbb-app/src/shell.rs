@@ -100,6 +100,12 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     }
     if let Some((text, assertive)) = s.say(now, toast, notice) {
         tx.announce(text, if assertive { rune::LiveRegion::Assertive } else { rune::LiveRegion::Polite });
+    } else if let Some(f) = s.fields_form.as_mut().filter(|f| !f.sent && !f.said) {
+        // The fields form's problem, as the capture's below.
+        f.said = true;
+        if let Some(e) = f.problem.clone() {
+            tx.announce(e, rune::LiveRegion::Assertive);
+        }
     } else if let Some(c) = s.capture.as_mut().filter(|c| c.open && !c.said) {
         // The form's problem, once nothing else is said this frame (the last one said wins); one
         // that came with the form closed is said when it opens again.
@@ -139,7 +145,7 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.open_palette("");
         return true;
     }
-    if ev.is_command('n') && s.palette.is_none() && s.menu.is_none() {
+    if ev.is_command('n') && s.palette.is_none() && s.menu.is_none() && !s.fields_open() {
         s.help = false;
         s.open_capture();
         return true;
@@ -154,6 +160,26 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
         return false;
+    }
+    // The fields form is over every other dialog: keys go to it (its editors take the rest).
+    // Escape closes an open select of it first; Ctrl Enter sends it from any of its controls.
+    if let Some(f) = s.fields_form.as_mut().filter(|f| !f.sent && s.menu.is_none()) {
+        match ev.key {
+            // Held down, a key repeats: one press closes one thing, not every form waiting.
+            Key::Escape if tx.key_repeat() => {}
+            Key::Escape => {
+                if f.menu.take().is_none() {
+                    s.close_fields();
+                }
+            }
+            Key::Enter if ev.mods.ctrl || ev.mods.cmd => {
+                if f.menu.is_none() && !tx.key_repeat() {
+                    s.submit_fields();
+                }
+            }
+            _ => return false,
+        }
+        return true;
     }
     // Which transition takes a dropped card into its column: by number, or Escape to leave it.
     if s.board_choice.is_some() {
@@ -395,6 +421,25 @@ pub fn scene_menu(s: &mut App) {
     let col = |name: &str| jbb_core::board::Column { name: name.into(), statuses: vec![name.into()], max: None };
     let board = jbb_core::board::Board { id: 1, name: "Pagamentos".into(), columns: vec![col("A fazer"), col("Em desenvolvimento"), col("Em revisão"), col("Homologação"), col("Concluído")], ..Default::default() };
     s.boards.insert(demo::TOP.into(), vec![board]);
+}
+
+/// The open card's move to "Concluído", refused by Jira for want of fields: their form.
+pub fn scene_fields(s: &mut App) {
+    use jbb_core::capture::{Field, Input};
+    scene_demo(s);
+    let done = jbb_core::model::Status { id: "3".into(), name: "Concluído".into(), category: jbb_core::model::Category::Done };
+    let transition = jbb_core::model::Transition { id: "31".into(), name: "Concluir".into(), to: done };
+    let field = |id: &str, name: &str, input, screen| crate::engine::Needed { field: Field { id: id.into(), name: name.into(), input, required: true, default: false }, screen };
+    let fields = vec![
+        field("customfield_10016", "Story Points", Input::Number, true),
+        field("resolution", "Resolução", Input::Choice(vec![("1".into(), "Feito".into()), ("2".into(), "Não será feito".into())]), true),
+        field("customfield_10050", "Link do PR", Input::Text, false),
+    ];
+    let was = s.card(demo::TOP).map(|c| crate::engine::Was { issue: c.id.clone(), status: c.status.id.clone() }).unwrap_or_default();
+    s.on_fields(demo::TOP.into(), was, transition, fields, &[]);
+    if let Some(f) = s.fields_form.as_mut() {
+        f.problem = Some("O Jira respondeu 400. customfield_10016: Story Points é obrigatório.".into());
+    }
 }
 
 /// The open card's context menu, as a right-click on its row opens it.

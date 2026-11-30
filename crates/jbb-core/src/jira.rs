@@ -6,7 +6,7 @@ use std::fmt;
 use std::time::Duration;
 
 use base64::Engine as _;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::board::{Board, BoardSummary, Column};
 use crate::inbox::{Gathered, StatusChange};
@@ -17,6 +17,9 @@ use crate::{Config, adf, capture, time};
 pub enum Error {
     /// Jira answered with an error status; the message is Jira's own when it sent one.
     Http(u16, String),
+    /// Jira refused (400) naming the fields at fault, by id (its `errors`); the message is all
+    /// it said.
+    Fields { fields: Vec<String>, message: String },
     /// Jira asked to slow down (429, or 503 with `Retry-After`): nothing was done. `retry_after`
     /// is how long it asked to wait, in seconds, when it said.
     RateLimited { status: u16, retry_after: Option<u64> },
@@ -40,6 +43,7 @@ impl fmt::Display for Error {
             Self::RateLimited { status, retry_after: Some(secs) } => write!(f, "O Jira pediu para ir mais devagar ({status}). Tente de novo em {secs} s."),
             Self::RateLimited { status, retry_after: None } => write!(f, "O Jira pediu para ir mais devagar ({status}). Tente de novo em instantes."),
             Self::Http(code, m) => write!(f, "O Jira respondeu {code}. {m}"),
+            Self::Fields { message, .. } => write!(f, "O Jira respondeu 400. {message}"),
             Self::Network(m) => write!(f, "Sem conexão com o Jira: {m}"),
             Self::Parse(m) => write!(f, "Resposta inesperada do Jira: {m}"),
             Self::Invalid(m) => f.write_str(m),
@@ -331,6 +335,17 @@ fn issue(key: &str) -> Result<&str> {
     if looks_like_key(key) { Ok(key) } else { Err(Error::Invalid(format!("“{key}” não é uma chave de card (ex.: ABC-123)."))) }
 }
 
+/// The fields of a `fields` object of `editmeta` or a transition's screen, keyed by id. An entry
+/// that isn't an object is still there, unsupported: only Jira knows what it takes.
+fn meta_fields(fields: &Value) -> Vec<capture::Field> {
+    let with_id = |(id, f): (&String, &Value)| {
+        let mut f = if f.is_object() { f.clone() } else { json!({}) };
+        f["fieldId"] = json!(id);
+        f
+    };
+    fields.as_object().into_iter().flatten().map(with_id).filter_map(|f| capture::field(&f)).collect()
+}
+
 /// [`issue`], or an issue's id: the issue itself, whatever key it has now.
 fn issue_or_id(key: &str) -> Result<&str> {
     if crate::model::is_issue_id(key) { Ok(key) } else { issue(key) }
@@ -402,10 +417,15 @@ impl Client {
         if !(200..300).contains(&code) {
             let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
             let mut msgs: Vec<String> = v["errorMessages"].as_array().map(|a| a.iter().filter_map(|m| m.as_str().map(str::to_owned)).collect()).unwrap_or_default();
-            if let Some(map) = v["errors"].as_object() {
+            let fields = v["errors"].as_object();
+            if let Some(map) = fields {
                 msgs.extend(map.iter().map(|(k, m)| format!("{k}: {}", m.as_str().unwrap_or_default())));
             }
-            return Err(Error::Http(code, msgs.join(" ")));
+            let message = msgs.join(" ");
+            return Err(match fields.filter(|m| code == 400 && !m.is_empty()) {
+                Some(map) => Error::Fields { fields: map.keys().cloned().collect(), message },
+                None => Error::Http(code, message),
+            });
         }
         if body.trim().is_empty() {
             return Ok(Value::Null);
@@ -1039,8 +1059,37 @@ impl Client {
         Ok(Board { id, name: s(&cfg["name"]), columns, filter_id: s(&cfg["filter"]["id"]).parse().ok().or(cfg["filter"]["id"].as_u64()), sub_query: s(&cfg["subQuery"]["query"]) })
     }
 
-    pub fn transition(&self, key: &str, id: &str) -> Result<()> {
-        self.send("POST", &format!("/rest/api/3/issue/{}/transitions", issue_or_id(key)?), &json!({ "transition": { "id": id } })).map(drop)
+    /// Takes transition `id`, with `fields` set on its screen (none: no `fields` sent).
+    pub fn transition(&self, key: &str, id: &str, fields: &Map<String, Value>) -> Result<()> {
+        let mut body = json!({ "transition": { "id": id } });
+        if !fields.is_empty() {
+            body["fields"] = Value::Object(fields.clone());
+        }
+        self.send("POST", &format!("/rest/api/3/issue/{}/transitions", issue_or_id(key)?), &body).map(drop)
+    }
+
+    /// The fields on the screen of transition `id` of card `key` (none when it has no screen);
+    /// refused when the card can't take that transition now.
+    pub fn transition_fields(&self, key: &str, id: &str) -> Result<Vec<capture::Field>> {
+        let v = self.get(&format!("/rest/api/3/issue/{}/transitions", issue_or_id(key)?), &[("transitionId", id), ("expand", "transitions.fields")])?;
+        let t = v["transitions"].as_array().into_iter().flatten().find(|t| s(&t["id"]) == id);
+        let t = t.ok_or_else(|| Error::Invalid(format!("A transição {id} não está disponível para {key} agora.")))?;
+        // A screen whose fields didn't come: what it takes is unknown.
+        if t["hasScreen"].as_bool() == Some(true) && !t["fields"].is_object() {
+            return Err(Error::Parse(format!("a tela da transição {id} veio sem campos")));
+        }
+        Ok(meta_fields(&t["fields"]))
+    }
+
+    /// The fields editing card `key` may set.
+    pub fn edit_fields(&self, key: &str) -> Result<Vec<capture::Field>> {
+        let v = self.get(&format!("/rest/api/3/issue/{}/editmeta", issue_or_id(key)?), &[])?;
+        Ok(meta_fields(&v["fields"]))
+    }
+
+    /// Sets `fields` of card `key` (values as Jira takes them, by field id).
+    pub fn set_fields(&self, key: &str, fields: &Map<String, Value>) -> Result<()> {
+        self.send("PUT", &format!("/rest/api/3/issue/{}", issue_or_id(key)?), &json!({ "fields": fields })).map(drop)
     }
 
     /// `key`: the issue's key or id.
@@ -1387,6 +1436,57 @@ mod tests {
         assert!(matches!(held, Error::RateLimited { status: 503, retry_after: Some(49_000..=50_000) }));
         assert!(!capture::unsure(&held));
         assert_eq!(server.finish(), [request("POST", "/rest/api/3/issue", body)]);
+    }
+
+    #[test]
+    fn a_transition_refused_for_want_of_fields_names_them_and_goes_again_with_them() {
+        let refusal = response("400 Bad Request", "Content-Type: application/json\r\n", &json!({ "errorMessages": [], "errors": { "customfield_10016": "Story Points é obrigatório." } }).to_string());
+        let screen = json!({ "transitions": [{ "id": "31", "name": "Concluir", "fields": {
+            "customfield_10016": { "required": false, "name": "Story Points", "schema": { "type": "number", "custom": "x:float" } },
+            "resolution": { "required": true, "name": "Resolução", "schema": { "type": "resolution", "system": "resolution" }, "allowedValues": [{ "id": "1", "name": "Feito" }] },
+        } }] });
+        // An entry that isn't an object is a field only Jira fills, not a crash.
+        let edit = json!({ "fields": { "odd": "x", "labels": { "required": false, "name": "Labels", "schema": { "type": "array", "items": "string" } } } });
+        let (client, server) = Server::start([refusal, json_response(screen), json_response(edit), response("204 No Content", "", "")]);
+        let none = Map::new();
+        let e = client.transition("PAG-1", "31", &none).unwrap_err();
+        assert!(matches!(&e, Error::Fields { fields, .. } if fields == &["customfield_10016"]), "{e:?}");
+        assert_eq!(e.to_string(), "O Jira respondeu 400. customfield_10016: Story Points é obrigatório.");
+        let fields = client.transition_fields("PAG-1", "31").unwrap();
+        assert_eq!(fields.iter().map(|f| (f.id.as_str(), &f.input, f.required)).collect::<Vec<_>>(), [
+            ("customfield_10016", &capture::Input::Number, false),
+            ("resolution", &capture::Input::Choice(vec![("1".into(), "Feito".into())]), true),
+        ]);
+        let edit = client.edit_fields("10001").unwrap();
+        assert_eq!(edit.iter().map(|f| (f.id.as_str(), &f.input)).collect::<Vec<_>>(), [("labels", &capture::Input::Unsupported), ("odd", &capture::Input::Unsupported)]);
+        let fill = json!({ "customfield_10016": 3.0 }).as_object().cloned().unwrap();
+        client.transition("PAG-1", "31", &fill).unwrap();
+        assert_eq!(server.finish(), [
+            request("POST", "/rest/api/3/issue/PAG-1/transitions", json!({ "transition": { "id": "31" } })),
+            request("GET", "/rest/api/3/issue/PAG-1/transitions?transitionId=31&expand=transitions.fields", Value::Null),
+            request("GET", "/rest/api/3/issue/10001/editmeta", Value::Null),
+            request("POST", "/rest/api/3/issue/PAG-1/transitions", json!({ "transition": { "id": "31" }, "fields": { "customfield_10016": 3.0 } })),
+        ]);
+    }
+
+    #[test]
+    fn a_transition_the_card_cant_take_now_has_no_fields_to_ask_for() {
+        let (client, _server) = Server::start([json_response(json!({ "transitions": [] })), json_response(json!({ "transitions": [{ "id": "31", "hasScreen": true }] }))]);
+        assert!(matches!(client.transition_fields("PAG-1", "31"), Err(Error::Invalid(_))));
+        assert!(matches!(client.transition_fields("PAG-1", "31"), Err(Error::Parse(_))), "a screen without its fields is unknown, not empty");
+    }
+
+    #[test]
+    fn only_a_bad_request_naming_fields_is_told_apart() {
+        for (status, body, fields) in [
+            ("400 Bad Request", json!({ "errors": { "summary": "obrigatório" } }), true),
+            ("400 Bad Request", json!({ "errorMessages": ["Transição inválida"], "errors": {} }), false),
+            ("403 Forbidden", json!({ "errors": { "summary": "sem permissão" } }), false),
+        ] {
+            let (client, _server) = Server::start([response(status, "", &body.to_string())]);
+            let e = client.transition("PAG-1", "31", &Map::new()).unwrap_err();
+            assert_eq!(matches!(e, Error::Fields { .. }), fields, "{status} {body}: {e:?}");
+        }
     }
 
     #[test]

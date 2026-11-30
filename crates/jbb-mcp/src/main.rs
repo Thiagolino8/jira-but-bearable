@@ -453,7 +453,7 @@ fn call(cx: &mut Ctx, name: &str, args: &Value) -> ToolResult {
                 let names: Vec<String> = ts.iter().map(|t| format!("{} → {}", t.name, t.to.name)).collect();
                 format!("Nenhuma transição \"{}\" em {key}. Disponíveis: {}", to.to_lowercase(), names.join("; "))
             })?;
-            client.transition(&key, &t.id).map_err(|e| e.to_string())?;
+            client.transition(&key, &t.id, &serde_json::Map::new()).map_err(|e| e.to_string())?;
             let _ = cx.detail(&key, true);
             Ok(format!("{key} movido para {}.", t.to.name))
         }
