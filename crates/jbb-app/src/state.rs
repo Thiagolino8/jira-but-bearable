@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use jbb_core::board::Board;
-use jbb_core::jira::DevelopmentSummary;
+use jbb_core::jira::{DevelopmentItems, DevelopmentKind, DevelopmentSummary};
 use jbb_core::model::{Card, Category, Detail, Filter, Status, Transition, User, is_issue_id, looks_like_key};
 use jbb_core::{Config, time, views};
 use rune::{PointerPress, TextEdit, Tx};
@@ -447,8 +447,17 @@ pub struct Development {
     pub asked: f64,
     pub jira: Option<Result<DevelopmentSummary, String>>,
     pub github: Option<Result<jbb_core::github::Found, String>>,
+    pub expanded: Option<DevelopmentKind>,
+    pub items: HashMap<DevelopmentKind, DevelopmentReading>,
     /// "Possíveis" shown.
     pub open_possible: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DevelopmentReading {
+    pub req: u64,
+    pub asked: f64,
+    pub answer: Option<Result<DevelopmentItems, String>>,
 }
 
 impl Development {
@@ -500,6 +509,7 @@ pub struct App {
     development_waiting: Option<String>,
     /// Lookups awaiting a response, including those already running when the card changed.
     development_asked: HashSet<String>,
+    development_req: u64,
     /// The quick capture's draft, kept while the form is closed.
     pub capture: Option<Capture>,
     /// The fields Jira asked for to take a transition, being filled.
@@ -731,6 +741,7 @@ impl App {
             development: HashMap::new(),
             development_waiting: None,
             development_asked: HashSet::new(),
+            development_req: 0,
             capture: None,
             fields_form: None,
             fields_waiting: VecDeque::new(),
@@ -1909,6 +1920,28 @@ impl App {
         self.development_asked.contains(issue)
     }
 
+    pub fn toggle_development_items(&mut self, issue: &str, kind: DevelopmentKind) {
+        let Some(p) = self.development.get_mut(issue) else { return };
+        p.expanded = (p.expanded != Some(kind)).then_some(kind);
+        if p.expanded.is_some() {
+            self.request_development_items(issue, kind);
+        }
+    }
+
+    fn request_development_items(&mut self, issue: &str, kind: DevelopmentKind) {
+        let Some(p) = self.development.get_mut(issue) else { return };
+        if p.items.get(&kind).is_some_and(|reading| {
+            reading.answer.is_none() || (reading.answer.as_ref().is_some_and(Result::is_ok) && self.now - reading.asked < DEVELOPMENT_KEPT)
+        }) {
+            return;
+        }
+        let Some(providers) = p.jira.as_ref().and_then(|r| r.as_ref().ok()).and_then(|d| d.providers.get(&kind)) else { return };
+        self.development_req += 1;
+        let req = self.development_req;
+        p.items.insert(kind, DevelopmentReading { req, asked: self.now, answer: None });
+        self.engine.send(Cmd::DevelopmentItems { issue: issue.to_owned(), kind, req, providers: providers.clone() });
+    }
+
     /// Refreshes the open card's development data and returns the time of its next lookup.
     pub fn development_tick(&mut self) -> Option<f64> {
         // Another card shown (or none): the lookup still waiting for the one left never runs.
@@ -2814,7 +2847,21 @@ impl App {
             }
             Ev::DevelopmentSummary { issue, summary } => {
                 if let Some(p) = self.development.get_mut(&issue) {
+                    let refreshed = summary.is_ok();
+                    if let (Some(Ok(previous)), Ok(next)) = (&p.jira, &summary) {
+                        p.items.retain(|kind, _| previous.providers.get(kind) == next.providers.get(kind));
+                    } else if !refreshed {
+                        p.items.clear();
+                    }
                     p.jira = Some(summary);
+                    if refreshed && let Some(kind) = p.expanded {
+                        self.request_development_items(&issue, kind);
+                    }
+                }
+            }
+            Ev::DevelopmentItems { issue, kind, req, result } => {
+                if let Some(reading) = self.development.get_mut(&issue).and_then(|p| p.items.get_mut(&kind)).filter(|r| r.req == req) {
+                    reading.answer = Some(result);
                 }
             }
             Ev::Development { issue, found } => {

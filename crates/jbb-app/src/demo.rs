@@ -1,6 +1,7 @@
 //! A made-up team's board for headless scenes (`jbb --snap x.png --scene demo`), so the
 //! design can be checked without a Jira account.
 
+use jbb_core::jira::{DevelopmentItem, DevelopmentItems, DevelopmentKind, DevelopmentSummary};
 use jbb_core::model::{Card, Category, Comment, Detail, IssueType, Link, ParentRef, Side, Status, User};
 
 use std::collections::HashMap;
@@ -9,7 +10,7 @@ use jbb_core::inbox::{Asked, ColumnTime, Facts, Frontier, Row, Weights};
 use jbb_core::state_db::Read;
 
 use crate::engine::InboxData;
-use crate::state::{App, ListState, Development};
+use crate::state::{App, Development, DevelopmentReading, ListState};
 
 fn user(id: &str, name: &str) -> User {
     User { account_id: id.into(), name: name.into() }
@@ -166,19 +167,36 @@ Quem paga entre o minuto 15 e o 30 recebe erro e o pedido fica pendente.\n\n\
     s.selected = Some(top.key.clone());
     s.development.insert(Development::lookup_key(&top).to_owned(), Development {
         asked: f64::INFINITY,
-        jira: Some(Ok(jbb_core::jira::DevelopmentSummary {
+        jira: Some(Ok(DevelopmentSummary {
             branches: 1,
-            commits: 8,
+            commits: 1,
             last_commit: Some(now - 3600),
-            pull_requests: 2,
+            pull_requests: 1,
             pull_request_state: Some("OPEN".into()),
-            builds: 3,
-            successful_builds: 3,
-            failed_builds: 0,
-            partial: false,
+            builds: 1,
+            successful_builds: 1,
+            ..Default::default()
         })),
         github: Some(Ok(prs())),
-        open_possible: false,
+        items: [
+            (DevelopmentKind::Branch, "PAG-1214-ajusta-cobranca", "tree/PAG-1214-ajusta-cobranca", Some("a1463c2"), None),
+            (DevelopmentKind::Commit, "Corrige o arredondamento da cobrança", "commit/a1463c2", Some("a1463c2"), None),
+            (DevelopmentKind::PullRequest, "Ajusta o cálculo da cobrança", "pull/42", Some("42"), Some("OPEN")),
+            (DevelopmentKind::Build, "Testes de pagamentos", "actions/runs/91", Some("91"), Some("successful")),
+        ].into_iter().map(|(kind, title, path, reference, state)| {
+            let item = DevelopmentItem {
+                title: title.into(),
+                url: Some(format!("https://github.com/org/pagamentos/{path}")),
+                source: Some("pagamentos".into()),
+                reference: reference.map(str::to_owned),
+                author: (kind != DevelopmentKind::Build).then(|| "Ana Ribeiro".into()),
+                updated: Some(now - 3600),
+                state: state.map(str::to_owned),
+                ..Default::default()
+            };
+            (kind, DevelopmentReading { asked: f64::INFINITY, answer: Some(Ok(DevelopmentItems { items: vec![item], partial: false })), ..Default::default() })
+        }).collect(),
+        ..Default::default()
     });
     s.seen = vec![top];
     s.keep_detail(detail, None, crate::state::Source::Jira);

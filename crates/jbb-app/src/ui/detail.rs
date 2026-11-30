@@ -1,6 +1,7 @@
 //! The reading pane: one card, typeset for reading, with the few things you do to it in reach.
 
 use jbb_core::board::Board;
+use jbb_core::jira::{DevelopmentItem, DevelopmentKind};
 use jbb_core::model::{Card, Category, Detail, Kind, User, is_issue_id};
 use jbb_core::time;
 use rune::{El, ScrollSpec, Transition, Tx, col, el, icon, memo, row, text};
@@ -609,22 +610,50 @@ fn development(s: &App, c: &Card, l: &Look) -> Option<El> {
         None => return None,
         Some(Err(e)) => faint(e.clone()),
         Some(Ok(d)) => {
-            let activity = |count, singular, plural, detail: Option<String>| {
+            let activity = |kind, count, singular, plural, detail: Option<String>| {
                 (count > 0).then(|| {
                     let label = if count == 1 { singular } else { plural };
-                    row()
+                    let label = format!("{count} {label}");
+                    let expanded = p.expanded == Some(kind);
+                    let issue = Development::lookup_key(c).to_owned();
+                    let heading = row()
+                        .key(format!("development-{kind:?}"))
+                        .w_full()
+                        .min_h(30.0)
+                        .px(8.0)
                         .gap(8.0)
                         .center_y()
-                        .child(text(format!("{count} {label}")).font(k.ty.ui).color(k.c.text_base))
-                        .children(detail.map(faint))
+                        .flex_wrap()
+                        .radius(k.radius.md)
+                        .hover_fill(k.c.hover)
+                        .cursor(rune::Cursor::Pointer)
+                        .focusable(true)
+                        .focus_ring(2.0, 1.0, k.c.border_focus)
+                        .press_on_return()
+                        .role("button")
+                        .expanded(expanded)
+                        .label(detail.as_ref().map_or_else(|| label.clone(), |d| format!("{label}, {d}")))
+                        .on_press(move |s: &mut App| s.toggle_development_items(&issue, kind))
+                        .child(icon(if expanded { &theme::CHEVRON_DOWN } else { &theme::CHEVRON_RIGHT }, 12.0).color(k.c.icon_faint).a11y_hidden())
+                        .child(text(label).font(k.ty.ui).color(k.c.text_base))
+                        .children(detail.map(faint));
+                    let items = expanded.then(|| match p.items.get(&kind).map(|r| &r.answer) {
+                        None => faint("O Jira não indicou uma integração para listar esses itens.".into()),
+                        Some(None) => pending::note(l, "development-loading", "Carregando itens"),
+                        Some(Some(Err(e))) => faint(e.clone()),
+                        Some(Some(Ok(d))) => col()
+                            .w_full()
+                            .gap(3.0)
+                            .children((kind == DevelopmentKind::Build && !d.items.is_empty())
+                                .then(|| faint("Execuções vinculadas".into())))
+                            .children(d.items.iter().enumerate().map(|(i, item)| development_item(kind, i, item, l)))
+                            .children(d.items.is_empty().then(|| faint("O Jira não retornou itens para esta categoria.".into())))
+                            .children(d.partial.then(|| faint("O Jira retornou uma lista parcial.".into()))),
+                    });
+                    col().w_full().child(heading).children(items.map(|body| body.w_full().pl(20.0).pb(8.0)))
                 })
             };
-            let pr_state = match d.pull_request_state.as_deref() {
-                Some("OPEN") => Some("Aberto"),
-                Some("MERGED") => Some("Mesclado"),
-                Some("DECLINED" | "CLOSED") => Some("Fechado"),
-                _ => None,
-            };
+            let pr_state = d.pull_request_state.as_deref().map(development_state);
             let successful = d.successful_builds;
             let failed = d.failed_builds;
             let builds = [
@@ -632,23 +661,87 @@ fn development(s: &App, c: &Card, l: &Look) -> Option<El> {
                 (failed > 0).then(|| format!("{failed} {}", if failed == 1 { "falhou" } else { "falharam" })),
             ].into_iter().flatten().collect::<Vec<_>>().join(" · ");
             let rows = [
-                activity(d.branches, "ramificação", "ramificações", None),
-                activity(d.commits, "commit", "commits", d.last_commit.map(|at| time::relative(at, time::now()))),
-                activity(d.pull_requests, "pull request", "pull requests", pr_state.map(str::to_owned)),
-                activity(d.builds, "compilação", "compilações", (!builds.is_empty()).then_some(builds)),
+                activity(DevelopmentKind::Branch, d.branches, "ramificação", "ramificações", None),
+                activity(DevelopmentKind::Commit, d.commits, "commit", "commits", d.last_commit.map(|at| time::relative(at, time::now()))),
+                activity(DevelopmentKind::PullRequest, d.pull_requests, "pull request", "pull requests", pr_state.map(str::to_owned)),
+                activity(DevelopmentKind::Build, d.builds, "compilação", "compilações", (!builds.is_empty()).then_some(builds)),
             ];
             if rows.iter().all(Option::is_none) && !d.partial {
                 faint("Sem atividade de desenvolvimento vinculada no Jira.".into())
             } else {
                 col()
                     .w_full()
-                    .gap(6.0)
+                    .gap(2.0)
                     .children(rows.into_iter().flatten())
                     .children(d.partial.then(|| faint("O Jira retornou um resumo parcial.".into())))
             }
         }
     };
-    Some(col().w_full().child(section(l, "sec-development", "Desenvolvimento", None)).child(body))
+    let browser = s.cfg.as_ref().map(|cfg| development_link("development-jira", "Abrir card no Jira", cfg.browse_url(&c.key), l).mt(4.0));
+    Some(col().w_full().child(section(l, "sec-development", "Desenvolvimento", None)).child(body).children(browser))
+}
+
+fn development_state(state: &str) -> &str {
+    match state {
+        "OPEN" => "Aberto",
+        "DRAFT" => "Rascunho",
+        "MERGED" => "Mesclado",
+        "DECLINED" | "CLOSED" => "Fechado",
+        "successful" | "SUCCESSFUL" | "SUCCESS" => "Sucesso",
+        "failed" | "FAILED" | "FAILURE" => "Falhou",
+        "in_progress" | "IN_PROGRESS" => "Em execução",
+        "pending" | "PENDING" => "Pendente",
+        "cancelled" | "CANCELLED" | "canceled" | "CANCELED" => "Cancelada",
+        "skipped" | "SKIPPED" => "Ignorada",
+        _ => "Estado desconhecido",
+    }
+}
+
+fn development_item(kind: DevelopmentKind, i: usize, item: &DevelopmentItem, l: &Look) -> El {
+    let k = &l.k;
+    let reference = item.reference.as_deref().and_then(|r| match kind {
+        DevelopmentKind::Branch => Some(format!("Último commit {r}")),
+        DevelopmentKind::Commit => (item.title != r).then(|| r.to_owned()),
+        DevelopmentKind::PullRequest | DevelopmentKind::Build => Some(format!("#{}", r.trim_start_matches('#'))),
+    });
+    let metadata = [
+        item.state.as_deref().map(development_state).map(str::to_owned),
+        reference,
+        item.source.clone(),
+        item.branches.as_ref().map(|(from, to)| format!("{from} → {to}")),
+        item.author.clone(),
+        item.updated.map(|at| time::relative(at, time::now())),
+        item.approved.map(|(approved, total)| format!("{approved}/{total} aprovaram")),
+        item.files.map(|n| format!("{n} {}", if n == 1 { "arquivo" } else { "arquivos" })),
+    ].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+    let title = match &item.url {
+        Some(url) => development_link(&format!("development-{kind:?}-{i}-link"), &item.title, url.clone(), l),
+        None => text(item.title.clone()).font(k.ty.small_medium).color(k.c.text_base).wrap(),
+    };
+    col().key(format!("development-{kind:?}-{i}")).w_full().pb(4.0).child(title)
+        .children((!metadata.is_empty()).then(|| text(metadata).font(k.ty.small).color(k.c.text_faint).wrap()))
+}
+
+fn development_link(key: &str, title: &str, url: String, l: &Look) -> El {
+    let k = &l.k;
+    row()
+        .key(key.to_owned())
+        .min_h(24.0)
+        .gap(5.0)
+        .center_y()
+        .radius(k.radius.md)
+        .hover_fill(k.c.hover)
+        .focusable(true)
+        .focus_ring(2.0, 1.0, k.c.border_focus)
+        .press_on_return()
+        .cursor(rune::Cursor::Pointer)
+        .role("link")
+        .label(title.to_owned())
+        .on_press_tx(move |_: &mut App, tx| {
+            let _ = tx.open_url(&url);
+        })
+        .child(text(title.to_owned()).font(k.ty.small_medium).color(l.accent).wrap().shrink().min_w(0.0))
+        .child(icon(&theme::EXTERNAL, 12.0).color(l.accent).a11y_hidden())
 }
 
 /// Pull requests in the optional GitHub repository, including possible matches.

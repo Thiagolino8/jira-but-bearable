@@ -237,27 +237,75 @@ fn the_open_cards_development_data_is_asked_for_again_only_after_five_minutes() 
 
 #[test]
 fn jira_development_is_shown_without_a_configured_github_repository() {
-    let mut rt = demo();
+    use jbb_core::jira::{DevelopmentItem, DevelopmentItems, DevelopmentKind, DevelopmentSummary};
+
+    let mut rt = runtime_with_size(scene_demo, (1320.0, 1440.0));
     let issue = "10042".to_owned();
     let mut d = detail(&rt, TOP);
     d.card.id.clone_from(&issue);
     deliver(&mut rt, from_jira(d));
-    deliver(&mut rt, Ev::DevelopmentSummary { issue: issue.clone(), summary: Ok(jbb_core::jira::DevelopmentSummary {
+    let kind = DevelopmentKind::PullRequest;
+    let summary = |provider: &str| Ev::DevelopmentSummary { issue: issue.clone(), summary: Ok(DevelopmentSummary {
         branches: 1,
         commits: 8,
         pull_requests: 1,
         pull_request_state: Some("OPEN".into()),
         builds: 3,
         successful_builds: 3,
+        providers: [(kind, vec![provider.into()])].into(),
         ..Default::default()
-    }) });
-    deliver(&mut rt, Ev::Development { issue, found: Ok(None) });
+    }) };
+    deliver(&mut rt, summary("source"));
+    deliver(&mut rt, Ev::Development { issue: issue.clone(), found: Ok(None) });
 
     let elements = rt.elements();
     for label in ["Desenvolvimento", "1 ramificação", "8 commits", "1 pull request", "Aberto", "3 compilações", "3 com sucesso"] {
         assert!(elements.iter().any(|e| e.text.as_deref() == Some(label)), "{label}");
     }
-    assert!(elements.iter().all(|e| e.key.as_deref() != Some("sec-prs")));
+    assert!(rt.find("sec-prs").is_none());
+    assert!(elements.iter().any(|e| e.role == "link" && e.label.as_deref() == Some("Abrir card no Jira")));
+    assert!(rt.state.development[&issue].items.is_empty(), "details wait until clicked");
+
+    let click = |rt: &mut Runtime<App>, key| {
+        let (x, y) = rt.find(key).expect("development element");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(TICK);
+    };
+    click(&mut rt, "development-PullRequest");
+    assert!(rt.find("development-loading").is_some());
+    let first = rt.state.development[&issue].items[&kind].req;
+    typed(&mut rt, "j");
+    assert_ne!(rt.state.selected.as_deref(), Some(TOP));
+    deliver(&mut rt, summary("new-source"));
+    let req = rt.state.development[&issue].items[&kind].req;
+    assert_ne!(first, req);
+    deliver(&mut rt, Ev::DevelopmentItems { issue: issue.clone(), kind, req: first, result: Err("pedido antigo".into()) });
+    reselect(&mut rt, TOP);
+    advance(&mut rt, TICK);
+    assert!(rt.find("development-loading").is_some());
+
+    let url = "https://example.com/payments/pull/42";
+    deliver(&mut rt, Ev::DevelopmentItems { issue: issue.clone(), kind, req, result: Ok(DevelopmentItems {
+        items: vec![DevelopmentItem {
+            title: "Corrige o saldo".into(),
+            url: Some(url.into()),
+            reference: Some("42".into()),
+            author: Some("Ana".into()),
+            ..Default::default()
+        }],
+        partial: true,
+    }) });
+    let elements = rt.elements();
+    assert!(elements.iter().any(|e| e.text.as_deref() == Some("#42 · Ana")));
+    assert!(elements.iter().any(|e| e.text.as_deref() == Some("O Jira retornou uma lista parcial.")));
+    assert!(elements.iter().any(|e| e.role == "link" && e.focusable && e.label.as_deref() == Some("Corrige o saldo")));
+    click(&mut rt, "development-PullRequest-0-link");
+    assert_eq!(rt.take_url_requests(), [url]);
+    click(&mut rt, "development-PullRequest");
+    assert!(rt.find("development-PullRequest-0-link").is_none());
+    click(&mut rt, "development-PullRequest");
+    assert_eq!(rt.state.development[&issue].items[&kind].req, req, "reopening reuses the result");
 }
 
 #[test]
