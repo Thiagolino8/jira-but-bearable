@@ -497,6 +497,7 @@ pub struct App {
     /// yet, by the key they were asked under: the open card says it's being read again.
     detail_asked: HashMap<String, Asked>,
     pub detail_error: HashMap<String, String>,
+    pub t3_launching: bool,
     pub transitions: HashMap<String, Vec<Transition>>,
     /// The boards that show each card where it is now, for "Avançar até".
     pub boards: HashMap<String, Vec<Board>>,
@@ -735,6 +736,7 @@ impl App {
             detail_loading: HashSet::new(),
             detail_asked: HashMap::new(),
             detail_error: HashMap::new(),
+            t3_launching: false,
             transitions: HashMap::new(),
             boards: HashMap::new(),
             boards_read: HashMap::new(),
@@ -1973,6 +1975,14 @@ impl App {
         }
     }
 
+    pub fn open_in_t3(&mut self, key: &str, issue: &str) {
+        if self.t3_launching || self.cfg.is_none() || !self.context_holds(key, issue) {
+            return;
+        }
+        self.t3_launching = true;
+        self.engine.send(Cmd::StartT3Thread { key: key.to_owned(), issue: issue.to_owned() });
+    }
+
     pub fn open_in_browser_for(&self, key: &str, tx: &mut Tx) {
         if let Some(cfg) = &self.cfg {
             let _ = tx.open_url(&cfg.browse_url(key));
@@ -2658,6 +2668,7 @@ impl App {
         self.detail_loading.clear();
         self.detail_asked.clear();
         self.detail_error.clear();
+        self.t3_launching = false;
         self.transitions.clear();
         self.boards.clear();
         self.boards_read.clear();
@@ -2837,6 +2848,13 @@ impl App {
             Ev::CaptureFields { project, kind, fields } => self.on_capture_fields(project, kind, fields),
             Ev::CaptureParent { key, card } => self.on_capture_parent(key, card),
             Ev::Captured { draft, project, sent } => self.on_captured(draft, project, sent, tx),
+            Ev::T3Thread(result) => {
+                self.t3_launching = false;
+                match result {
+                    Ok(key) => self.toast_always(format!("Thread de {key} criada no T3 Code."), false),
+                    Err(error) => self.toast_always(error, true),
+                }
+            }
             // Never asked, after all: asked again when that card shows (not waiting five minutes).
             Ev::DevelopmentSkipped { issue } => {
                 self.development_waiting.take_if(|id| *id == issue);
