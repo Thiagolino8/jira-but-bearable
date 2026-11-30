@@ -29,6 +29,53 @@ fn clicking_a_row_opens_it() {
 }
 
 #[test]
+fn status_group_folds_only_its_list_and_keeps_its_board_cards() {
+    let mut rt = demo();
+    let before = rt.state.visible_keys();
+    let (x, y) = rt.find("group-ToDo").expect("status heading");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(TICK);
+
+    assert!(!rt.state.visible_keys().iter().any(|k| k == "PAG-1230"));
+    assert!(rt.state.rows.contains(&crate::state::Row::Group(Category::ToDo, 3)));
+    assert_eq!(rt.state.visible_keys().len(), before.len() - 3);
+    typed(&mut rt, "v");
+    let board_cards = rt.state.board_layout().lanes.iter().map(|l| l.count()).sum::<usize>();
+    assert_eq!(board_cards, before.len());
+    typed(&mut rt, "v");
+    go_to(&mut rt, "sprint");
+    assert!(rt.state.group_open(Category::ToDo));
+    go_to(&mut rt, "mine");
+    assert!(!rt.state.group_open(Category::ToDo));
+
+    let (x, y) = rt.find("group-ToDo").expect("collapsed status heading");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(TICK);
+    assert_eq!(rt.state.visible_keys(), before);
+}
+
+#[test]
+fn sidebar_section_header_is_a_tab_stop_and_reopens_its_rows() {
+    let mut rt = demo();
+    for _ in 0..10 {
+        if rt.presented_focus_key() == Some("sec-mine-header") {
+            break;
+        }
+        press(&mut rt, Key::Tab, Mods::default());
+    }
+    assert_eq!(rt.presented_focus_key(), Some("sec-mine-header"));
+    typed(&mut rt, " ");
+    advance(&mut rt, 1.0);
+    assert!(rt.find("nav-mine").is_none());
+    assert_eq!(rt.state.current, "mine");
+    typed(&mut rt, " ");
+    advance(&mut rt, 1.0);
+    assert!(rt.find("nav-mine").is_some());
+}
+
+#[test]
 fn digit_zero_opens_no_view() {
     let mut rt = demo();
     typed(&mut rt, "0");

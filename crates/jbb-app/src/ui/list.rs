@@ -25,13 +25,19 @@ pub fn pane(s: &App, l: &'static Look, layer: &mut Vec<El>) -> El {
     let list = s.list();
     let view = s.view(&s.current);
     let total = s.cards().len();
-    // A band closed still counts its cards.
-    let shown = s.rows.iter().map(|r| match r {
-        Row::Card(_) if !s.in_inbox() => 1,
-        Row::Band(_, n) => *n,
-        _ => 0,
-    }).sum::<usize>();
-    let count = if s.filter().is_some() { format!("{shown} de {total}") } else { total.to_string() };
+    let count = if s.filter().is_some() {
+        let shown = if s.grouped() || s.in_inbox() {
+            s.rows.iter().filter_map(|r| match r {
+                Row::Group(_, n) | Row::Band(_, n) => Some(n),
+                _ => None,
+            }).sum::<usize>()
+        } else {
+            s.rows.len()
+        };
+        format!("{shown} de {total}")
+    } else {
+        total.to_string()
+    };
     let loading = list.is_some_and(|x| x.loading);
     // Nothing to show yet (the skeleton stands in), or cards shown while they're read again.
     let first = list.is_none_or(first_reading);
@@ -304,9 +310,22 @@ fn row_key(s: &App, i: usize) -> Cow<'_, str> {
 
 fn build_row(s: &App, i: usize, l: &Look) -> El {
     match s.rows.get(i) {
-        Some(Row::Group(cat, n)) => group(l, cat.label(), *n, theme::status_mark(l, *cat, 12.0)),
-        Some(Row::Band(Band::Later, n)) => later(l, *n, s.inbox.later_open),
-        Some(Row::Band(b, n)) => group(l, b.title(), *n, el()),
+        Some(Row::Group(cat, n)) => {
+            let cat = *cat;
+            let view = s.current.clone();
+            group(l, cat.label(), *n, s.group_open(cat), Some(theme::status_mark(l, cat, 12.0).a11y_hidden()))
+                .on_press(move |s: &mut App| s.toggle_group(&view, cat))
+        }
+        Some(Row::Band(band, n)) => {
+            let band = *band;
+            let header = group(l, band.title(), *n, s.inbox.band_open(band), None)
+                .on_press(move |s: &mut App| s.toggle_band(band));
+            if band == Band::Later {
+                header.description("Tab abre ou recolhe esta seção quando nenhum controle está em foco")
+            } else {
+                header
+            }
+        }
         Some(Row::InboxMore { count, first }) => {
             let Some(card) = s.cards().get(*first) else { return el() };
             let key = format!("row-{}", card.key);
@@ -316,7 +335,12 @@ fn build_row(s: &App, i: usize, l: &Look) -> El {
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
                     .icon(&theme::CHEVRON_DOWN)
-                    .on_press_tx(move |_: &mut App, tx| tx.scroll_center_in("list-scroll", key.clone()))
+                    .on_press_tx(move |s: &mut App, tx| {
+                        if !s.inbox.band_open(Band::Next) {
+                            s.toggle_band(Band::Next);
+                        }
+                        tx.scroll_center_in("list-scroll", key.clone());
+                    })
                     .build(&l.k)
                     .key("inbox-more"),
             )
@@ -335,25 +359,8 @@ fn build_row(s: &App, i: usize, l: &Look) -> El {
     }
 }
 
-fn group(l: &Look, label: &str, n: usize, mark: El) -> El {
+fn group(l: &Look, title: &str, n: usize, open: bool, mark: Option<El>) -> El {
     let k = &l.k;
-    row()
-        .w_full()
-        .h(GROUP_H)
-        .px(16.0)
-        .pt(8.0)
-        .gap(7.0)
-        .center_y()
-        .child(mark)
-        .child(text(label.to_owned()).font(k.ty.small_medium).color(k.c.text_muted))
-        .child(text(n.to_string()).font(l.mono(11.0)).color(k.c.text_faint))
-        .role("heading")
-}
-
-/// "Pode esperar": closed, only its count; a press (or Tab) opens it.
-fn later(l: &Look, n: usize, open: bool) -> El {
-    let k = &l.k;
-    let title = Band::Later.title();
     row()
         .w_full()
         .h(GROUP_H)
@@ -367,11 +374,11 @@ fn later(l: &Look, n: usize, open: bool) -> El {
         .hover_fill(k.c.hover)
         .role("button")
         .expanded(open)
-        .label(format!("{title}, {n} {}. {} (Tab)", if n == 1 { "card" } else { "cards" }, if open { "Esconder" } else { "Mostrar" }))
-        .on_press(|s: &mut App| s.toggle_later())
-        .child(icon(if open { &theme::CHEVRON_DOWN } else { &theme::CHEVRON_RIGHT }, 12.0).color(k.c.icon_faint))
-        .child(text(title).font(k.ty.small_medium).color(k.c.text_muted))
-        .child(text(n.to_string()).font(l.mono(11.0)).color(k.c.text_faint))
+        .label(format!("{title}, {n} {}", if n == 1 { "card" } else { "cards" }))
+        .child(icon(if open { &theme::CHEVRON_DOWN } else { &theme::CHEVRON_RIGHT }, 12.0).color(k.c.icon_faint).a11y_hidden())
+        .children(mark)
+        .child(text(title.to_owned()).font(k.ty.small_medium).color(k.c.text_muted).a11y_hidden())
+        .child(text(n.to_string()).font(l.mono(11.0)).color(k.c.text_faint).a11y_hidden())
 }
 
 fn note(l: &Look, t: &str) -> El {

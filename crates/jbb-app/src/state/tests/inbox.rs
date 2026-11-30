@@ -8,6 +8,23 @@ use crate::engine::InboxData;
 use crate::state::{INBOX, Menu, Row};
 use crate::testing::{NOW, detail_of, set_clock};
 
+#[test]
+fn inbox_band_header_hides_cards_and_keeps_its_count() {
+    let mut rt = inbox();
+    let before = rt.state.visible_keys();
+    let count = rt.state.inbox.bands.now.len();
+    let (x, y) = rt.find("band-Now").expect("Agora heading");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(TICK);
+
+    assert!(!visible(&rt, "PAG-1209"));
+    assert!(rt.state.rows.contains(&Row::Band(Band::Now, count)));
+    assert_eq!(rt.state.visible_keys().len(), before.len() - count);
+    typed(&mut rt, " ");
+    assert_eq!(rt.state.visible_keys(), before);
+}
+
 /// The band of the inbox's card `key` (the demo's inbox has the keys' numbers as issue ids).
 fn band(rt: &Runtime<App>, key: &str) -> Option<Band> {
     rt.state.inbox.bands.band_of(key.trim_start_matches("PAG-"))
@@ -159,6 +176,8 @@ fn the_extra_attention_button_reveals_the_cards_in_next() {
     let req = rt.state.inbox.req();
     deliver(&mut rt, Ev::Inbox { req, data: Ok(Box::new(InboxData { rows, ..InboxData::default() })), cached: false });
     let selected = rt.state.selected.clone();
+    rt.update(|s, _| s.toggle_band(Band::Next));
+    assert!(!rt.state.inbox.band_open(Band::Next));
     rt.update(|_, tx| tx.scroll_into_view("inbox-more"));
     rt.frame(TICK);
     let on_screen = |rt: &Runtime<App>, key: &str| rt.elements().iter().any(|el| el.key.as_deref() == Some(key) && el.visible[3] > 0.0);
@@ -167,6 +186,7 @@ fn the_extra_attention_button_reveals_the_cards_in_next() {
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
     advance(&mut rt, 1.0);
+    assert!(rt.state.inbox.band_open(Band::Next));
     assert!(on_screen(&rt, "row-PAG-8"));
     assert!(on_screen(&rt, "row-PAG-9"));
     assert_eq!(rt.state.selected, selected);

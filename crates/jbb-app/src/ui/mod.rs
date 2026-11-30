@@ -11,7 +11,7 @@ pub(crate) mod pending;
 mod signin;
 
 use rune::{Cx, El, col, row, text};
-use rune_kit::shell::{PaneMotion, SidebarRow, SidebarSection, SidebarToggle, SplitView, TOOLBAR_HEIGHT, Toolbar, Sidebar};
+use rune_kit::shell::{PaneMotion, Sidebar, SidebarHeader, SidebarRow, SidebarToggle, SplitView, TOOLBAR_HEIGHT, Toolbar};
 use rune_kit::{ControlSize, Keybind, SegmentedControl};
 
 use crate::state::{ALL_WORK, App, MY_WORK, Target, ThemeMode, ViewKind};
@@ -248,15 +248,35 @@ fn sidebar(s: &App, l: &Look) -> El {
                     .child(text(s.cfg.as_ref().map(|c| c.base_url().trim_start_matches("https://").to_owned()).unwrap_or_default()).font(k.ty.small).color(k.c.text_faint).truncate()),
             )
     });
-    let mut sb = Sidebar::new().label("Listas").inset(0.0).row_gap(1.0).header_padding(4.0, 8.0).section(SidebarSection::new("Para mim").key("sec-mine").rows(builtin));
+    let section = |key: &'static str, title: &str, count: Option<usize>, rows: Vec<El>| {
+        let collapsed = s.collapsed_sidebar_sections.contains(key);
+        let mut header = SidebarHeader::new(title).collapsed(collapsed).on_toggle(move |s: &mut App, _| {
+            if !s.collapsed_sidebar_sections.remove(key) {
+                s.collapsed_sidebar_sections.insert(key);
+            }
+        });
+        if let Some(n) = count {
+            header = header.count(n);
+        }
+        let header = header.build(k).key(format!("{key}-header")).focusable(true).focus_ring(2.0, 1.0, k.c.border_focus);
+        let header = match count {
+            Some(n) => header.description(format!("{n} {}", if n == 1 { "filtro" } else { "filtros" })),
+            None => header,
+        };
+        col().key(key).role("group").label(title.to_owned()).w_full().gap(2.0).motion(k.motion.disclosure)
+            // Keep arrow-key selection within the view rows while giving this button a Tab stop.
+            .child(row().key("section-heading").w_full().focus_group().child(header))
+            .children(if collapsed { Vec::new() } else { rows })
+    };
+    let mut sb = Sidebar::new().label("Listas").inset(0.0).row_gap(1.0).header_padding(4.0, 8.0).child(section("sec-mine", "Para mim", None, builtin));
     if reveal {
         sb = sb.header(hints(l, &[(&["["], "Anterior"), (&["]"], "Próxima")]).key("sidebar-shortcuts"));
     }
     if !filters.is_empty() {
-        sb = sb.section(SidebarSection::new("Filtros favoritos").key("sec-filters").count(filters.len()).rows(filters));
+        sb = sb.child(section("sec-filters", "Filtros favoritos", Some(filters.len()), filters));
     }
     if !searches.is_empty() {
-        sb = sb.section(SidebarSection::new("Busca").key("sec-search").rows(searches));
+        sb = sb.child(section("sec-search", "Busca", None, searches));
     }
     if let Some(me) = me {
         sb = sb.footer(me);
