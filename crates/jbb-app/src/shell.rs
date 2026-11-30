@@ -64,7 +64,7 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     if let Some(at) = s.prs_tick() {
         tx.wake_at(at); // the open card's pull requests, looked at again
     }
-    s.capture_tick();
+    s.capture_tick(tx);
     s.recheck_status_menu();
     // Said with any toast announced in this frame (Rune keeps one announcement per frame).
     let notice = s.take_unconfirmed_notice();
@@ -137,6 +137,13 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.sidebar.toggle();
         return true;
     }
+    if s.palette.is_some() {
+        if ev.key == Key::Escape {
+            s.palette = None;
+            return true;
+        }
+        return false;
+    }
     // Which transition takes a dropped card into its column: by number, or Escape to leave it.
     if s.board_choice.is_some() {
         match &ev.key {
@@ -160,7 +167,7 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             }
             return true;
         }
-        if s.palette.take().is_some() || s.menu.take().is_some() || std::mem::take(&mut s.help) {
+        if s.menu.take().is_some() || std::mem::take(&mut s.help) {
             return true;
         }
         if s.on_board() && s.board_escape(tx) {
@@ -181,7 +188,7 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     // Single-key shortcuts only while nothing is being typed into and no overlay is up. A button
     // keeping focus (the funnel after its menu closes) doesn't count.
     let typing = tx.focused().is_some_and(|k| TEXT_FIELDS.contains(&k));
-    if typing || s.menu.is_some() || s.palette.is_some() || s.help || s.capture_open() || ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
+    if typing || s.menu.is_some() || s.help || s.capture_open() || ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
         return false;
     }
     // "Pode esperar" opens and closes with Tab until something has focus (Shift Tab moves it).

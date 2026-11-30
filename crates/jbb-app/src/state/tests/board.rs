@@ -348,6 +348,12 @@ fn two_ways_into_a_column_are_the_persons_to_choose() {
     let options: Vec<String> = rt.state.board_choice.as_ref().map(|c| c.options.iter().map(|t| t.id.clone()).collect()).unwrap_or_default();
     assert_eq!(options, ["a", "b"], "only the ways into the column");
     assert_eq!(status_of(&rt, &key), "Em desenvolvimento", "nothing taken yet");
+    palette(&mut rt, "1");
+    assert_eq!(rt.state.palette.as_ref().map(|p| p.input.text.as_str()), Some("1"));
+    assert!(rt.state.board_choice.is_some(), "searching doesn't pick a transition");
+    assert_eq!(status_of(&rt, &key), "Em desenvolvimento");
+    press(&mut rt, Key::Escape, Mods::default());
+    assert!(rt.state.palette.is_none() && rt.state.board_choice.is_some());
     typed(&mut rt, "2");
     assert!(rt.state.board_choice.is_none() && rt.state.moving.is_empty());
     assert_eq!(status_of(&rt, &key), "Em revisão");
