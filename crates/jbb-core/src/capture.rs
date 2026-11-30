@@ -42,6 +42,8 @@ pub enum Input {
     Parent,
     /// `AAAA-MM-DD`.
     Date,
+    /// A number (story points, say).
+    Number,
     /// Only Jira's own form fills it.
     Unsupported,
 }
@@ -98,7 +100,8 @@ pub fn field(v: &Value) -> Option<Field> {
         ("string", "", "textarea") => Input::LongText,
         ("user", ..) => Input::User,
         ("date", ..) => Input::Date,
-        ("option" | "priority", ..) => {
+        ("number", ..) => Input::Number,
+        ("option" | "priority" | "resolution", ..) => {
             let options: Vec<_> = v["allowedValues"]
                 .as_array()
                 .into_iter()
@@ -138,6 +141,15 @@ pub fn body(project_id: &str, type_id: &str, fields: &[Field], values: &BTreeMap
     let mut out = Map::new();
     out.insert("project".into(), json!({ "id": project_id }));
     out.insert("issuetype".into(), json!({ "id": type_id }));
+    out.extend(values_of(fields, values, me)?);
+    Ok(json!({ "fields": out, "properties": [{ "key": PROPERTY, "value": draft }] }))
+}
+
+/// `fields`' values as Jira takes them (by field id), or what's missing or wrong in `values`
+/// (the form's, by field id). Fields left empty that Jira fills, or only Jira's form fills,
+/// aren't sent. `me`: my account id.
+pub fn values_of(fields: &[Field], values: &BTreeMap<String, String>, me: &str) -> Result<Map<String, Value>, String> {
+    let mut out = Map::new();
     for f in fields {
         let v = values.get(&f.id).map_or("", |v| v.trim());
         // A user field without a default, left empty, is nobody's: said so, since Jira may still
@@ -172,11 +184,15 @@ pub fn body(project_id: &str, type_id: &str, fields: &[Field], values: &BTreeMap
             }
             Input::Date if date(v) => json!(v),
             Input::Date => return Err(format!("{}: escreva a data como AAAA-MM-DD.", f.name)),
+            Input::Number => match v.replace(',', ".").parse::<f64>().ok().filter(|n| n.is_finite()).and_then(serde_json::Number::from_f64) {
+                Some(n) => Value::Number(n),
+                None => return Err(format!("{}: escreva um número.", f.name)),
+            },
             Input::Unsupported => continue,
         };
         out.insert(f.id.clone(), value);
     }
-    Ok(json!({ "fields": out, "properties": [{ "key": PROPERTY, "value": draft }] }))
+    Ok(out)
 }
 
 /// `AAAA-MM-DD`, a day that exists.
@@ -230,6 +246,7 @@ mod tests {
             ("custom text", "customfield_1", json!({ "type": "string", "custom": "com.atlassian.jira.plugin.system.customfieldtypes:textfield" }), true, Input::Text),
             ("custom Markdown", "customfield_2", json!({ "type": "string", "custom": "x:textarea" }), true, Input::LongText),
             ("custom URL", "customfield_3", json!({ "type": "string", "custom": "x:url" }), false, Input::Text),
+            ("number", "customfield_4", json!({ "type": "number", "custom": "x:float" }), true, Input::Number),
             ("unsupported array", "components", json!({ "type": "array", "items": "component" }), true, Input::Unsupported),
         ] {
             assert_eq!(field(&meta(id, schema, required)), Some(f(id, input, required)), "{name}");
@@ -331,6 +348,15 @@ mod tests {
     }
 
     #[test]
+    fn numbers_go_as_numbers_with_a_comma_or_a_point() {
+        let fields = [f("points", Input::Number, true)];
+        for (typed, expected) in [("3", json!(3.0)), ("1,5", json!(1.5)), (" 0.5 ", json!(0.5))] {
+            let values = BTreeMap::from([("points".into(), typed.into())]);
+            assert_eq!(values_of(&fields, &values, "me").unwrap()["points"], expected, "{typed}");
+        }
+    }
+
+    #[test]
     fn invalid_form_values_identify_the_field() {
         for (name, field, value, error) in [
             ("blank required text", f("summary", Input::Text, true), "  ", "Preencha SUMMARY."),
@@ -338,6 +364,7 @@ mod tests {
             ("invalid leap day", f("duedate", Input::Date, false), "2027-02-29", "DUEDATE: escreva a data como AAAA-MM-DD."),
             ("invalid date format", f("duedate", Input::Date, false), "29/02/2028", "DUEDATE: escreva a data como AAAA-MM-DD."),
             ("invalid choice", f("customfield_3", Input::Choice(vec![("1".into(), "Alta".into())]), true), "9", "Escolha CUSTOMFIELD_3 de novo."),
+            ("not a number", f("customfield_4", Input::Number, true), "três", "CUSTOMFIELD_4: escreva um número."),
         ] {
             let values = BTreeMap::from([(field.id.clone(), value.into())]);
             assert_eq!(body("100", "101", &[field], &values, "acc-1", "draft"), Err(error.into()), "{name}");

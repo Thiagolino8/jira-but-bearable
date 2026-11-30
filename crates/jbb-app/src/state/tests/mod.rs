@@ -5,6 +5,7 @@ mod board;
 mod bulk;
 mod capture;
 mod context;
+mod fields;
 mod identity;
 mod inbox;
 mod nav;

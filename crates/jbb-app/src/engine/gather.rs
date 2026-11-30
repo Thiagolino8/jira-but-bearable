@@ -585,7 +585,7 @@ impl Engine {
                         break;
                     }
                     Err(e) => {
-                        if matches!(e, Error::Http(400 | 403 | 404, _)) {
+                        if matches!(e, Error::Http(400 | 403 | 404, _) | Error::Fields { .. }) {
                             writes.push((BULK_UNAVAILABLE.into(), HistoryWrite::UnavailableUntil(now + 60 * 60_000)));
                         }
                         fallback.extend(batch.issues.into_iter()

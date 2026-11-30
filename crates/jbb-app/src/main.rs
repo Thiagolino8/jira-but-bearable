@@ -78,6 +78,7 @@ fn main() {
             ("context", shell::scene_context),
             ("help", shell::scene_help),
             ("capture", shell::scene_capture),
+            ("fields", shell::scene_fields),
             ("filter", shell::scene_filter),
             ("board", shell::scene_board),
             ("board-lanes", shell::scene_board_lanes),
