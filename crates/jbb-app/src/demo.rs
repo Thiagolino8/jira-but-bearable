@@ -9,7 +9,7 @@ use jbb_core::inbox::{Asked, ColumnTime, Facts, Frontier, Row, Weights};
 use jbb_core::state_db::Read;
 
 use crate::engine::InboxData;
-use crate::state::{App, ListState, Prs};
+use crate::state::{App, ListState, Development};
 
 fn user(id: &str, name: &str) -> User {
     User { account_id: id.into(), name: name.into() }
@@ -164,7 +164,22 @@ Quem paga entre o minuto 15 e o 30 recebe erro e o pedido fica pendente.\n\n\
     s.current = "mine".into();
     s.rebuild_rows();
     s.selected = Some(top.key.clone());
-    s.prs.insert(top.key.clone(), Prs { asked: f64::INFINITY, found: Some(Ok(prs())), open_possible: false });
+    s.development.insert(Development::lookup_key(&top).to_owned(), Development {
+        asked: f64::INFINITY,
+        jira: Some(Ok(jbb_core::jira::DevelopmentSummary {
+            branches: 1,
+            commits: 8,
+            last_commit: Some(now - 3600),
+            pull_requests: 2,
+            pull_request_state: Some("OPEN".into()),
+            builds: 3,
+            successful_builds: 3,
+            failed_builds: 0,
+            partial: false,
+        })),
+        github: Some(Ok(prs())),
+        open_possible: false,
+    });
     s.seen = vec![top];
     s.keep_detail(detail, None, crate::state::Source::Jira);
 }

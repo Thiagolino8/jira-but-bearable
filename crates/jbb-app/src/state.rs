@@ -6,7 +6,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use jbb_core::board::Board;
-use jbb_core::model::{Card, Category, Detail, Filter, Status, Transition, User, looks_like_key};
+use jbb_core::jira::DevelopmentSummary;
+use jbb_core::model::{Card, Category, Detail, Filter, Status, Transition, User, is_issue_id, looks_like_key};
 use jbb_core::{Config, time, views};
 use rune::{PointerPress, TextEdit, Tx};
 use rune_kit::shell::PaneState;
@@ -438,17 +439,28 @@ pub fn filter_view(f: &Filter) -> String {
     format!("filter-{}", f.id)
 }
 
-/// A card's pull requests: when they were last asked for, and the last answer.
+/// A card's development data and when it was last requested.
 #[derive(Clone, Debug, Default)]
-pub struct Prs {
+pub struct Development {
     pub asked: f64,
-    pub found: Option<Result<jbb_core::github::Found, String>>,
+    pub jira: Option<Result<DevelopmentSummary, String>>,
+    pub github: Option<Result<jbb_core::github::Found, String>>,
     /// "Possíveis" shown.
     pub open_possible: bool,
 }
 
-/// How long, in seconds, a card's pull requests are kept before they're asked for again.
-const PRS_KEPT: f64 = 300.0;
+impl Development {
+    pub fn lookup_key(c: &Card) -> &str {
+        if is_issue_id(&c.id) {
+            &c.id
+        } else {
+            &c.key
+        }
+    }
+}
+
+/// Seconds between lookups for the same issue.
+const DEVELOPMENT_KEPT: f64 = 300.0;
 
 pub struct App {
     pub engine: Arc<Engine>,
@@ -476,13 +488,12 @@ pub struct App {
     /// Per card, the engine's boards epoch its `boards` were read in: an option of a board found
     /// changed since (a walk saw it) refuses when chosen.
     boards_read: HashMap<String, u64>,
-    /// Each card's pull requests, by key, as last asked (see `App::prs_tick`).
-    pub prs: HashMap<String, Prs>,
-    /// The card whose pull requests were asked for last, until they come (or never will).
-    prs_waiting: Option<String>,
-    /// The cards whose pull requests were asked for and haven't come yet: a lookup left for
-    /// another card may still be running, and answer.
-    prs_asked: HashSet<String>,
+    /// Development data by issue ID, or by key for cards cached before IDs were kept.
+    pub development: HashMap<String, Development>,
+    /// The issue requested last, until its lookup finishes or is dropped.
+    development_waiting: Option<String>,
+    /// Lookups awaiting a response, including those already running when the card changed.
+    development_asked: HashSet<String>,
     /// The quick capture's draft, kept while the form is closed.
     pub capture: Option<Capture>,
     /// The draft of a session Jira refused (the token went stale), with its site and account:
@@ -704,9 +715,9 @@ impl App {
             transitions: HashMap::new(),
             boards: HashMap::new(),
             boards_read: HashMap::new(),
-            prs: HashMap::new(),
-            prs_waiting: None,
-            prs_asked: HashSet::new(),
+            development: HashMap::new(),
+            development_waiting: None,
+            development_asked: HashSet::new(),
             capture: None,
             held_capture: None,
             capture_project: None,
@@ -1839,37 +1850,40 @@ impl App {
         let shown = [
             loading(&self.current),
             self.boards_reading(),
-            self.prs_searching(selected),
+            self.card(selected).is_some_and(|c| self.development_reading(Development::lookup_key(c))),
             self.rereading(selected),
             self.palette.as_ref().is_some_and(|p| p.remote_pending),
         ];
         (shown, self.members_seq)
     }
 
-    /// Whether `key`'s pull requests are being looked up (any last answer still shown).
-    pub fn prs_searching(&self, key: &str) -> bool {
-        self.prs_asked.contains(key)
+    pub fn development_reading(&self, issue: &str) -> bool {
+        self.development_asked.contains(issue)
     }
 
-    /// Asks for the selected card's pull requests when they're not known, or known for longer
-    /// than `PRS_KEPT` (the last answer stays shown meanwhile). When to look again, if a card
-    /// is open.
-    pub fn prs_tick(&mut self) -> Option<f64> {
+    /// Refreshes the open card's development data and returns the time of its next lookup.
+    pub fn development_tick(&mut self) -> Option<f64> {
         // Another card shown (or none): the lookup still waiting for the one left never runs.
-        if self.prs_waiting.is_some() && self.prs_waiting != self.selected {
-            self.prs_waiting = None;
-            self.engine.send(Cmd::KeepPrs { key: self.selected.clone() });
+        let current_issue = self.selected.as_deref().and_then(|k| self.card(k)).map(Development::lookup_key);
+        if self.development_waiting.is_some() && self.development_waiting.as_deref() != current_issue {
+            let issue = current_issue.map(str::to_owned);
+            self.development_waiting = None;
+            self.engine.send(Cmd::KeepDevelopment { issue });
         }
-        let c = self.selected.as_deref().and_then(|k| self.card(k)).filter(|c| !c.project_key.is_empty())?;
-        if let Some(p) = self.prs.get(&c.key).filter(|p| self.now - p.asked < PRS_KEPT) {
-            return Some(p.asked + PRS_KEPT).filter(|at| at.is_finite()); // the demo's never expire
+        let c = self.selected.as_deref().and_then(|k| self.card(k)).filter(|c| is_issue_id(&c.id) || !c.project_key.is_empty())?;
+        let lookup = Development::lookup_key(c);
+        if let Some(p) = self.development.get(lookup).filter(|p| self.now - p.asked < DEVELOPMENT_KEPT) {
+            return Some(p.asked + DEVELOPMENT_KEPT).filter(|at| at.is_finite()); // the demo's never expire
         }
-        let (key, project, summary) = (c.key.clone(), c.project_key.clone(), c.summary.clone());
-        self.prs.entry(key.clone()).or_default().asked = self.now;
-        self.prs_waiting = Some(key.clone());
-        self.prs_asked.insert(key.clone());
-        self.engine.send(Cmd::Prs { key, project, summary });
-        Some(self.now + PRS_KEPT)
+        if self.development_reading(lookup) {
+            return None;
+        }
+        let (issue, key, project, summary) = (lookup.to_owned(), c.key.clone(), c.project_key.clone(), c.summary.clone());
+        self.development.entry(issue.clone()).or_default().asked = self.now;
+        self.development_waiting = Some(issue.clone());
+        self.development_asked.insert(issue.clone());
+        self.engine.send(Cmd::Development { issue, key, project, summary });
+        Some(self.now + DEVELOPMENT_KEPT)
     }
 
     pub fn open_in_browser(&mut self, tx: &mut Tx) {
@@ -2564,9 +2578,9 @@ impl App {
         self.boards.clear();
         self.boards_read.clear();
         self.reset_board();
-        self.prs.clear();
-        self.prs_waiting = None;
-        self.prs_asked.clear();
+        self.development.clear();
+        self.development_waiting = None;
+        self.development_asked.clear();
         self.capture = None;
         self.capture_project = None;
         self.status_asked.clear();
@@ -2737,18 +2751,23 @@ impl App {
             Ev::CaptureParent { key, card } => self.on_capture_parent(key, card),
             Ev::Captured { draft, project, sent } => self.on_captured(draft, project, sent, tx),
             // Never asked, after all: asked again when that card shows (not waiting five minutes).
-            Ev::PrsSkipped { key } => {
-                self.prs_waiting.take_if(|k| *k == key);
-                self.prs_asked.remove(&key);
-                if let Some(p) = self.prs.get_mut(&key) {
+            Ev::DevelopmentSkipped { issue } => {
+                self.development_waiting.take_if(|id| *id == issue);
+                self.development_asked.remove(&issue);
+                if let Some(p) = self.development.get_mut(&issue) {
                     p.asked = f64::NEG_INFINITY;
                 }
             }
-            Ev::Prs { key, found } => {
-                self.prs_waiting.take_if(|k| *k == key);
-                self.prs_asked.remove(&key);
-                if let Some(p) = self.prs.get_mut(&key) {
-                    p.found = Some(found);
+            Ev::DevelopmentSummary { issue, summary } => {
+                if let Some(p) = self.development.get_mut(&issue) {
+                    p.jira = Some(summary);
+                }
+            }
+            Ev::Development { issue, found } => {
+                self.development_waiting.take_if(|id| *id == issue);
+                self.development_asked.remove(&issue);
+                if let Some(p) = self.development.get_mut(&issue) {
+                    p.github = found.transpose();
                 }
             }
             Ev::Inbox { req, data, cached } => {
