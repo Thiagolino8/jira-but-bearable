@@ -54,9 +54,31 @@ O repositório tem três crates:
 
 As [medições de memória em release no Linux](docs/memoria-release-linux.md) cobrem login, demo e carga sintética.
 
-## Baixar
+## Instalar
 
-A página de [Releases](https://github.com/Thiagolino8/jira-but-bearable/releases) tem os pacotes de cada versão, gerados pelo CI:
+No Linux x86_64 e no macOS Apple Silicon, rode no terminal.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Thiagolino8/jira-but-bearable/main/install.sh | bash
+```
+
+No Windows x64, rode no PowerShell.
+
+```powershell
+irm https://raw.githubusercontent.com/Thiagolino8/jira-but-bearable/main/install.ps1 | iex
+```
+
+O instalador detecta o sistema e a arquitetura, baixa o pacote do release mais recente e confere o SHA-256 antes de instalar. [Script Bash](install.sh) · [Script PowerShell](install.ps1)
+
+O instalador usa o pacote portátil se o formato preferido estiver indisponível ou se o usuário Linux não tiver permissão para usar o gerenciador de pacotes.
+
+- **Linux.** Requer glibc 2.35 ou superior. Usa `.deb` com APT ou `.rpm` com DNF ou Zypper. A instalação pelo gerenciador de pacotes pode pedir `sudo`. A alternativa portátil instala `jbb` e `jbb-mcp` em `~/.local/bin`.
+- **macOS.** Instala o app em `~/Applications`. A alternativa portátil instala os binários em `~/.local/bin`.
+- **Windows.** Executa o instalador `.exe` para o usuário atual. A alternativa portátil extrai os binários em `%LOCALAPPDATA%\Programs\jira-but-bearable-portable`.
+
+### Baixar manualmente
+
+O CI gera os pacotes de cada versão e publica os arquivos no GitHub. [Releases](https://github.com/Thiagolino8/jira-but-bearable/releases)
 
 | Sistema | Arquivos |
 | --- | --- |
@@ -66,7 +88,7 @@ A página de [Releases](https://github.com/Thiagolino8/jira-but-bearable/release
 
 O `SHA256SUMS.txt` traz o hash de cada arquivo.
 
-Os pacotes não têm assinatura de desenvolvedor. No Windows, o SmartScreen pode avisar na primeira execução: clique em "Mais informações" e depois em "Executar assim mesmo". No macOS, o app tem só assinatura ad-hoc, então o Gatekeeper bloqueia a primeira abertura. Para liberar, rode `xattr -dr com.apple.quarantine "/Applications/Jira but bearable.app"` ou abra o app com o botão direito e escolha "Abrir".
+Os pacotes não têm assinatura de desenvolvedor. Se o SmartScreen exibir um aviso no Windows, clique em "Mais informações" e depois em "Executar assim mesmo". Se o Gatekeeper bloquear a primeira abertura no macOS, abra Ajustes do Sistema, vá a Privacidade e Segurança e clique em "Abrir Mesmo Assim". [Suporte da Apple](https://support.apple.com/pt-br/102445)
 
 Para publicar uma versão, suba a versão em `Cargo.toml` e envie a tag correspondente (`git tag v0.2.0 && git push origin v0.2.0`). O workflow `Release` falha se a tag não bater com a versão.
 
