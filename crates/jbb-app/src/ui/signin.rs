@@ -1,7 +1,7 @@
 //! First run (or after "Sair"): three fields and a way to get a token, nothing else.
 
 use rune::{El, KeyEvent, Tx, col, el, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Spinner, TextInput};
+use rune_kit::{Button, ButtonVariant, ControlSize, Loader, TextInput};
 
 use crate::state::{App, SignIn};
 use crate::theme::Look;
@@ -90,7 +90,7 @@ pub fn view(f: &SignIn, l: &Look) -> El {
         .child(labeled(l, "Site", site))
         .child(labeled(l, "E-mail da conta Atlassian", email))
         .child(labeled(l, "Token de API", token))
-        .child(row().w_full().center_y().child(get_token).child(el().grow(1.0)).child(if f.busy { Spinner::new().build(k) } else { el() }))
+        .child(row().w_full().center_y().child(get_token).child(el().grow(1.0)).child(if f.busy { Loader::new().build(k) } else { el() }))
         .children(f.error.as_ref().map(|e| text(e.clone()).key("signin-error").font(k.ty.small).color(k.c.danger.fg).wrap()))
         .child(el().h(4.0))
         .child(submit);

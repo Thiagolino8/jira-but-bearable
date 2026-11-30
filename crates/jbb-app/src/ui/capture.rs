@@ -2,7 +2,7 @@
 
 use jbb_core::capture::{self, Field, Input};
 use rune::{El, KeyEvent, Tx, col, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, ScrollBar, Select, SelectAppearance, Spinner, TextArea, TextInput};
+use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, ScrollBar, Select, SelectAppearance, Loader, TextArea, TextInput};
 
 use crate::state::{App, Capture};
 use crate::theme::Look;
@@ -152,7 +152,7 @@ pub fn view(s: &App, l: &Look, room: f32, layer: &mut Vec<El>) {
         .center_y()
         .child(discard)
         .child(rune::el().grow(1.0))
-        .child(if c.sending { Spinner::new().build(k) } else { rune::el() })
+        .child(if c.sending { Loader::new().build(k) } else { rune::el() })
         .children((!c.discarding).then_some(footer));
     // The notes' room comes out of the fields' (two lines for a problem, one for the warning).
     let noted = if c.problem.is_some() { 52.0 } else { 0.0 } + if c.unsure() { 30.0 } else { 0.0 };
@@ -297,7 +297,7 @@ fn labeled(l: &Look, label: &str, field: El) -> El {
 }
 
 fn waiting(l: &Look, what: &str) -> El {
-    row().gap(8.0).center_y().child(Spinner::new().build(&l.k)).child(text(what.to_owned()).font(l.k.ty.small).color(l.k.c.text_muted))
+    row().gap(8.0).center_y().child(Loader::new().build(&l.k)).child(text(what.to_owned()).font(l.k.ty.small).color(l.k.c.text_muted))
 }
 
 fn problem(l: &Look, e: &str) -> El {

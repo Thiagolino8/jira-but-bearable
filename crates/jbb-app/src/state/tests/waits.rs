@@ -1,0 +1,496 @@
+//! What waits shows where it waits: skeletons until the first answer, a sweep while what's shown
+//! is read again, and each change of ours on the field it changes until Jira settles it.
+
+use super::*;
+use jbb_core::model::Comment;
+
+use crate::state::{CardSync, Sync};
+
+fn sync(rt: &Runtime<App>, key: &str) -> CardSync {
+    rt.state.card_sync(key)
+}
+
+/// The window drawn again after its state was changed by hand.
+fn redraw(rt: &mut Runtime<App>) {
+    rt.invalidate();
+    rt.frame(TICK);
+}
+
+/// Whether `key` is seen at `whole` opacity (what it's in gives it) now and a while later:
+/// still, not breathing nor coming in.
+fn seen_still(rt: &mut Runtime<App>, key: &str, whole: f32) -> bool {
+    rt.frame(1.0);
+    (0..2).all(|_| {
+        let whole = rt.presented(key).is_some_and(|(_, o)| (o - whole).abs() < 0.01);
+        rt.frame(0.4);
+        whole
+    })
+}
+
+#[test]
+fn a_list_not_read_yet_shows_its_skeleton_then_its_cards() {
+    let mut rt = demo();
+    let l = rt.state.lists.get_mut("mine").expect("mine");
+    l.cards.clear();
+    l.fetched_ms = 0;
+    rt.state.rebuild_rows();
+    rt.state.fetch_list("mine");
+    redraw(&mut rt);
+    assert!(rt.find("list-skeleton").is_some(), "the shape of the cards on their way");
+    assert!(rt.find("list-sweep-run").is_none(), "no sweep over nothing");
+    let req = rt.state.lists["mine"].req;
+    let cards = rt.state.seen.clone();
+    list_answer(&mut rt, "mine", req, cards);
+    assert!(rt.find("list-skeleton").is_none());
+    assert!(rt.find(&format!("row-{TOP}")).is_some(), "the cards in its place");
+}
+
+#[test]
+fn a_list_read_again_keeps_its_cards_under_a_sweep() {
+    let mut rt = demo();
+    rt.state.refresh();
+    redraw(&mut rt);
+    assert!(rt.find("list-sweep-run").is_some(), "read again");
+    assert!(rt.find("list-skeleton").is_none(), "what's here stays");
+    assert!(rt.find(&format!("row-{TOP}")).is_some());
+    let req = rt.state.lists["mine"].req;
+    let cards = rt.state.lists["mine"].cards.clone();
+    list_answer(&mut rt, "mine", req, cards);
+    assert!(rt.find("list-sweep-run").is_none(), "answered");
+}
+
+#[test]
+fn a_list_read_again_after_failing_with_nothing_shows_its_skeleton_not_a_sweep() {
+    let mut rt = demo();
+    let l = rt.state.lists.get_mut("mine").expect("mine");
+    l.cards.clear();
+    l.fetched_ms = 0;
+    l.error = Some("sem rede".into());
+    rt.state.rebuild_rows();
+    redraw(&mut rt);
+    assert!(rt.find("list-skeleton").is_none(), "the failure says so");
+    rt.state.fetch_list("mine");
+    redraw(&mut rt);
+    assert!(rt.find("list-skeleton").is_some(), "tried again: the shape of the cards on their way");
+    assert!(rt.find("list-sweep-run").is_none(), "no sweep over nothing");
+}
+
+#[test]
+fn a_list_read_empty_keeps_saying_so_while_read_again() {
+    let mut rt = demo();
+    let req = rt.state.lists["mine"].req;
+    list_answer(&mut rt, "mine", req, Vec::new());
+    assert!(rt.state.lists["mine"].cards.is_empty() && rt.state.lists["mine"].fetched_ms > 0, "read, empty");
+    rt.state.fetch_list("mine");
+    redraw(&mut rt);
+    assert!(rt.find("list-skeleton").is_none(), "known empty, not on its way");
+    assert!(rt.find("list-sweep-run").is_some(), "read again");
+    assert!(rt.find("list-empty").is_some(), "what it said stays");
+    assert!(rt.find("list-status").is_some());
+}
+
+#[test]
+fn another_refetch_failing_leaves_a_change_confirming_while_its_own_is_on_its_way() {
+    let mut rt = demo();
+    rt.state.assign(None);
+    deliver(&mut rt, changed(TOP, Ok(())));
+    let change = rt.state.pending_change(TOP).expect("pending");
+    deliver(&mut rt, refetch_failed(TOP, change + 100));
+    assert_eq!(sync(&rt, TOP).assignee, Some(Sync::Confirming), "its own refetch is still on its way");
+}
+
+#[test]
+fn a_comment_s_refetch_doesn_t_keep_a_change_confirming() {
+    let mut rt = demo();
+    reselect(&mut rt, TOP);
+    rt.state.composer = rune::TextEdit::new("oi");
+    rt.state.send_comment(&mut Tx::default());
+    deliver(&mut rt, Ev::Changed { key: TOP.into(), change: Change::Comment(Some(Made { id: "c-new".into(), at_ms: MADE })), what: String::new(), result: Ok(()) });
+    rt.state.assign(None);
+    deliver(&mut rt, changed(TOP, Ok(())));
+    let change = rt.state.pending_change(TOP).expect("pending");
+    deliver(&mut rt, refetch_failed(TOP, change));
+    assert!(rt.state.rereading(TOP), "the comment's refetch is still on its way");
+    assert_eq!(sync(&rt, TOP).assignee, None, "but it can't settle the change");
+}
+
+#[test]
+fn a_board_read_empty_keeps_its_columns_while_read_again() {
+    let mut rt = runtime(crate::shell::scene_board);
+    let id = rt.state.current.clone();
+    let req = rt.state.lists[&id].req;
+    list_answer(&mut rt, &id, req, Vec::new());
+    rt.state.fetch_list(&id);
+    redraw(&mut rt);
+    assert!(rt.find("board-skeleton").is_none(), "known empty, not on its way");
+    assert!(rt.find("board-sweep-run").is_some(), "read again");
+}
+
+#[test]
+fn a_change_whose_refetch_failed_stops_saying_it_settles() {
+    let mut rt = demo();
+    rt.state.assign(None);
+    deliver(&mut rt, changed(TOP, Ok(())));
+    assert_eq!(sync(&rt, TOP).assignee, Some(Sync::Confirming));
+    let change = rt.state.pending_change(TOP).expect("pending");
+    deliver(&mut rt, refetch_failed(TOP, change));
+    assert_eq!(sync(&rt, TOP), CardSync::default(), "nothing on its way until the next refresh");
+}
+
+#[test]
+fn an_assignee_on_its_way_shows_a_loader_that_stays_still() {
+    let mut rt = demo();
+    rt.set_system_reduced_motion(true);
+    rt.state.assign(None);
+    redraw(&mut rt);
+    assert!(seen_still(&mut rt, "card-assigning", 1.0), "beside the avatar, seen whole with the breathing stilled");
+}
+
+#[test]
+fn a_board_card_shows_each_field_settling_on_its_own() {
+    let mut rt = runtime(crate::shell::scene_board);
+    rt.set_system_reduced_motion(true);
+    let key = "PAG-1224";
+    rt.state.advancing.insert(key.into());
+    rt.state.taking.insert(key.into());
+    redraw(&mut rt);
+    assert_eq!(sync(&rt, key), CardSync { status: Some(Sync::Saving), assignee: Some(Sync::Saving) });
+    // The card dims while its move is on its way: what's in it shows at that.
+    assert!(seen_still(&mut rt, "bcard-moving", 0.75), "its move");
+    assert!(seen_still(&mut rt, "bcard-assigning", 0.75), "its assignee, apart");
+}
+
+#[test]
+fn a_card_opened_before_the_window_has_it_shows_its_shape() {
+    let mut rt = demo();
+    rt.state.open_key("OPS-77", &mut Tx::default());
+    redraw(&mut rt);
+    assert!(rt.find("opening-OPS-77").is_some());
+    assert!(rt.find("reading-skeleton").is_some());
+}
+
+#[test]
+fn a_card_known_but_not_read_shows_its_head_over_the_shape_of_its_body() {
+    let mut rt = demo();
+    rt.state.details.remove(TOP);
+    reselect(&mut rt, TOP);
+    redraw(&mut rt);
+    assert!(rt.find("status-chip").is_some(), "its head, at once");
+    assert!(rt.find("reading-skeleton").is_some());
+    let read = testing::detail_of(shown(&rt, TOP));
+    deliver(&mut rt, from_jira(read));
+    assert!(rt.find("reading-skeleton").is_none());
+}
+
+#[test]
+fn a_card_read_again_says_so_by_its_key() {
+    let mut rt = demo();
+    reselect(&mut rt, TOP);
+    redraw(&mut rt);
+    assert!(rt.find("detail-rereading").is_some(), "shown from what's here while Jira is asked");
+    let read = detail(&rt, TOP);
+    deliver(&mut rt, from_jira(read));
+    assert!(rt.find("detail-rereading").is_none());
+}
+
+#[test]
+fn an_assignee_change_is_saving_then_confirming_then_settled() {
+    let mut rt = demo();
+    rt.state.assign(None);
+    assert_eq!(sync(&rt, TOP), CardSync { status: None, assignee: Some(Sync::Saving) });
+    deliver(&mut rt, changed(TOP, Ok(())));
+    assert_eq!(sync(&rt, TOP), CardSync { status: None, assignee: Some(Sync::Confirming) });
+    let mut fresh = detail(&rt, TOP);
+    fresh.card.updated_ms += 1_000;
+    fresh.card.assignee = None;
+    let change = rt.state.pending_change(TOP).expect("pending");
+    deliver(&mut rt, refetch(fresh, change));
+    assert_eq!(sync(&rt, TOP), CardSync::default());
+}
+
+#[test]
+fn a_refused_change_stops_saving() {
+    let mut rt = demo();
+    rt.state.assign(None);
+    deliver(&mut rt, changed(TOP, Err("sem permissão")));
+    assert_eq!(sync(&rt, TOP), CardSync::default());
+}
+
+#[test]
+fn a_status_change_shows_on_the_status_alone_over_a_confirmed_assignee() {
+    let mut rt = demo();
+    unassigned_confirmed(&mut rt);
+    let to = Status { id: "t-rev".into(), name: "Revisão".into(), category: Category::InProgress };
+    rt.state.transition(&Transition { id: "31".into(), name: "Para revisão".into(), to });
+    assert_eq!(sync(&rt, TOP), CardSync { status: Some(Sync::Saving), assignee: Some(Sync::Confirming) });
+}
+
+#[test]
+fn a_walk_is_saving_until_it_ends_then_confirming_until_its_refetch() {
+    let mut rt = demo();
+    rt.state.advance(TOP, board(1), "Concluído".into());
+    assert_eq!(sync(&rt, TOP).status, Some(Sync::Saving));
+    deliver(&mut rt, changed(TOP, Ok(())));
+    assert_eq!(sync(&rt, TOP).status, Some(Sync::Confirming));
+    let walk = rt.state.walk_unsettled.get(TOP).copied().expect("its refetch");
+    let mut fresh = detail(&rt, TOP);
+    fresh.card.updated_ms += 1_000;
+    deliver(&mut rt, refetch(fresh, walk));
+    assert_eq!(sync(&rt, TOP).status, None, "where Jira has it now");
+}
+
+fn posted(rt: &Runtime<App>) -> usize {
+    rt.state.posted_on(&shown(rt, TOP)).count()
+}
+
+/// When Jira made the comment sent in these tests: after every reading `detail` gives.
+const MADE: i64 = testing::NOW + 60_000;
+
+/// Card `TOP` read again by Jira, with comment `id` in its thread or not, as it was before the
+/// comment was made.
+fn read_with(rt: &Runtime<App>, id: Option<&str>) -> Detail {
+    let mut read = detail(rt, TOP);
+    if let Some(id) = id {
+        read.comments.push(Comment { id: id.into(), author: None, created_ms: testing::NOW, edited: false, body: "pronto para revisão".into(), mentions: Vec::new(), mention_names: Vec::new() });
+    }
+    read.comments_total = read.comments.len();
+    read.comments_partial = false;
+    read
+}
+
+fn comment_sent(rt: &mut Runtime<App>, body: &str, made: Result<&str, &str>) {
+    reselect(rt, TOP);
+    let read = detail(rt, TOP);
+    deliver(rt, from_jira(read));
+    rt.state.composer = rune::TextEdit::new(body);
+    rt.state.send_comment(&mut Tx::default());
+    let (change, result) = match made {
+        Ok(id) => (Change::Comment(Some(Made { id: id.into(), at_ms: MADE })), Ok(())),
+        Err(e) => (Change::Comment(None), Err(e.into())),
+    };
+    deliver(rt, Ev::Changed { key: TOP.into(), change, what: String::new(), result });
+}
+
+#[test]
+fn a_comment_jira_took_stays_in_the_thread_until_jira_reads_it() {
+    let mut rt = demo();
+    comment_sent(&mut rt, "pronto para revisão", Ok("c-new"));
+    assert_eq!(rt.state.posted_on(&shown(&rt, TOP)).map(|p| p.body.as_str()).collect::<Vec<_>>(), ["pronto para revisão"]);
+    assert!(rt.find(&format!("posted-{TOP}-0")).is_some(), "in the thread");
+    // The cache's copy is from before it.
+    let read = read_with(&rt, None);
+    deliver(&mut rt, from_cache(read));
+    assert_eq!(posted(&rt), 1);
+    // A reading from before it landed (a refetch sent earlier) doesn't have it either.
+    let read = read_with(&rt, None);
+    deliver(&mut rt, refetch(read, 0));
+    assert_eq!(posted(&rt), 1, "not in that reading: stays");
+    let read = read_with(&rt, Some("c-new"));
+    deliver(&mut rt, refetch(read, 0));
+    assert_eq!(posted(&rt), 0, "Jira's reading has it, in its place");
+    assert!(rt.find(&format!("posted-{TOP}-0")).is_none());
+}
+
+#[test]
+fn a_comment_jira_took_goes_once_the_whole_thread_read_since_leaves_it_out() {
+    let mut rt = demo();
+    comment_sent(&mut rt, "pronto para revisão", Ok("c-new"));
+    let mut read = read_with(&rt, None);
+    read.comments_partial = true;
+    deliver(&mut rt, refetch(read, 0));
+    assert_eq!(posted(&rt), 1, "a reading from before it says nothing of it");
+    let mut read = read_with(&rt, None);
+    read.card.updated_ms = MADE;
+    read.comments_partial = true;
+    deliver(&mut rt, refetch(read, 0));
+    assert_eq!(posted(&rt), 1, "read since, but some left out: it may be one of them");
+    let mut read = read_with(&rt, None);
+    read.card.updated_ms = MADE;
+    deliver(&mut rt, refetch(read, 0));
+    assert_eq!(posted(&rt), 0, "the whole thread read since, without it: gone");
+}
+
+#[test]
+fn a_comment_already_read_when_jira_says_it_took_it_is_not_shown_twice() {
+    let mut rt = demo();
+    reselect(&mut rt, TOP);
+    rt.state.composer = rune::TextEdit::new("pronto para revisão");
+    rt.state.send_comment(&mut Tx::default());
+    let read = read_with(&rt, Some("c-new"));
+    deliver(&mut rt, refetch(read, 0));
+    deliver(&mut rt, Ev::Changed { key: TOP.into(), change: Change::Comment(Some(Made { id: "c-new".into(), at_ms: MADE })), what: String::new(), result: Ok(()) });
+    assert_eq!(posted(&rt), 0);
+    assert!(rt.find(&format!("posted-{TOP}-0")).is_none());
+}
+
+#[test]
+fn a_comment_sent_says_the_card_is_read_again_until_jira_answers() {
+    let mut rt = demo();
+    comment_sent(&mut rt, "pronto para revisão", Ok("c-new"));
+    redraw(&mut rt);
+    assert!(rt.find("detail-rereading").is_some(), "its refetch on its way");
+    let read = read_with(&rt, Some("c-new"));
+    deliver(&mut rt, refetch(read, 0));
+    assert!(rt.find("detail-rereading").is_none());
+}
+
+#[test]
+fn a_comment_whose_card_is_no_longer_read_shows_still() {
+    let mut rt = demo();
+    comment_sent(&mut rt, "pronto para revisão", Ok("c-new"));
+    assert!(rt.state.rereading(TOP));
+    deliver(&mut rt, refetch_failed(TOP, 0));
+    assert!(!rt.state.rereading(TOP), "nothing on its way");
+    assert_eq!(posted(&rt), 1, "kept, as Jira took it");
+}
+
+#[test]
+fn a_comment_goes_to_the_issue_it_was_written_on() {
+    let mut rt = demo();
+    let mut read = detail(&rt, TOP);
+    read.card.id = "301".into();
+    deliver(&mut rt, from_jira(read));
+    reselect(&mut rt, TOP);
+    rt.state.composer = rune::TextEdit::new("oi");
+    rt.state.send_comment(&mut Tx::default());
+    assert!(rt.state.engine.waits(|c| matches!(c, crate::engine::Cmd::Comment { issue, .. } if issue == "301")), "by its id, as the open card shows it");
+    deliver(&mut rt, Ev::Changed { key: TOP.into(), change: Change::Comment(Some(Made { id: "c-new".into(), at_ms: MADE })), what: String::new(), result: Ok(()) });
+    assert_eq!(posted(&rt), 1, "shown on that issue");
+    assert!(rt.state.engine.waits(|c| matches!(c, crate::engine::Cmd::Detail { id, need: Need::Refetch(_), .. } if id == "301")), "read again by its id");
+}
+
+#[test]
+fn another_query_shows_its_skeleton_not_the_last_one_s_emptiness() {
+    let mut rt = demo();
+    rt.state.run_jql("project = OPS".into(), &mut Tx::default());
+    let seq = rt.state.jql_seq();
+    deliver(&mut rt, Ev::Jql { seq, cards: Ok(Vec::new()) });
+    assert!(rt.state.lists["search"].fetched_ms > 0, "read, empty");
+    rt.state.run_jql("project = PAG".into(), &mut Tx::default());
+    redraw(&mut rt);
+    assert!(rt.find("list-skeleton").is_some(), "not read yet");
+    assert!(rt.find("list-empty").is_none());
+}
+
+#[test]
+fn a_reading_to_show_doesn_t_end_a_refetch_still_on_its_way() {
+    let mut rt = demo();
+    reselect(&mut rt, TOP);
+    rt.state.composer = rune::TextEdit::new("oi");
+    rt.state.send_comment(&mut Tx::default());
+    deliver(&mut rt, Ev::Changed { key: TOP.into(), change: Change::Comment(Some(Made { id: "c-new".into(), at_ms: MADE })), what: String::new(), result: Ok(()) });
+    // The reading asked on opening comes back first.
+    let read = detail(&rt, TOP);
+    deliver(&mut rt, from_jira(read));
+    assert!(rt.state.rereading(TOP), "the comment's refetch is still on its way");
+    let read = read_with(&rt, Some("c-new"));
+    deliver(&mut rt, refetch(read, 0));
+    assert!(!rt.state.rereading(TOP));
+}
+
+#[test]
+fn a_comment_refused_is_never_posted() {
+    let mut rt = demo();
+    comment_sent(&mut rt, "oi", Err("sem permissão"));
+    assert_eq!(posted(&rt), 0);
+    assert_eq!(rt.state.composer.text, "oi", "kept to send again");
+}
+
+#[test]
+fn a_card_jira_gave_me_is_mine_and_confirming_until_its_refetch() {
+    let mut rt = demo();
+    rt.state.taking.insert(TOP.into());
+    assert_eq!(sync(&rt, TOP).assignee, Some(Sync::Saving));
+    let issue = shown(&rt, TOP).id;
+    deliver(&mut rt, Ev::Taken { key: TOP.into(), issue, result: Ok(true) });
+    assert_eq!(sync(&rt, TOP).assignee, Some(Sync::Confirming), "still shown as settling");
+    let me = rt.state.me.as_ref().map(|u| u.account_id.clone());
+    assert_eq!(shown(&rt, TOP).assignee.map(|u| u.account_id), me, "mine at once");
+    let change = rt.state.pending_change(TOP).expect("pending");
+    let mut fresh = detail(&rt, TOP);
+    fresh.card.updated_ms += 1_000;
+    deliver(&mut rt, refetch(fresh, change));
+    assert_eq!(sync(&rt, TOP), CardSync::default());
+}
+
+#[test]
+fn a_card_given_to_me_under_a_key_now_another_issue_s_leaves_that_one_alone() {
+    let mut rt = demo();
+    rt.state.taking.insert(TOP.into());
+    let before = shown(&rt, TOP);
+    deliver(&mut rt, Ev::Taken { key: TOP.into(), issue: "another-issue".into(), result: Ok(true) });
+    assert_eq!(rt.state.pending_change(TOP), None);
+    assert_eq!(shown(&rt, TOP).assignee, before.assignee);
+}
+
+#[test]
+fn a_card_given_to_me_under_a_key_it_has_left_is_only_read_again() {
+    let mut rt = demo();
+    // Jira says which issue `TOP` is.
+    let issue = "301".to_owned();
+    let mut read = detail(&rt, TOP);
+    read.card.id = issue.clone();
+    deliver(&mut rt, from_jira(read));
+    rt.state.taking.insert(TOP.into());
+    let mut moved = shown(&rt, TOP);
+    assert_eq!(moved.id, issue);
+    moved.key = "OPS-5".into();
+    rt.state.lists.get_mut("mine").expect("mine").cards.push(moved);
+    deliver(&mut rt, Ev::Taken { key: TOP.into(), issue, result: Ok(true) });
+    assert_eq!(rt.state.pending_change(TOP), None, "the old key isn't brought back");
+}
+
+#[test]
+fn a_card_given_to_me_read_under_a_new_key_is_settled_there() {
+    let mut rt = demo();
+    let mut read = detail(&rt, TOP);
+    read.card.id = "301".into();
+    deliver(&mut rt, from_jira(read));
+    rt.state.taking.insert(TOP.into());
+    deliver(&mut rt, Ev::Taken { key: TOP.into(), issue: "301".into(), result: Ok(true) });
+    let change = rt.state.pending_change(TOP).expect("pending");
+    let mut fresh = detail(&rt, TOP);
+    fresh.card.key = "OPS-5".into();
+    fresh.card.updated_ms += 1_000;
+    // Asked under the old key, answered with the new one.
+    deliver(&mut rt, answer(TOP, fresh, false, Need::Refetch(change)));
+    assert_eq!(rt.state.pending_change(TOP), None, "nothing left under the old key");
+    assert_eq!(rt.state.pending_change("OPS-5"), None);
+}
+
+#[test]
+fn a_change_isn_t_shown_on_another_issue_that_took_its_key() {
+    let mut rt = demo();
+    let mut read = detail(&rt, TOP);
+    read.card.id = "301".into();
+    deliver(&mut rt, from_jira(read));
+    rt.state.taking.insert(TOP.into());
+    deliver(&mut rt, Ev::Taken { key: TOP.into(), issue: "301".into(), result: Ok(true) });
+    let change = rt.state.pending_change(TOP).expect("pending");
+    // Another issue has the key now; ours moved to another.
+    let mut other = detail(&rt, TOP);
+    other.card.id = "999".into();
+    other.card.assignee = None;
+    other.card.updated_ms += 2_000;
+    deliver(&mut rt, from_jira(other));
+    let d = &rt.state.details[TOP].card;
+    assert_eq!((d.id.as_str(), d.assignee.as_ref()), ("999", None), "the other issue as Jira has it");
+    let mut ours = detail(&rt, TOP);
+    ours.card.id = "301".into();
+    ours.card.key = "OPS-5".into();
+    ours.card.updated_ms += 1_000;
+    deliver(&mut rt, answer(TOP, ours, false, Need::Refetch(change)));
+    assert_eq!(rt.state.pending_change(TOP), None, "settled by its own refetch");
+}
+
+#[test]
+fn a_card_jira_left_or_could_not_give_me_settles_at_once() {
+    for result in [Ok(false), Err("sem permissão".to_owned())] {
+        let mut rt = demo();
+        rt.state.taking.insert(TOP.into());
+        let issue = shown(&rt, TOP).id;
+        deliver(&mut rt, Ev::Taken { key: TOP.into(), issue, result });
+        assert_eq!(sync(&rt, TOP), CardSync::default());
+        assert_eq!(rt.state.pending_change(TOP), None);
+    }
+}

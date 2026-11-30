@@ -8,7 +8,7 @@ use jbb_core::board::{Board, BoardSummary};
 use jbb_core::model::{Card, Transition};
 use rune::{Drag, Phase, Tx};
 
-use super::{App, Menu, Row};
+use super::{App, Field, Menu, Pending, Row};
 use crate::engine::{Cmd, Need};
 use crate::kanban::{self, Col, Columns, Edit, Lanes, Layout, ViewEdit, ViewPrefs};
 
@@ -993,17 +993,52 @@ impl App {
         }
     }
 
+    /// Whether a move of card `key` dropped on the board waits for its transitions to be read
+    /// (not for the person to pick one): on its way, as far as the person is concerned.
+    pub(super) fn move_reading(&self, key: &str) -> bool {
+        self.moving.get(key).is_some_and(|m| !m.walking && !m.choosing)
+    }
+
     /// A [`Cmd::TakeIfFree`] of card `key` ended: if it assigned the card to me (or failed),
     /// said, and the card read again.
-    pub(super) fn taken(&mut self, key: String, result: Result<bool, String>) {
+    pub(super) fn taken(&mut self, key: String, issue: &str, result: Result<bool, String>) {
         self.taking.remove(&key);
+        let mut change = 0;
         match result {
             Ok(false) => return,
-            Ok(true) => self.toast(format!("{key} atribuído a você"), false),
+            Ok(true) => {
+                self.toast(format!("{key} atribuído a você"), false);
+                change = self.took(&key, issue);
+            }
             Err(e) => self.toast(format!("Não deu para atribuir {key} a você: {e}"), true),
         }
-        self.ask_detail(key, Need::Refetch(0));
+        self.ask_detail(key, Need::Refetch(change));
         self.refresh();
+    }
+
+    /// Jira assigned card `key` to me on its own: shown so at once, as a change of ours Jira took,
+    /// until the refetch numbered as returned (0: none) says where it stands. Not over a change
+    /// still waiting for Jira's word: a refusal of that one would take this one with it. Only on
+    /// the issue it was asked by (`issue`; empty: whatever is under `key`): the key may have
+    /// gone to another one since.
+    fn took(&mut self, key: &str, issue: &str) -> u64 {
+        let Some(me) = self.me.clone() else { return 0 };
+        if self.pending.get(key).is_some_and(|p| !p.confirmed) {
+            return 0;
+        }
+        // Under another key by now: a copy under this one is from before (shown so, it'd bring
+        // the old key back).
+        if !issue.is_empty() && self.lists.values().flat_map(|l| &l.cards).any(|c| c.id == issue && c.key != key) {
+            return 0;
+        }
+        let Some(base) = self.known.get(key).or_else(|| self.card(key)).filter(|c| issue.is_empty() || c.id == issue).cloned() else { return 0 };
+        let prior = self.pending.remove(key).map(Box::new);
+        self.change_seq += 1;
+        let mut p = Pending { before: base.clone(), field: Field::Assignee(Some(me)), shown: base.clone(), confirmed: true, id: self.change_seq, prior };
+        p.shown = p.over(&base);
+        self.put_card(&p.shown);
+        self.pending.insert(key.to_owned(), p);
+        self.change_seq
     }
 
     /// After every event: moves whose card changed under them (a refresh, the key passed on,

@@ -7,10 +7,11 @@ use jbb_core::inbox::{Band, Signal};
 use jbb_core::model::Card;
 use jbb_core::time;
 use rune::{El, GrowthSpec, ScrollSpec, col, el, icon, memo, row, text};
-use rune_kit::{ControlSize, IconButton, IconButtonVariant, Menu, MenuItem, ScrollBar, Spinner};
+use rune_kit::{ControlSize, IconButton, IconButtonVariant, Menu, MenuItem, ScrollBar};
 
+use super::pending;
 use crate::filters::{self, Dim};
-use crate::state::{App, Menu as Open, Row};
+use crate::state::{App, CardSync, Menu as Open, Row};
 use crate::theme::{self, Look};
 
 pub const WIDTH: f32 = 392.0;
@@ -32,10 +33,13 @@ pub fn pane(s: &App, l: &'static Look, layer: &mut Vec<El>) -> El {
     }).sum::<usize>();
     let count = if s.filter().is_some() { format!("{shown} de {total}") } else { total.to_string() };
     let loading = list.is_some_and(|x| x.loading);
+    // Nothing to show yet (the skeleton stands in), or cards shown while they're read again.
+    let first = list.is_none_or(first_reading);
     let status = match list {
-        Some(x) if x.error.is_some() => text("Falhou ao atualizar").font(k.ty.small).color(k.c.danger.fg),
-        Some(x) if x.fetched_ms > 0 => text(format!("atualizado {}", ago(x.fetched_ms.div_euclid(1000)))).font(k.ty.small).color(k.c.text_faint),
-        _ => text("").font(k.ty.small),
+        Some(_) if loading => pending::note(l, "list-status", if first { "carregando" } else { "atualizando" }),
+        Some(x) if x.error.is_some() => text("Falhou ao atualizar").font(k.ty.small).color(k.c.danger.fg).key("list-status"),
+        Some(x) if x.fetched_ms > 0 => text(format!("atualizado {}", ago(x.fetched_ms.div_euclid(1000)))).font(k.ty.small).color(k.c.text_faint).key("list-status"),
+        _ => text("").font(k.ty.small).key("list-status"),
     };
     let header = col()
         .key("list-header")
@@ -52,14 +56,16 @@ pub fn pane(s: &App, l: &'static Look, layer: &mut Vec<El>) -> El {
                 .child(text(view.map_or(String::new(), |v| v.title.clone())).font(k.ty.body_medium).color(k.c.text_strong).truncate().shrink())
                 .child(text(count).font(l.mono(11.0)).color(k.c.text_faint))
                 .child(el().grow(1.0))
-                .child(if loading { Spinner::new().build(k).key("list-spinner") } else { status.key("list-status") })
+                .child(status)
                 .child(filter_menu(s, l, layer))
                 .children((!s.in_inbox()).then(|| super::board::switch(s, l))),
         )
         .child(text(view.map_or(String::new(), |v| v.hint.clone())).font(k.ty.small).color(k.c.text_faint).truncate())
         .children(active_filters(s, l));
 
-    let body = if s.rows.is_empty() {
+    let body = if s.rows.is_empty() && first {
+        pending::list(l, s.grouped() || s.in_inbox(), CARD_H, GROUP_H).grow(1.0).min_h(0.0).clip_fade(0.0, 0.0, 0.0, 64.0)
+    } else if s.rows.is_empty() {
         empty(s, l)
     } else {
         col()
@@ -87,6 +93,7 @@ pub fn pane(s: &App, l: &'static Look, layer: &mut Vec<El>) -> El {
         .fill(k.c.bg_base)
         .border_sides([0.0, 1.0, 0.0, 0.0], k.c.border_weak)
         .child(header)
+        .child(pending::sweep(l, "list-sweep", loading && !first, "Atualizando a lista"))
         .child(body)
 }
 
@@ -200,7 +207,8 @@ fn build_row(s: &App, i: usize, l: &Look) -> El {
             let selected = s.selected.as_deref() == Some(card.key.as_str());
             let me = s.me.as_ref().map(|u| u.account_id.as_str());
             let (why, tall) = reasons(s, card);
-            memo(&card.key, (card, selected, l.dark, me, &why, tall), || card_row(card, selected, me, &why, tall, l))
+            let sync = s.card_sync(&card.key);
+            memo(&card.key, (card, selected, l.dark, me, &why, tall, sync), || card_row(card, selected, me, &why, tall, sync, l))
         }
         None => el(),
     }
@@ -289,8 +297,8 @@ fn reason_chip(l: &Look, t: &str) -> El {
 
 /// `me`: the signed-in account, whose avatar would only repeat on every row of "Meu trabalho".
 /// `why`: the inbox's reasons; `tall`: on a line of their own (else the first stands in for the
-/// parent).
-pub fn card_row(c: &Card, selected: bool, me: Option<&str>, why: &[String], tall: bool, l: &Look) -> El {
+/// parent). `sync`: changes of ours still settling, each shown on the field it changes.
+pub fn card_row(c: &Card, selected: bool, me: Option<&str>, why: &[String], tall: bool, sync: CardSync, l: &Look) -> El {
     let k = &l.k;
     let key = c.key.clone();
     let summary = text(c.summary.clone()).font(k.ty.ui_medium).color(if c.status.category == jbb_core::Category::Done { k.c.text_muted } else { k.c.text_base }).truncate().shrink().min_w(0.0);
@@ -307,15 +315,22 @@ pub fn card_row(c: &Card, selected: bool, me: Option<&str>, why: &[String], tall
         meta = meta.child(text("·").font(k.ty.small).color(k.c.text_faint)).child(text(p.summary.clone()).font(k.ty.small).color(k.c.text_faint).truncate().shrink().min_w(0.0));
     }
     let who = match &c.assignee {
-        Some(u) if me == Some(u.account_id.as_str()) => None,
+        // Changing to me: shown all the same, so the change has somewhere to show.
+        Some(u) if me == Some(u.account_id.as_str()) && sync.assignee.is_none() => None,
         Some(u) => Some(theme::avatar(l, &u.account_id, &u.name, 20.0)),
         None => Some(theme::nobody(l, 18.0)),
     };
+    let who = who.map(|w| match sync.assignee {
+        Some(st) => pending::pulsing(w, st),
+        None => w,
+    });
+    // Beside the avatar, a loader that stays when Reduce Motion stills the breathing.
+    let assigning = sync.assignee.map(|st| pending::syncing(l, st, 12.0).key("card-assigning"));
     let trailing = col()
         .gap(5.0)
         .items_end()
         .child(text(time::relative(c.updated(), time::now())).font(k.ty.small).color(k.c.text_faint))
-        .child(row().gap(6.0).center_y().children(c.priority.as_deref().and_then(|p| theme::priority_mark(l, p))).children(who));
+        .child(row().gap(6.0).center_y().children(c.priority.as_deref().and_then(|p| theme::priority_mark(l, p))).children(assigning).children(who));
     let h = if tall { NOW_H } else { CARD_H };
     let bar = el().absolute(0.0, 10.0).w(2.5).h(h - 20.0).radius(1.25).fill(if selected { l.accent } else { l.accent.alpha(0.0) });
     row()
@@ -331,12 +346,33 @@ pub fn card_row(c: &Card, selected: bool, me: Option<&str>, why: &[String], tall
         .cursor(rune::Cursor::Pointer)
         .role("option")
         .checked(selected)
-        .label(if why.is_empty() { format!("{} {}", c.key, c.summary) } else { format!("{} {}. {}", c.key, c.summary, why.join(", ")) })
+        .label({
+            let mut said = format!("{} {}", c.key, c.summary);
+            if let Some(sync) = pending::sync_said(sync) {
+                said.push_str(&format!(", {sync}"));
+            }
+            if !why.is_empty() {
+                said.push_str(&format!(". {}", why.join(", ")));
+            }
+            said
+        })
+        .busy(sync != CardSync::default())
         .on_press_tx(move |s: &mut App, tx| s.select(&key, false, tx))
         .child(bar)
-        .child(el().pt(13.0).self_start().child(theme::status_mark(l, c.status.category, 15.0)))
+        .child(el().pt(13.0).self_start().child(match sync.status {
+            // The ring turns while the new status is on its way.
+            Some(st) => pending::syncing(l, st, 15.0),
+            None => theme::status_mark(l, c.status.category, 15.0),
+        }))
         .child(col().grow(1.0).shrink().min_w(0.0).gap(5.0).child(summary).child(meta).children(tall.then(|| row().gap(6.0).children(why.iter().map(|w| reason_chip(l, w))))))
         .child(trailing)
+}
+
+/// Whether list `x` has nothing to show yet, its skeleton standing in: never read (`fetched_ms`
+/// is set by readings that worked), on its way or asked again after failing. One read empty
+/// keeps saying so while it's read again.
+pub fn first_reading(x: &crate::state::ListState) -> bool {
+    x.cards.is_empty() && x.fetched_ms == 0 && (x.loading || x.error.is_none())
 }
 
 fn empty(s: &App, l: &Look) -> El {
@@ -344,7 +380,7 @@ fn empty(s: &App, l: &Look) -> El {
     let list = s.list();
     let (title, body) = match list {
         Some(x) if x.error.is_some() => ("Não deu para carregar", x.error.clone().unwrap_or_default()),
-        Some(x) if x.loading => ("Carregando…", String::new()),
+        Some(x) if x.loading && x.fetched_ms == 0 => ("Carregando…", String::new()),
         None => ("Carregando…", String::new()),
         _ if s.filter().is_some() && !s.cards().is_empty() => ("Nenhum card com estes filtros", "Mude os filtros (F) ou limpe-os para ver a lista toda.".to_owned()),
         _ if s.in_inbox() => ("Nada pede sua atenção agora", "Cards com correção, comentário novo, prazo perto ou parados há tempo demais aparecem aqui.".to_owned()),

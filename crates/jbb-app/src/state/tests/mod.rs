@@ -12,13 +12,14 @@ mod readings;
 mod search;
 mod status_menu;
 mod toasts;
+mod waits;
 
 use jbb_core::board::Board;
 use jbb_core::model::{Card, Category, Detail, Status, Transition, User};
 use rune::{Env, Key, KeyEvent, Mods, Runtime, Tx};
 
 use super::App;
-use crate::engine::{Change, Engine, Ev, Need};
+use crate::engine::{Change, Engine, Ev, Made, Need};
 use crate::shell::{on_key, poll, scene_demo, scene_inbox};
 use crate::{testing, ui};
 

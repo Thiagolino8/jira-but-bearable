@@ -13,7 +13,7 @@ use rune_kit::shell::PaneState;
 
 use jbb_core::ipc::Message;
 
-use crate::engine::{Change, Cmd, Engine, Ev, Need, Read};
+use crate::engine::{Change, Cmd, Engine, Ev, Made, Need, Read};
 use crate::filters::{Choice, Dim, Edit, Filters, Saved};
 
 mod board;
@@ -263,6 +263,66 @@ impl Pending {
     fn confirmed_id(&self) -> Option<u64> {
         if self.confirmed { Some(self.id) } else { self.prior.as_ref().and_then(|p| p.confirmed_id()) }
     }
+
+    /// Where the topmost change of this chain that `sets` a field stands with Jira.
+    /// `checking`: whether a refetch able to settle the change numbered so is on its way (one
+    /// Jira took confirms with it; with none, nothing shows it's on its way: the next refresh
+    /// reads it).
+    fn sync(&self, sets: fn(&Field) -> bool, checking: &dyn Fn(u64) -> bool) -> Option<Sync> {
+        if !sets(&self.field) {
+            self.prior.as_ref().and_then(|p| p.sync(sets, checking))
+        } else if !self.confirmed {
+            Some(Sync::Saving)
+        } else {
+            checking(self.id).then_some(Sync::Confirming)
+        }
+    }
+}
+
+/// Where a change of ours to a card stands with Jira while it isn't settled.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Sync {
+    /// On its way: Jira hasn't said yes yet (a refusal puts the card back).
+    Saving,
+    /// Jira said yes; shown until the card read again after it says where it is.
+    Confirming,
+}
+
+/// The changes of ours still settling on a card, by field (see [`App::card_sync`]).
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash, Debug)]
+pub struct CardSync {
+    pub status: Option<Sync>,
+    pub assignee: Option<Sync>,
+}
+
+/// A comment Jira took, shown in its card's thread until a reading of the card has it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Posted {
+    /// The issue it went to, as its draft slot (`#<id>`, else the key it was sent under).
+    slot: String,
+    /// The id Jira gave it, and when Jira made it: a reading with this comment, or of the card
+    /// as it was since (one that leaves it out says so in its note), settles it.
+    made: Made,
+    pub body: String,
+}
+
+impl Posted {
+    /// Whether it was posted on the issue of `card`.
+    fn on(&self, card: &Card) -> bool {
+        match self.slot.strip_prefix('#') {
+            Some(id) => id == card.id,
+            None => self.slot == card.key,
+        }
+    }
+}
+
+/// The readings of a card's detail on their way for the person (see [`App::send_detail`]).
+#[derive(Default)]
+struct Asked {
+    /// One to show it.
+    show: bool,
+    /// Refetches after changes, by number (one per ask).
+    refetches: Vec<u64>,
 }
 
 /// A toast as announced.
@@ -320,6 +380,9 @@ pub struct App {
     pub details: HashMap<String, Detail>,
     detail_order: VecDeque<String>,
     pub detail_loading: HashSet<String>,
+    /// Readings of a card's detail asked of Jira for the person (not prefetches) and not answered
+    /// yet, by the key they were asked under: the open card says it's being read again.
+    detail_asked: HashMap<String, Asked>,
     pub detail_error: HashMap<String, String>,
     pub transitions: HashMap<String, Vec<Transition>>,
     /// The boards that show each card where it is now, for "Avançar até".
@@ -370,6 +433,10 @@ pub struct App {
     /// Cards with a comment on its way to Jira.
     /// Comments on their way, by the key sent to: the issue's draft slot and the text sent.
     pub sending: HashMap<String, (String, String)>,
+    /// The issue each of `sending` goes to, by id, as the open card showed it (none: by key).
+    sent_to: HashMap<String, String>,
+    /// Comments Jira took, in the thread until a reading of their card has them (see `Ev::Detail`).
+    posted: Vec<Posted>,
     /// Status or assignee changes not yet confirmed: the card as it was, and as shown.
     pending: HashMap<String, Pending>,
     /// Cards whose refetch after a change failed: sent again with the next refresh.
@@ -527,6 +594,7 @@ impl App {
             details: HashMap::new(),
             detail_order: VecDeque::new(),
             detail_loading: HashSet::new(),
+            detail_asked: HashMap::new(),
             detail_error: HashMap::new(),
             transitions: HashMap::new(),
             boards: HashMap::new(),
@@ -549,6 +617,8 @@ impl App {
             composer: TextEdit::new(""),
             drafts: HashMap::new(),
             sending: HashMap::new(),
+            sent_to: HashMap::new(),
+            posted: Vec::new(),
             pending: HashMap::new(),
             refetch_failed: HashSet::new(),
             refetches_failed: HashSet::new(),
@@ -704,6 +774,11 @@ impl App {
         }
     }
 
+    /// The comments Jira took on the issue shown as `card` that no reading of it has yet.
+    pub fn posted_on<'a>(&'a self, card: &'a Card) -> impl Iterator<Item = &'a Posted> {
+        self.posted.iter().filter(move |p| p.on(card))
+    }
+
     /// Whether a comment is on its way to the issue selected as `key`.
     pub fn is_sending(&self, key: &str) -> bool {
         let slot = self.draft_slot(key);
@@ -712,13 +787,54 @@ impl App {
 
     /// Asks for `key`'s detail by the issue meant under it ([`App::meant`]): Jira may have given
     /// the key to another issue since.
-    fn ask_detail(&self, key: String, need: Need) {
+    fn ask_detail(&mut self, key: String, need: Need) {
         let id = self.meant(&key).map(|c| c.id.clone()).unwrap_or_default();
+        self.send_detail(key, id, need);
+    }
+
+    /// Asks for `key`'s detail, noted until Jira answers unless it's a prefetch.
+    fn send_detail(&mut self, key: String, id: String, need: Need) {
+        match need {
+            Need::Prefetch => {}
+            Need::Show => self.detail_asked.entry(key.clone()).or_default().show = true,
+            Need::Refetch(n) => self.detail_asked.entry(key.clone()).or_default().refetches.push(n),
+        }
         self.engine.send(Cmd::Detail { key, id, need });
     }
 
+    /// Jira answered a reading of `key` asked as `need`. A refetch answers for itself; a reading
+    /// to show may come back as a prefetch's (the engine joins one asked while the other is on
+    /// its way).
+    fn detail_answered(&mut self, key: &str, need: Need) {
+        let Some(a) = self.detail_asked.get_mut(key) else { return };
+        match need {
+            Need::Refetch(n) => {
+                if let Some(i) = a.refetches.iter().position(|r| *r == n) {
+                    a.refetches.swap_remove(i);
+                }
+            }
+            Need::Show | Need::Prefetch => a.show = false,
+        }
+        if !a.show && a.refetches.is_empty() {
+            self.detail_asked.remove(key);
+        }
+    }
+
+    /// Whether Jira is being asked for `key`'s detail for the person.
+    pub fn rereading(&self, key: &str) -> bool {
+        self.detail_asked.contains_key(key)
+    }
+
+    /// Comments Jira took leave the thread once a reading of their card has them, or has the
+    /// whole thread as it was after them (Jira bumps the card's time on each comment) without
+    /// them: gone since. One that left some out keeps them.
+    fn settle_posted(&mut self) {
+        let details = &self.details;
+        self.posted.retain(|p| !details.values().any(|d| p.on(&d.card) && (d.comments.iter().any(|c| c.id == p.made.id) || (d.card.updated_ms >= p.made.at_ms && !d.missing_comments()))));
+    }
+
     /// Lists grouped by status read better: what's moving first, then what's next, then done.
-    fn grouped(&self) -> bool {
+    pub fn grouped(&self) -> bool {
         matches!(self.current.as_str(), "mine" | "sprint" | "watching" | "reported")
     }
 
@@ -1009,7 +1125,7 @@ impl App {
         // say) nothing is selected under the key, so nothing done here reaches the other issue.
         if let Some(row) = self.meant(key).filter(|m| self.card(key).is_some_and(|c| !c.same_issue(m))).cloned() {
             self.reopening = Some((key.to_owned(), row.id.clone()));
-            self.engine.send(Cmd::Detail { key: key.to_owned(), id: row.id, need: Need::Show });
+            self.send_detail(key.to_owned(), row.id, Need::Show);
             return;
         }
         self.reopening = None; // another card chosen since: a late answer selects nothing
@@ -1054,7 +1170,7 @@ impl App {
         let meant = self.meant(key).cloned();
         let id = meant.as_ref().map(|c| c.id.clone()).filter(|i| !i.is_empty()).or_else(|| (!hint.is_empty()).then(|| hint.to_owned()));
         self.engine.send(Cmd::Seen { key: key.to_owned(), id: id.clone() });
-        self.engine.send(Cmd::Detail { key: key.to_owned(), id: id.unwrap_or_default(), need: Need::Show });
+        self.send_detail(key.to_owned(), id.unwrap_or_default(), Need::Show);
         self.opened.insert(key.to_owned(), self.opened.values().max().map_or(1, |m| m + 1));
         self.awaited.insert(key.to_owned());
         if let Some(c) = meant {
@@ -1130,6 +1246,29 @@ impl App {
     /// refetch settles it (see `Ev::Detail`, which asks then).
     pub fn status_waits(&self, key: &str) -> bool {
         self.advancing.contains(key) || self.walk_unsettled.contains_key(key) || self.pending.get(key).is_some_and(Pending::sets_status)
+    }
+
+    /// Where each change of ours to card `key` stands with Jira, by field: a move or walk still
+    /// on its way, a change shown before Jira's yes, or one Jira took whose refetch hasn't landed.
+    pub fn card_sync(&self, key: &str) -> CardSync {
+        let pending = self.pending.get(key);
+        // A change's refetch settles it and those under it (numbered before it); one after no
+        // change (a comment's, 0) settles none.
+        let asked = self.detail_asked.get(key);
+        let checking = |id: u64| asked.is_some_and(|a| a.refetches.iter().any(|n| *n != 0 && *n >= id));
+        // A move waiting for the person to pick its transition isn't on its way yet.
+        let status = if self.advancing.contains(key) || self.move_reading(key) {
+            Some(Sync::Saving)
+        } else {
+            pending.and_then(|p| p.sync(|f| matches!(f, Field::Status(_)), &checking)).or_else(|| self.walk_unsettled.get(key).filter(|id| checking(**id)).map(|_| Sync::Confirming))
+        };
+        // One taken once a move lands isn't on its way until then.
+        let assignee = if self.taking.contains(key) {
+            Some(Sync::Saving)
+        } else {
+            pending.and_then(|p| p.sync(|f| matches!(f, Field::Assignee(_)), &checking))
+        };
+        CardSync { status, assignee }
     }
 
     /// Whether the refetch of `key` after a change failed (asked again with the next refresh):
@@ -1463,8 +1602,14 @@ impl App {
         if body.is_empty() || self.is_sending(&key) {
             return;
         }
+        // Sent to the issue the open card shows, by id: the key may name another by the time it
+        // lands (a list's older row too, meanwhile). Not read yet: by key, as Jira has it.
+        let issue = self.details.get(&key).map(|d| d.card.id.clone()).unwrap_or_default();
+        if !issue.is_empty() {
+            self.sent_to.insert(key.clone(), issue.clone());
+        }
         self.sending.insert(key.clone(), (self.draft_slot(&key), body.clone()));
-        self.engine.send(Cmd::Comment { key, body });
+        self.engine.send(Cmd::Comment { key, issue, body });
         tx.blur();
     }
 
@@ -1715,6 +1860,7 @@ impl App {
         l.cards.clear();
         l.jql.clone_from(&jql);
         l.error = None;
+        l.fetched_ms = 0; // another query: not read yet
         let reconcile = self.reconcile();
         self.search_stale = false; // asked now, as it is
         if let Some(l) = self.lists.get_mut("search") {
@@ -1784,7 +1930,7 @@ impl App {
             }
             self.detail_loading.remove(&old);
             self.detail_loading.insert(card.key.clone());
-            self.engine.send(Cmd::Detail { key: card.key.clone(), id: card.id.clone(), need: Need::Show });
+            self.send_detail(card.key.clone(), card.id.clone(), Need::Show);
             moved = true;
         }
         for (id, l) in &mut self.lists {
@@ -2042,7 +2188,8 @@ impl App {
             }
         }
         let key = newest.key.clone();
-        let Some(p) = self.pending.get_mut(&key) else { return (newest, advanced) };
+        // Not over another issue the key names by now: the change waits for its own refetch.
+        let Some(p) = self.pending.get_mut(&key).filter(|p| p.before.same_issue(&newest)) else { return (newest, advanced) };
         let shown = if p.confirmed && settles == Some(p.id) {
             // This change's own refetch: Jira's word on it and everything under it.
             self.pending.remove(&key);
@@ -2167,6 +2314,7 @@ impl App {
         self.details.clear();
         self.detail_order.clear();
         self.detail_loading.clear();
+        self.detail_asked.clear();
         self.detail_error.clear();
         self.transitions.clear();
         self.boards.clear();
@@ -2190,6 +2338,8 @@ impl App {
         self.drafts.clear();
         self.composer = TextEdit::new("");
         self.sending.clear();
+        self.sent_to.clear();
+        self.posted.clear();
         self.menu = None;
         self.current = INBOX.into();
         self.reset_inbox();
@@ -2250,6 +2400,9 @@ impl App {
             self.move_landed(&key, ok);
         }
         self.settle_moves();
+        if !self.posted.is_empty() {
+            self.settle_posted();
+        }
     }
 
     fn handle_event(&mut self, ev: Ev, tx: &mut Tx) {
@@ -2435,6 +2588,7 @@ impl App {
             Ev::Detail { key, detail, cached, need, read } => {
                 if !cached {
                     self.detail_loading.remove(&key);
+                    self.detail_answered(&key, need);
                 }
                 match detail {
                     Ok(d) => {
@@ -2496,6 +2650,14 @@ impl App {
                         // the card, its comments kept apart join the editor.
                         if self.selected.as_ref() == Some(&now_key) {
                             self.pull_drafts(&now_key, &d.card.id);
+                        }
+                        // A change's own refetch reading the issue under a new key: done with it
+                        // here (its settling looks under the new key).
+                        if let Some(id) = settles
+                            && now_key != key
+                            && self.pending.get(&key).is_some_and(|p| p.confirmed && p.id == id && p.before.same_issue(&d.card))
+                        {
+                            self.pending.remove(&key);
                         }
                         let kept = self.keep_detail(*d, settles, from);
                         let _ = self.take_newer(Ok(read), Source::Jira);
@@ -2641,6 +2803,10 @@ impl App {
                 // A walk ("Avançar até") made no change shown here: its result leaves alone any
                 // earlier one still pending, which the refetch below settles.
                 let walked = change == Change::Card && self.advancing.remove(&key);
+                let made = match &change {
+                    Change::Comment(made) => made.clone(),
+                    Change::Card => None,
+                };
                 // The number of the walk's refetch: that of the status it read, else a new one.
                 let mut walk_id = None;
                 if change == Change::Card {
@@ -2662,8 +2828,11 @@ impl App {
                     // A status menu still waiting asks again once the refetch below shows where
                     // the card really is (see `Ev::Detail`).
                 }
+                // A comment's issue is read again by its id: the key may name another one by now.
+                let mut by_id = None;
                 match change {
-                    Change::Comment => {
+                    Change::Comment(_) => {
+                        by_id = self.sent_to.remove(&key);
                         // Only the text sent goes: one typed (or kept) since stays.
                         if let Some((slot, body)) = self.sending.remove(&key)
                             && result.is_ok()
@@ -2676,6 +2845,13 @@ impl App {
                             let open = self.selected.as_ref().is_some_and(|k| *k == key || self.draft_slot(k) == slot);
                             if open && self.composer.text.trim() == body {
                                 self.composer = TextEdit::new("");
+                            }
+                            // In the thread until a reading has it (the refetch below, mostly).
+                            // Settled after the event if a reading already has it.
+                            // Shown on the issue it went to.
+                            if let Some(made) = made {
+                                let slot = by_id.as_ref().map_or(slot, |id| format!("#{id}"));
+                                self.posted.push(Posted { slot, made, body });
                             }
                         }
                     }
@@ -2743,7 +2919,10 @@ impl App {
                         self.ask_detail(key.clone(), Need::Refetch(id));
                     }
                 }
-                self.ask_detail(key, Need::Refetch(change));
+                match by_id {
+                    Some(id) => self.send_detail(key, id, Need::Refetch(change)),
+                    None => self.ask_detail(key, Need::Refetch(change)),
+                }
                 self.refresh();
             }
             Ev::Local { seq, cards } => {
@@ -2781,9 +2960,9 @@ impl App {
                 }
                 let l = self.lists.entry("search".into()).or_default();
                 l.loading = false;
-                l.fetched_ms = (self.clock)();
                 let moved = match cards {
                     Ok(c) => {
+                        l.fetched_ms = (self.clock)();
                         l.error = None;
                         self.replace_list("search", c, &fresh)
                     }
@@ -2845,7 +3024,7 @@ impl App {
             Ev::ProjectBoards { project, boards, statuses, epoch, read_at, complete } => self.boards_arrived(project, boards, statuses, (epoch, read_at), complete),
             Ev::BoardCatalog(boards) => self.board_catalog_arrived(boards),
             Ev::BoardConfig { id, board, epoch, read_at } => self.board_config_arrived(id, board, (epoch, read_at)),
-            Ev::Taken { key, result } => self.taken(key, result),
+            Ev::Taken { key, issue, result } => self.taken(key, &issue, result),
             Ev::BoardMembers { predicate, seq, picked, settled } => self.members_arrived(&predicate, seq, &picked, settled),
             Ev::BoardPrefs(prefs) => self.board_prefs_arrived(prefs),
             Ev::BoardPrefsNotSaved => self.toast("Não deu para guardar as preferências do quadro. Elas valem nesta janela, mas não serão lembradas.".into(), true),

@@ -1004,8 +1004,9 @@ impl Client {
         self.send("POST", &format!("/rest/api/3/issue/{}/transitions", issue_or_id(key)?), &json!({ "transition": { "id": id } })).map(drop)
     }
 
+    /// `key`: the issue's key or id.
     pub fn add_comment(&self, key: &str, markdown: &str) -> Result<Comment> {
-        let v = self.send("POST", &format!("/rest/api/3/issue/{}/comment", issue(key)?), &json!({ "body": adf::from_markdown(markdown) }))?;
+        let v = self.send("POST", &format!("/rest/api/3/issue/{}/comment", issue_or_id(key)?), &json!({ "body": adf::from_markdown(markdown) }))?;
         Ok(comment(&v))
     }
 
