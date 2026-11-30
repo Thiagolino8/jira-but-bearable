@@ -21,6 +21,23 @@ const BOARD_DETAIL_W: (f32, f32) = (320.0, 560.0);
 /// The least the board keeps beside that panel: its header's title, switch and tools.
 const BOARD_MIN_W: f32 = 400.0;
 
+const COMMAND: &str = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl" };
+
+fn show_shortcuts(s: &App) -> bool {
+    s.shortcuts_held && !s.composer.focused && s.menu.is_none() && s.palette.is_none() && !s.help && !s.capture_open() && s.board_choice.is_none()
+}
+
+fn hint(l: &Look, keys: &[&str], label: &str) -> El {
+    row().gap(5.0).center_y().shrink().min_w(0.0)
+        .child(Keybind::new(keys).build(&l.k))
+        .child(text(label.to_owned()).font(l.k.ty.small).color(l.k.c.text_muted).wrap().shrink().min_w(0.0))
+}
+
+fn hints(l: &Look, shortcuts: &[(&[&str], &str)]) -> El {
+    row().w_full().gap(8.0).center_y().flex_wrap()
+        .children(shortcuts.iter().map(|&(keys, label)| hint(l, keys, label).key(label)))
+}
+
 pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     s.drawing_offer.set(None); // set again below if the status menu offers a choice
     let dark = match s.theme_mode {
@@ -38,13 +55,14 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         // Toasts too: a filters write of the account just left can still fail, and say so.
         let mut layer = Vec::new();
         overlays::toast(s, l, &mut layer);
-        return rune_kit::root(framed(signin::view(form, l)).on_key_preview(|s: &mut App, _, tx| s.drops_keys(tx.clock())), layer);
+        return rune_kit::root(framed(signin::view(form, l, s.shortcuts_held)).on_key_preview(|s: &mut App, _, tx| s.drops_keys(tx.clock())), layer);
     }
     if s.cfg.is_none() {
         // The saved credentials are still being read (a few milliseconds): an empty canvas.
         return rune_kit::root(framed(col().key("starting").w_full()), Vec::new());
     }
     let mut layer: Vec<El> = Vec::new();
+    let reveal = show_shortcuts(s);
     let main = if s.on_board() {
         // The open card beside the board, in a panel of its own that slides in.
         // Under half the room, and never all of it, so the board stays in sight.
@@ -65,7 +83,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
                 .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_weak)
                 .transition(rune::Transition::offset(48.0, 0.0).combined(rune::Transition::opacity()))
                 .child(
-                    row().key("board-detail-bar").w_full().h(40.0).px(10.0).center_y().fill(l.paper).child(rune::el().grow(1.0)).child(
+                    row().key("board-detail-bar").w_full().h(40.0).px(10.0).gap(6.0).center_y().fill(l.paper).child(rune::el().grow(1.0)).children(reveal.then(|| Keybind::new(&["Esc"]).build(k))).child(
                         rune_kit::IconButton::new(&theme::CLOSE)
                             .variant(rune_kit::IconButtonVariant::GhostMuted)
                             .control_size(ControlSize::Small)
@@ -78,10 +96,26 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
                 .child(detail::pane(s, l, &mut layer))
         });
         let board = (!covered).then(|| board::pane(s, l, cx, &mut layer));
-        row().key("panes").w_full().h_full().children(board).children(side)
+        row().key("panes").w_full().grow(1.0).min_h(0.0).children(board).children(side)
     } else {
-        row().key("panes").w_full().h_full().child(list::pane(s, l, &mut layer)).child(detail::pane(s, l, &mut layer))
+        row().key("panes").w_full().grow(1.0).min_h(0.0).child(list::pane(s, l, &mut layer)).child(detail::pane(s, l, &mut layer))
     };
+    let global = reveal.then(|| {
+        hints(l, &[
+            (&[COMMAND, "N"], "Novo card"),
+            (&[COMMAND, "Shift", "B"], if s.sidebar.is_open() { "Ocultar listas" } else { "Mostrar listas" }),
+            (&["/"], "Buscar"),
+            (&[":"], "Buscar por JQL"),
+            (&["T"], "Alternar tema"),
+            (&["?"], "Ver todos os atalhos"),
+        ])
+        .key("global-shortcuts")
+        .px(12.0)
+        .py(6.0)
+        .fill(k.c.layer_01)
+        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
+    });
+    let main = col().key("main").w_full().h_full().min_w(0.0).min_h(0.0).children(global).child(main);
     let search = row()
         .key("open-search")
         .h(28.0)
@@ -98,7 +132,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         .on_press(|s: &mut App| s.open_palette(""))
         .child(rune::icon(&theme::SEARCH, 14.0).color(k.c.icon_muted))
         .child(text("Buscar cards, listas, ações").font(k.ty.small).color(k.c.text_faint))
-        .child(Keybind::new(&["ctrl", "k"]).build(k));
+        .child(Keybind::new(&[COMMAND, "K"]).build(k));
     // The window's own buttons (minimize, maximize, close) over the toolbar's band: kept clear of.
     let insets = cx.chrome_insets();
     let toolbar = Toolbar::new().trailing(search).trailing(rune::el().key("window-controls").w(insets.trailing));
@@ -108,7 +142,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         .titlebar_inset(cx.titlebar_inset().max(insets.leading))
         .flat_main(true)
         .sidebar_padding(10.0, 8.0)
-        .sidebar_toggle(SidebarToggle::new().size(ControlSize::Regular).in_header())
+        .sidebar_toggle(SidebarToggle::new().size(ControlSize::Regular).in_header().labels("Mostrar listas", "Ocultar listas"))
         .pane_motion(PaneMotion::new().spring(rune::Spring::new(0.28, 0.0)))
         .reduced_motion(cx.is_reduced_motion())
         .build(k);
@@ -126,15 +160,19 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
 
 fn sidebar(s: &App, l: &Look) -> El {
     let k = &l.k;
-    let entry = |id: &str, icon: &'static rune::Icon, title: &str, count: Option<usize>| {
+    let reveal = show_shortcuts(s);
+    let entry = |index: usize, id: &str, icon: &'static rune::Icon, title: &str, count: Option<usize>| {
         let id_owned = id.to_owned();
         let mut r = SidebarRow::new(title.to_owned()).icon(icon).height(30.0).selected(s.current == id).on_select(move |s: &mut App, tx| s.open_view(&id_owned, tx));
         if let Some(n) = count.filter(|n| *n > 0) {
             r = r.detail(n.to_string());
         }
-        // Being read from Jira: a list in the background as much as the one open.
-        if s.lists.get(id).is_some_and(|x| x.loading) {
-            r = r.trailing(rune_kit::Loader::new().size(12.0).build(k).key(format!("nav-loading-{id}")).a11y_hidden());
+        let loading = s.lists.get(id).is_some_and(|x| x.loading);
+        let shortcut = reveal && index < 9;
+        if loading || shortcut {
+            r = r.trailing(row().gap(6.0).center_y()
+                .children(loading.then(|| rune_kit::Loader::new().size(12.0).build(k).key(format!("nav-loading-{id}")).a11y_hidden()))
+                .children(shortcut.then(|| Keybind::new(&[(index + 1).to_string()]).build(k).key(format!("list-shortcut-{id}")))));
         }
         r.build(k).key(format!("nav-{id}"))
     };
@@ -156,19 +194,20 @@ fn sidebar(s: &App, l: &Look) -> El {
     let builtin: Vec<El> = s
         .views
         .iter()
-        .filter(|v| matches!(v.kind, ViewKind::Inbox | ViewKind::Builtin | ViewKind::Seen))
-        .map(|v| {
+        .enumerate()
+        .filter(|(_, v)| matches!(v.kind, ViewKind::Inbox | ViewKind::Builtin | ViewKind::Seen))
+        .map(|(index, v)| {
             // The inbox counts what asks for attention ("Agora" and "Em seguida").
             let n = match v.id.as_str() {
                 "inbox" => Some(s.inbox.bands.now.len() + s.inbox.bands.next.len()),
                 "mine" | "up-for-grabs" => count(&v.id),
                 _ => None,
             };
-            entry(&v.id, icon_for(&v.id), &v.title, n)
+            entry(index, &v.id, icon_for(&v.id), &v.title, n)
         })
         .collect();
-    let filters: Vec<El> = s.views.iter().filter(|v| v.kind == ViewKind::Filter).map(|v| entry(&v.id, &theme::FUNNEL, &v.title, None)).collect();
-    let searches: Vec<El> = s.views.iter().filter(|v| v.kind == ViewKind::Search).map(|v| entry(&v.id, &theme::SEARCH, &v.title, count(&v.id))).collect();
+    let filters: Vec<El> = s.views.iter().enumerate().filter(|(_, v)| v.kind == ViewKind::Filter).map(|(i, v)| entry(i, &v.id, &theme::FUNNEL, &v.title, None)).collect();
+    let searches: Vec<El> = s.views.iter().enumerate().filter(|(_, v)| v.kind == ViewKind::Search).map(|(i, v)| entry(i, &v.id, &theme::SEARCH, &v.title, count(&v.id))).collect();
     let me = s.me.as_ref().map(|u| {
         row()
             .key("me")
@@ -188,6 +227,9 @@ fn sidebar(s: &App, l: &Look) -> El {
             )
     });
     let mut sb = Sidebar::new().label("Listas").inset(0.0).row_gap(1.0).header_padding(4.0, 8.0).section(SidebarSection::new("Para mim").key("sec-mine").rows(builtin));
+    if reveal {
+        sb = sb.header(hints(l, &[(&["["], "Anterior"), (&["]"], "Próxima")]).key("sidebar-shortcuts"));
+    }
     if !filters.is_empty() {
         sb = sb.section(SidebarSection::new("Filtros favoritos").key("sec-filters").count(filters.len()).rows(filters));
     }

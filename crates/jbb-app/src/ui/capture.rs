@@ -122,10 +122,10 @@ pub fn view(s: &App, l: &Look, room: f32, layer: &mut Vec<El>) {
             .variant(ButtonVariant::Submit)
             .control_size(ControlSize::Regular)
             .disabled(!ready)
-            .shortcut("ctrl+enter")
-            .on_press(|s: &mut App| s.submit_capture(false))
-            .build(k)
-            .key("capture-send");
+            .shortcut("mod+enter")
+            .on_press(|s: &mut App| s.submit_capture(false));
+        let send = if s.shortcuts_held && c.menu.is_none() { send.show_shortcut() } else { send };
+        let send = send.build(k).key("capture-send");
         row().child(send)
     };
     // Dropping a draft that may have created a card is asked twice.

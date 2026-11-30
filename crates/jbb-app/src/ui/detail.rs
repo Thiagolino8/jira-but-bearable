@@ -17,7 +17,7 @@ const MEASURE: f32 = 720.0;
 pub fn pane(s: &App, l: &'static Look, layer: &mut Vec<El>) -> El {
     let k = &l.k;
     let content = match s.selected.as_deref() {
-        None => placeholder(l, "Escolha um card", "Use j e k para andar pela lista, ou Ctrl K para buscar qualquer coisa."),
+        None => placeholder(l, "Escolha um card", &format!("Use j e k para andar pela lista, ou {} K para buscar qualquer coisa.", super::COMMAND)),
         // A detail of another issue than the card now under the key (the key passed on) isn't
         // this card's: its header only, until its own detail comes.
         Some(key) => match (s.details.get(key).filter(|d| s.card(key).is_none_or(|c| c.same_issue(&d.card))), s.card(key)) {
@@ -62,10 +62,13 @@ fn triage_bar(s: &App, c: &Card, l: &Look, layer: &mut Vec<El>) -> Option<El> {
         why.push("comentários lidos em parte".into());
     }
     let why = if why.is_empty() { "Nada urgente".to_owned() } else { why.join(" · ") };
-    let button = |label: &str| Button::new(label).variant(ButtonVariant::Outline).control_size(ControlSize::Small);
-    let seen = button("Visto").shortcut("e").on_press_tx(|s: &mut App, tx: &mut Tx| s.triage(TriageState::Seen, None, tx)).build(k).key("triage-seen");
-    let mute = button("Silenciar").shortcut("m").on_press_tx(|s: &mut App, tx: &mut Tx| s.triage(TriageState::Muted, None, tx)).build(k).key("triage-mute");
-    let snooze_trigger = button("Adiar").shortcut("z").expanded(s.menu == Some(Open::Snooze)).on_press(|s: &mut App| s.open_snooze()).build(k).key("triage-snooze");
+    let button = |label: &str, shortcut: &str| {
+        let button = Button::new(label).variant(ButtonVariant::Outline).control_size(ControlSize::Small).shortcut(shortcut);
+        if super::show_shortcuts(s) { button.show_shortcut() } else { button }
+    };
+    let seen = button("Visto", "E").on_press_tx(|s: &mut App, tx: &mut Tx| s.triage(TriageState::Seen, None, tx)).build(k).key("triage-seen");
+    let mute = button("Silenciar", "M").on_press_tx(|s: &mut App, tx: &mut Tx| s.triage(TriageState::Muted, None, tx)).build(k).key("triage-mute");
+    let snooze_trigger = button("Adiar", "Z").expanded(s.menu == Some(Open::Snooze)).on_press(|s: &mut App| s.open_snooze()).build(k).key("triage-snooze");
     let mut menu = Menu::new("snooze-menu").trigger(snooze_trigger).open(s.menu == Some(Open::Snooze)).on_close(|s: &mut App| s.menu = None).label("Adiar até");
     for (label, choice) in [("Amanhã às 9h", Snooze::Tomorrow), ("Segunda às 9h", Snooze::Monday), ("Até ter novidade", Snooze::News)] {
         menu = menu.item(MenuItem::new(label).key(format!("snooze-{choice:?}")).on_select_tx(move |s: &mut App, tx: &mut Tx| s.triage(TriageState::Snoozed, Some(choice), tx)));
@@ -80,7 +83,7 @@ fn triage_bar(s: &App, c: &Card, l: &Look, layer: &mut Vec<El>) -> Option<El> {
             .radius(k.radius.md)
             .fill(l.accent.alpha(0.07))
             .child(text(why).key("triage-why").font(k.ty.small_medium).color(k.c.text_base).wrap())
-            .child(row().gap(6.0).center_y().child(seen).child(snooze).child(mute)),
+            .child(row().gap(6.0).center_y().flex_wrap().child(seen).child(snooze).child(mute)),
     )
 }
 
@@ -242,7 +245,24 @@ fn head(s: &App, c: &Card, d: Option<&Detail>, l: &Look, layer: &mut Vec<El>) ->
     let reporter = c.reporter.as_ref().map_or_else(String::new, |u| format!("Criado por {} {} · ", u.name, crate::ui::list::ago(c.created())));
     let stamp = text(format!("{reporter}atualizado {}", crate::ui::list::ago(c.updated()))).font(k.ty.small).color(k.c.text_faint);
     let triage = triage_bar(s, c, l, layer);
-    col().key("head").w_full().gap(12.0).child(crumbs).child(title).children(triage).child(props).child(stamp)
+    let shortcuts = super::show_shortcuts(s).then(|| {
+        let mut shortcuts: Vec<(&[&str], &str)> = vec![
+            (&["Y"], "Copiar chave"),
+            (&["Shift", "Y"], "Copiar link"),
+            (&["B"], "Copiar branch"),
+            (&["O"], "Abrir no Jira"),
+            (&["S"], "Mudar status"),
+            (&["A"], "Mudar responsável"),
+        ];
+        if s.me.is_some() && !mine {
+            shortcuts.push((&["I"], "Pegar para mim"));
+        }
+        if d.is_some() {
+            shortcuts.push((&["C"], "Comentar"));
+        }
+        super::hints(l, &shortcuts).key("card-shortcuts")
+    });
+    col().key("head").w_full().gap(12.0).child(crumbs).child(title).children(shortcuts).children(triage).child(props).child(stamp)
 }
 
 fn status_items(mut status_menu: Menu, s: &App, c: &Card, failed: bool, l: &Look) -> Menu {
@@ -700,7 +720,7 @@ fn composer(s: &App, l: &'static Look) -> El {
     let sending = s.selected.as_ref().is_some_and(|key| s.is_sending(key));
     let area = TextArea::new(&s.composer)
         .label("Novo comentário")
-        .placeholder("Escreva um comentário… Markdown funciona. Ctrl Enter envia.")
+        .placeholder(format!("Escreva um comentário… Markdown funciona. {} Enter envia.", super::COMMAND))
         .width(None)
         .auto_grow(3, 14)
         .disabled(sending)
@@ -725,10 +745,10 @@ fn composer(s: &App, l: &'static Look) -> El {
         .variant(ButtonVariant::Submit)
         .control_size(ControlSize::Regular)
         .disabled(sending || s.composer.text.trim().is_empty())
-        .shortcut("ctrl+enter")
-        .on_press_tx(|s: &mut App, tx: &mut Tx| s.send_comment(tx))
-        .build(k)
-        .key("send-comment");
+        .shortcut("mod+enter")
+        .on_press_tx(|s: &mut App, tx: &mut Tx| s.send_comment(tx));
+    let send = if s.shortcuts_held && (s.composer.focused || super::show_shortcuts(s)) { send.show_shortcut() } else { send };
+    let send = send.build(k).key("send-comment");
     col().key("composer-box").w_full().pt(20.0).gap(10.0).child(area).child(row().w_full().child(el().grow(1.0)).child(send))
 }
 

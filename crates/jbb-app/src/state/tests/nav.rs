@@ -51,6 +51,53 @@ fn shortcuts_stay_off_with_modifiers_or_while_typing() {
 }
 
 #[test]
+fn holding_ctrl_or_cmd_reveals_shortcuts_until_release() {
+    let mut rt = demo();
+    rt.update(|s, _| s.lists.get_mut("sprint").expect("demo sprint list").loading = true);
+    rt.frame(TICK);
+    let hints = ["global-shortcuts", "list-shortcuts", "list-shortcut-mine", "list-shortcut-sprint", "card-shortcuts"];
+    for key in hints {
+        assert!(rt.find(key).is_none(), "{key} starts hidden");
+    }
+    for mods in [Mods { ctrl: true, ..Mods::default() }, Mods { cmd: true, ..Mods::default() }] {
+        rt.update(|s, tx| crate::shell::on_modifiers(s, mods, tx));
+        rt.frame(TICK);
+        for key in hints {
+            assert!(rt.find(key).is_some(), "{key} shows while the modifier is held");
+        }
+        assert!(rt.find("nav-loading-sprint").is_some(), "the loading indicator stays visible alongside the shortcut");
+        assert_eq!(rt.state.selected.as_deref(), Some(TOP));
+        rt.update(|s, tx| crate::shell::on_modifiers(s, Mods::default(), tx));
+        rt.frame(TICK);
+        for key in hints {
+            assert!(rt.find(key).is_none(), "{key} hides after release");
+        }
+        assert!(rt.find("nav-loading-sprint").is_some());
+    }
+}
+
+#[test]
+fn editing_shortcuts_and_altgr_do_not_reveal_navigation_hints() {
+    let mut rt = demo();
+    let altgr = Mods { ctrl: true, alt: true, ..Mods::default() };
+    rt.update(|s, tx| crate::shell::on_modifiers(s, altgr, tx));
+    rt.frame(TICK);
+    assert!(rt.find("global-shortcuts").is_none());
+
+    typed(&mut rt, "c");
+    assert!(rt.state.composer.focused);
+    rt.update(|s, tx| crate::shell::on_modifiers(s, ctrl(), tx));
+    rt.frame(TICK);
+    assert!(rt.find("global-shortcuts").is_none());
+    assert!(rt.find("card-shortcuts").is_none());
+    assert!(rt.elements().iter().any(|e| e.key.as_deref() == Some("shortcut") && e.path.contains("send-comment")));
+
+    press(&mut rt, Key::Escape, Mods::default());
+    assert!(!rt.state.composer.focused);
+    assert!(rt.find("global-shortcuts").is_some(), "hints return when editing stops while Ctrl is held");
+}
+
+#[test]
 fn a_filter_control_acts_only_on_the_list_it_was_shown_for() {
     let mut rt = demo();
     let at = rt.state.filter_at();
