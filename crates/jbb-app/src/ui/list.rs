@@ -100,6 +100,7 @@ pub fn pane(s: &App, l: &'static Look, layer: &mut Vec<El>) -> El {
                 col()
                     .key("list-rows")
                     .w_full()
+                    .opacity(if s.showing_previous_query() { 0.55 } else { 1.0 })
                     .pb(24.0)
                     .growth(GrowthSpec::default())
                     .virtual_rows(s.rows.len(), CARD_H, row_key, move |s: &App, i| build_row(s, i, l))

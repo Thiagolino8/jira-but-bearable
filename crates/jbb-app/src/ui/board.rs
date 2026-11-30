@@ -29,12 +29,13 @@ pub fn pane(s: &App, l: &'static Look, cx: &Cx<App>, layer: &mut Vec<El>) -> El 
     let unread = s.list().is_none_or(|x| x.cards.is_empty() && x.fetched_ms == 0);
     // Nothing read yet: the skeleton of a board stands in.
     let first = s.list().is_none_or(super::list::first_reading);
+    let loading = s.list().is_some_and(|x| x.loading);
     let body = if first {
         pending::board(l, COL_W, GAP, BOARD_PAD).clip_fade(0.0, 0.0, 48.0, 64.0)
     } else if lay.cols.is_empty() || unread || (s.cards().is_empty() && lay.board.is_none()) {
         empty(s, l)
     } else {
-        board(s, &lay, l)
+        board(s, &lay, l).opacity(if s.showing_previous_query() { 0.55 } else { 1.0 })
     };
     // The card carried, over everything (the columns' viewports would clip it in place), held
     // where the pointer took it, whatever scrolls under it.
@@ -63,7 +64,7 @@ pub fn pane(s: &App, l: &'static Look, cx: &Cx<App>, layer: &mut Vec<El>) -> El 
         .min_h(0.0)
         .fill(k.c.bg_base)
         .child(header(s, &lay, l, layer))
-        .child(pending::sweep(l, "board-sweep", s.list().is_some_and(|x| x.loading) && !first, "Atualizando o quadro"))
+        .child(pending::sweep(l, "board-sweep", loading && !first, "Atualizando o quadro"))
         .child(body)
 }
 

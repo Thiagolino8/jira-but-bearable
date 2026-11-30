@@ -558,9 +558,10 @@ impl App {
         self.dragging = None;
         if on {
             self.ask_boards();
-            // The selection stays if the board shows it; else the first card.
+            // Once the search has its own results, keep the selection or take the first card.
             let l = self.board_layout();
-            if self.selected_index().and_then(|i| l.find(i)).is_none()
+            if !self.showing_previous_query()
+                && self.selected_index().and_then(|i| l.find(i)).is_none()
                 && let Some(i) = l.first(&|c| self.folded(c))
             {
                 let key = self.cards()[i].key.clone();
