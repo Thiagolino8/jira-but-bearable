@@ -21,7 +21,7 @@ mod gather;
 pub use gather::{InboxData, Notices};
 
 use jbb_core::board::{Board, BoardSummary, Step, next_step};
-use jbb_core::jira::DevelopmentSummary;
+use jbb_core::jira::{DevelopmentItems, DevelopmentKind, DevelopmentSummary};
 use jbb_core::model::{Card, Detail, Filter, Status, Transition, User, is_issue_id};
 use jbb_core::store::Scope;
 use jbb_core::{Client, Config, FieldIds, StateDb, Store, capture, time, views};
@@ -251,6 +251,8 @@ pub enum Cmd {
     Inbox { req: u64 },
     /// The issue's Jira development summary and, when configured, its GitHub pull requests.
     Development { issue: String, key: String, project: String, summary: String },
+    /// A category the user opened in the development panel.
+    DevelopmentItems { issue: String, kind: DevelopmentKind, req: u64, providers: Vec<String> },
     /// A lookup still queued for a card no longer shown is skipped.
     KeepDevelopment { issue: Option<String> },
     /// Project `project`'s id and the issue types it allows creating (the capture form).
@@ -348,6 +350,7 @@ pub enum Ev {
     /// The inbox: as the cache had it (`cached`, at boot), or as just read from Jira.
     Inbox { req: u64, data: Result<Box<InboxData>, String>, cached: bool },
     DevelopmentSummary { issue: String, summary: Result<DevelopmentSummary, String> },
+    DevelopmentItems { issue: String, kind: DevelopmentKind, req: u64, result: Result<DevelopmentItems, String> },
     Development { issue: String, found: Result<Option<jbb_core::github::Found>, String> },
     DevelopmentSkipped { issue: String },
     /// Jira refused `transition` of card `key` for want of these fields; `was`: the card's issue
@@ -1012,6 +1015,7 @@ impl Engine {
             Cmd::Remote { seq, .. } => Ev::Remote { seq, cards: Err(error) },
             Cmd::Jql { seq, .. } => Ev::Jql { seq, cards: Err(error) },
             Cmd::Inbox { req } => Ev::Inbox { req, data: Err(error), cached: false },
+            Cmd::DevelopmentItems { issue, kind, req, .. } => Ev::DevelopmentItems { issue, kind, req, result: Err(error) },
             Cmd::CaptureKinds { project } => Ev::CaptureKinds { project, kinds: Err(error) },
             Cmd::CaptureFields { project, kind } => Ev::CaptureFields { project, kind, fields: Err(error) },
             // Not sent: nothing to look for.
@@ -2009,6 +2013,13 @@ impl Engine {
                     repo.map(|repo| jbb_core::github::find(repo, &key, &jbb_core::github::branch(&key, &summary))).transpose()
                 });
                 self.emit_in(id, Ev::Development { issue, found });
+            }
+            Cmd::DevelopmentItems { issue, kind, req, providers } => {
+                let result = client.development_items(&issue, kind, &providers).map_err(|e| match e {
+                    jbb_core::Error::Http(code @ (401 | 403 | 404), _) => format!("O Jira não disponibilizou a lista de desenvolvimento ({code})."),
+                    e => e.to_string(),
+                });
+                self.emit_in(id, Ev::DevelopmentItems { issue, kind, req, result });
             }
             Cmd::CaptureKinds { project } => {
                 let kinds = client.create_kinds(&project).map_err(|e| e.to_string());

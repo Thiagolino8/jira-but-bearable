@@ -13,6 +13,9 @@ use crate::inbox::{Gathered, StatusChange};
 use crate::model::{Attachment, Card, Category, Comment, Detail, Filter, IssueType, Link, ParentRef, Side, Status, Transition, User, looks_like_key};
 use crate::{Config, adf, capture, time};
 
+mod development;
+pub use development::{DevelopmentItem, DevelopmentItems, DevelopmentKind, DevelopmentSummary};
+
 #[derive(Debug, Clone)]
 pub enum Error {
     /// Jira answered with an error status; the message is Jira's own when it sent one.
@@ -66,20 +69,6 @@ pub struct FieldIds {
     /// more than one field could be it.
     #[serde(default)]
     pub flagged: Option<String>,
-}
-
-/// The counts shown in the issue's development panel, across its connected tools.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct DevelopmentSummary {
-    pub branches: u64,
-    pub commits: u64,
-    pub last_commit: Option<i64>,
-    pub pull_requests: u64,
-    pub pull_request_state: Option<String>,
-    pub builds: u64,
-    pub successful_builds: u64,
-    pub failed_builds: u64,
-    pub partial: bool,
 }
 
 /// The most children a detail lists.
@@ -637,31 +626,6 @@ impl Client {
         }
         let v = self.get(&format!("/rest/api/3/issue/{id}"), &[("fields", &CARD_FIELDS.join(","))])?;
         card(&v).ok_or_else(|| Error::Parse(format!("{id} sem campos")))
-    }
-
-    pub fn development_summary(&self, id: &str) -> Result<DevelopmentSummary> {
-        if !crate::model::is_issue_id(id) {
-            return Err(Error::Invalid(format!("“{id}” não é um id de card.")));
-        }
-        // Jira Cloud uses this internal endpoint for the issue's Development panel.
-        let v = self.get("/rest/dev-status/latest/issue/summary", &[("issueId", id)])?;
-        let summary = &v["summary"];
-        if !summary.is_object() {
-            return Err(Error::Parse("resumo de desenvolvimento indisponível".into()));
-        }
-        let count = |kind: &str| summary[kind]["overall"]["count"].as_u64().unwrap_or(0);
-        let build = &summary["build"]["overall"];
-        Ok(DevelopmentSummary {
-            branches: count("branch"),
-            commits: count("repository"),
-            last_commit: summary["repository"]["overall"]["lastUpdated"].as_str().and_then(time::parse),
-            pull_requests: count("pullrequest"),
-            pull_request_state: summary["pullrequest"]["overall"]["state"].as_str().map(str::to_owned),
-            builds: count("build"),
-            successful_builds: build["successfulBuildCount"].as_u64().unwrap_or(0),
-            failed_builds: build["failedBuildCount"].as_u64().unwrap_or(0),
-            partial: ["errors", "configErrors"].into_iter().any(|k| v[k].as_array().is_some_and(|a| !a.is_empty())),
-        })
     }
 
     /// Everything the reading pane shows: the issue, its children and, when it has more
@@ -1370,7 +1334,9 @@ mod tests {
     fn development_summary_reads_jiras_counts_without_a_repository() {
         let (client, server) = Server::start([
             json_response(json!({ "errors": [], "configErrors": [], "summary": {
-                "branch": { "overall": { "count": 1 } },
+                "branch": { "overall": { "count": 1 }, "byInstanceType": {
+                    "connected-source": { "count": 1 }, "empty-source": { "count": 0 }
+                } },
                 "repository": { "overall": { "count": 8, "lastUpdated": "2026-11-27T19:21:50.000-0300" } },
                 "pullrequest": { "overall": { "count": 1, "state": "OPEN" } },
                 "build": { "overall": { "count": 3, "successfulBuildCount": 3, "failedBuildCount": 0 } }
@@ -1389,12 +1355,65 @@ mod tests {
             successful_builds: 3,
             failed_builds: 0,
             partial: false,
+            providers: [(DevelopmentKind::Branch, vec!["connected-source".into()])].into(),
         });
         assert_eq!(client.development_summary("102").unwrap(), DevelopmentSummary::default());
         assert_eq!(client.development_summary("103").unwrap(), DevelopmentSummary { branches: 1, partial: true, ..Default::default() });
         assert!(matches!(client.development_summary("104"), Err(Error::Parse(_))));
         assert_eq!(server.finish(), ["101", "102", "103", "104"].map(|id| {
             request("GET", &format!("/rest/dev-status/latest/issue/summary?issueId={id}"), Value::Null)
+        }));
+    }
+
+    #[test]
+    fn development_items_reads_all_four_categories_and_keeps_partial_results() {
+        let (client, server) = Server::start([
+            json_response(json!({ "detail": [{ "branches": [{
+                "name": "fix/PAG-1", "url": "https://example.com/repo/tree/fix/PAG-1",
+                "repository": { "name": "repo" }, "lastCommit": { "displayId": "5e61", "author": { "name": "Ana" } }
+            }] }] })),
+            json_response(json!({ "detail": [{ "repositories": [{ "name": "repo", "commits": [{
+                "message": "Corrige saldo\nDetalhes", "displayId": "5e61", "fileCount": 2,
+                "authorTimestamp": "2026-11-27T19:21:50.000-0300", "url": "https://example.com/repo/commit/5e61"
+            }] }] }] })),
+            json_response(json!({ "detail": [{ "pullRequests": [{
+                "id": 42, "name": "Corrige saldo", "status": "OPEN", "url": "https://example.com/repo/pull/42",
+                "source": { "branch": "fix/PAG-1" }, "destination": { "branch": "main" },
+                "reviewers": [{ "approved": true }, { "approved": false }]
+            }] }] })),
+            response("403 Forbidden", "", ""),
+            json_response(json!({ "detail": [{ "jswddBuildsData": [{
+                "providers": [{ "id": "ci", "name": "GitHub Actions" }],
+                "builds": [
+                    { "displayName": "Testes", "providerId": "ci", "buildNumber": 6, "state": "failed",
+                      "createdAt": "2026-11-27T19:00:00Z", "url": "javascript:alert(1)" },
+                    { "displayName": "Testes", "providerId": "ci", "buildNumber": 7, "state": "successful",
+                      "lastUpdated": "2026-11-27T19:05:00Z", "url": "https://example.com/repo/build/7" }
+                ]
+            }] }] })),
+        ]);
+        let providers = ["source".to_owned()];
+        let branch = client.development_items("101", DevelopmentKind::Branch, &providers).unwrap().items.remove(0);
+        assert_eq!(branch.title, "fix/PAG-1");
+        assert_eq!(branch.url.as_deref(), Some("https://example.com/repo/tree/fix/PAG-1"));
+        assert_eq!(branch.author.as_deref(), Some("Ana"));
+        let commit = client.development_items("101", DevelopmentKind::Commit, &providers).unwrap().items.remove(0);
+        assert_eq!(commit.title, "Corrige saldo");
+        assert_eq!(commit.updated, time::parse("2026-11-27T22:21:50Z"));
+        assert_eq!(commit.files, Some(2));
+        let pr = client.development_items("101", DevelopmentKind::PullRequest, &["source".into(), "blocked".into()]).unwrap();
+        assert!(pr.partial);
+        assert_eq!(pr.items[0].reference.as_deref(), Some("42"));
+        assert_eq!(pr.items[0].branches, Some(("fix/PAG-1".into(), "main".into())));
+        assert_eq!(pr.items[0].approved, Some((1, 2)));
+        let builds = client.development_items("101", DevelopmentKind::Build, &["cloud-providers".into()]).unwrap();
+        assert_eq!(builds.items.len(), 2, "both runs of the same pipeline");
+        assert_eq!(builds.items[0].state.as_deref(), Some("successful"));
+        assert_eq!(builds.items[0].source.as_deref(), Some("GitHub Actions"));
+        assert_eq!(builds.items[0].url.as_deref(), Some("https://example.com/repo/build/7"));
+        assert!(builds.items[1].url.is_none());
+        assert_eq!(server.finish(), [("source", "branch"), ("source", "repository"), ("source", "pullrequest"), ("blocked", "pullrequest"), ("cloud-providers", "build")].map(|(provider, kind)| {
+            request("GET", &format!("/rest/dev-status/latest/issue/detail?issueId=101&applicationType={provider}&dataType={kind}"), Value::Null)
         }));
     }
 
