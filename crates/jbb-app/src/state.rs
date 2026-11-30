@@ -461,6 +461,10 @@ pub struct App {
     pub lists: HashMap<String, ListState>,
     pub rows: Vec<Row>,
     pub rows_version: u64,
+    /// The board uses the filtered order even when some list sections are collapsed.
+    filtered_card_indices: Vec<usize>,
+    collapsed_groups: HashMap<String, HashSet<Category>>,
+    pub collapsed_sidebar_sections: HashSet<&'static str>,
     filter_choices: [OnceCell<Vec<Choice>>; Dim::ALL.len()],
     pub selected: Option<String>,
     pub details: HashMap<String, Detail>,
@@ -694,6 +698,9 @@ impl App {
             lists: HashMap::new(),
             rows: Vec::new(),
             rows_version: 0,
+            filtered_card_indices: Vec::new(),
+            collapsed_groups: HashMap::new(),
+            collapsed_sidebar_sections: HashSet::new(),
             filter_choices: Default::default(),
             selected: None,
             details: HashMap::new(),
@@ -960,6 +967,21 @@ impl App {
         matches!(self.current_section(), MY_WORK | "sprint" | "watching" | "reported")
     }
 
+    pub fn group_open(&self, category: Category) -> bool {
+        !self.collapsed_groups.get(&self.current).is_some_and(|groups| groups.contains(&category))
+    }
+
+    pub fn toggle_group(&mut self, view: &str, category: Category) {
+        if self.current != view {
+            return;
+        }
+        let groups = self.collapsed_groups.entry(self.current.clone()).or_default();
+        if !groups.remove(&category) {
+            groups.insert(category);
+        }
+        self.rebuild_filtered_rows();
+    }
+
     pub fn rebuild_rows(&mut self) {
         self.filter_choices = Default::default();
         self.rebuild_filtered_rows();
@@ -970,27 +992,33 @@ impl App {
     fn rebuild_filtered_rows(&mut self) {
         if self.in_inbox() {
             self.rows = self.inbox_rows();
-            self.rows_version += 1;
-            self.prune_marks();
-            return;
-        }
-        let cards = self.cards();
-        let f = self.list_filters.get(&self.current);
-        let shown = |c: &Card| f.is_none_or(|f| f.matches(c));
-        let mut rows = Vec::with_capacity(cards.len() + 3);
-        if self.grouped() {
-            for cat in [Category::InProgress, Category::ToDo, Category::Done] {
-                let idx: Vec<usize> = cards.iter().enumerate().filter(|(_, c)| c.status.category == cat && shown(c)).map(|(i, _)| i).collect();
-                if idx.is_empty() {
-                    continue;
-                }
-                rows.push(Row::Group(cat, idx.len()));
-                rows.extend(idx.into_iter().map(Row::Card));
-            }
+            self.filtered_card_indices.clear();
         } else {
-            rows.extend(cards.iter().enumerate().filter(|(_, c)| shown(c)).map(|(i, _)| Row::Card(i)));
+            let cards = self.cards();
+            let f = self.filter();
+            let shown = |c: &Card| f.is_none_or(|f| f.matches(c));
+            let mut rows = Vec::with_capacity(cards.len() + 3);
+            let mut filtered = Vec::with_capacity(cards.len());
+            if self.grouped() {
+                for cat in [Category::InProgress, Category::ToDo, Category::Done] {
+                    let start = filtered.len();
+                    filtered.extend(cards.iter().enumerate().filter(|(_, c)| c.status.category == cat && shown(c)).map(|(i, _)| i));
+                    let indices = &filtered[start..];
+                    if indices.is_empty() {
+                        continue;
+                    }
+                    rows.push(Row::Group(cat, indices.len()));
+                    if self.group_open(cat) {
+                        rows.extend(indices.iter().copied().map(Row::Card));
+                    }
+                }
+            } else {
+                filtered.extend(cards.iter().enumerate().filter(|(_, c)| shown(c)).map(|(i, _)| i));
+                rows.extend(filtered.iter().copied().map(Row::Card));
+            }
+            self.rows = rows;
+            self.filtered_card_indices = filtered;
         }
-        self.rows = rows;
         self.rows_version += 1;
         self.prune_marks();
     }
@@ -1087,9 +1115,12 @@ impl App {
         self.rebuild_rows();
     }
 
-    /// Cards in the order the list shows them.
+    /// Cards in list order. The board uses the same order regardless of list section visibility.
     pub fn visible_keys(&self) -> Vec<String> {
         let cards = self.cards();
+        if self.on_board() {
+            return self.filtered_card_indices.iter().filter_map(|&i| cards.get(i).map(|c| c.key.clone())).collect();
+        }
         self.rows.iter().filter_map(|r| if let Row::Card(i) = r { cards.get(*i).map(|c| c.key.clone()) } else { None }).collect()
     }
 
@@ -2552,6 +2583,9 @@ impl App {
         self.changed_unknown.clear();
         self.issue_ids.clear();
         self.rows.clear();
+        self.filtered_card_indices.clear();
+        self.collapsed_groups.clear();
+        self.collapsed_sidebar_sections.clear();
         self.filter_choices = Default::default();
         self.rows_version += 1;
         self.selected = None;

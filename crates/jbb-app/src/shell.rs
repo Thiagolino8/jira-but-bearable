@@ -1,7 +1,7 @@
 //! The window's shell around [`App`]: what each frame polls, what keys do before the views
 //! see them, when the window may close, and the scenes of headless renders.
 
-use jbb_core::inbox::TriageState;
+use jbb_core::inbox::{Band, TriageState};
 use rune::{Key, KeyEvent, Mods, Tx};
 
 use crate::demo;
@@ -211,8 +211,8 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     // "Pode esperar" opens and closes with Tab until something has focus (Shift Tab moves it).
-    if ev.key == Key::Tab && !ev.mods.shift && tx.focused().is_none() && s.rows.iter().any(|r| matches!(r, state::Row::Band(jbb_core::inbox::Band::Later, _))) {
-        s.toggle_later();
+    if ev.key == Key::Tab && !ev.mods.shift && tx.focused().is_none() && s.rows.iter().any(|r| matches!(r, state::Row::Band(Band::Later, _))) {
+        s.toggle_band(Band::Later);
         return true;
     }
     // The board under the open card's panel (a narrow window) takes no keys till it shows.

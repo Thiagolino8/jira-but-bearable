@@ -8,7 +8,7 @@ use jbb_core::board::{Board, BoardSummary};
 use jbb_core::model::{Card, Transition};
 use rune::{Drag, Phase, Tx};
 
-use super::{App, Field, Menu, Pending, Row};
+use super::{App, Field, Menu, Pending};
 use crate::engine::{Cmd, Need};
 use crate::kanban::{self, Col, Columns, Edit, Lanes, Layout, ViewEdit, ViewPrefs};
 
@@ -599,11 +599,6 @@ impl App {
         }
     }
 
-    /// The open list's cards as the rows show them (filtered, in order).
-    fn shown(&self) -> Vec<usize> {
-        self.rows.iter().filter_map(|r| if let Row::Card(i) = r { Some(*i) } else { None }).collect()
-    }
-
     pub fn board_layout(&self) -> Layout {
         let moving: HashMap<String, String> = self.moving.iter().map(|(k, m)| (k.clone(), m.col.id.clone())).collect();
         let project = self.main_project();
@@ -621,7 +616,7 @@ impl App {
             moving: &moving,
         };
         let cards = self.cards();
-        let mut lay = kanban::layout(cards, &self.shown(), &input);
+        let mut lay = kanban::layout(cards, &self.filtered_card_indices, &input);
         // Placed by the filter's last answer (or a guess), asked again: may change column.
         if lay.board.is_some()
             && let Some(asks) = predicate.and_then(|p| self.members_asked.get(&p))

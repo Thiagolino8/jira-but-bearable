@@ -42,8 +42,8 @@ pub struct Inbox {
     pub scored: HashMap<String, (Scored, Facts)>,
     /// The cards shown, by issue id (a key may change between readings).
     pub bands: Bands,
-    /// "Pode esperar" shows its cards.
-    pub later_open: bool,
+    /// Bands whose open state differs from the default.
+    toggled_bands: HashSet<Band>,
     /// Triages done here, latest last: the issue and what it had before.
     undo: Vec<(String, Option<Triage>)>,
     /// The latest reading asked for; older answers are dropped.
@@ -93,6 +93,10 @@ fn merge_read(into: &mut Read, r: Read) {
 }
 
 impl Inbox {
+    pub fn band_open(&self, band: Band) -> bool {
+        (band != Band::Later) != self.toggled_bands.contains(&band)
+    }
+
     /// The latest reading asked for (the one an answer must be for).
     pub fn req(&self) -> u64 {
         self.req
@@ -378,23 +382,28 @@ impl App {
         for (band, n) in [(Band::Now, b.now.len()), (Band::Next, b.next.len()), (Band::Waiting, b.waiting.len()), (Band::Later, b.later.len())] {
             let idx: Vec<usize> = (at..at + n).filter(shown).collect();
             at += n;
+            let open = self.inbox.band_open(band);
             if !idx.is_empty() {
                 rows.push(Row::Band(band, idx.len()));
-                if band != Band::Later || self.inbox.later_open {
-                    rows.extend(idx.into_iter().map(Row::Card));
+                if open {
+                    rows.extend(idx.iter().copied().map(Row::Card));
                 }
             }
-            if band == Band::Now {
+            if band == Band::Now && (open || idx.is_empty()) {
                 rows.extend(more.take());
             }
         }
         rows
     }
 
-    /// Opens or closes "Pode esperar".
-    pub fn toggle_later(&mut self) {
-        self.inbox.later_open = !self.inbox.later_open;
-        self.rebuild_rows();
+    pub fn toggle_band(&mut self, band: Band) {
+        if !self.in_inbox() {
+            return;
+        }
+        if !self.inbox.toggled_bands.remove(&band) {
+            self.inbox.toggled_bands.insert(band);
+        }
+        self.rebuild_filtered_rows();
     }
 
     /// A card the window now shows otherwise: if it's one of the inbox's, the inbox is scored
