@@ -15,8 +15,43 @@ fn the_latest_scope_applies_even_from_a_stale_answer() {
     deliver(&mut rt, answer(req, 4, "VELHO"));
     assert_eq!(rt.state.projects, ["NOVO"]);
     assert!(rt.state.view("sprint").is_some_and(|v| v.jql.contains("NOVO")));
-    // The old project's sprint is gone, even if the new one never answers.
-    assert!(rt.state.lists["sprint"].cards.is_empty() && rt.state.lists["sprint"].loading);
+    // The old project's sprint stays, as another query's, till the new one answers.
+    let sprint = &rt.state.lists["sprint"];
+    assert!(!sprint.cards.is_empty() && sprint.loading && sprint.fetched_ms == 0 && sprint.jql.contains("NOVO"));
+    rt.state.open_view("sprint", &mut Tx::default());
+    assert!(rt.state.showing_previous_query());
+    // A failure takes it away, and its card with it: it was never this query's answer.
+    let old = rt.state.lists["sprint"].cards[0].key.clone();
+    rt.state.selected = Some(old);
+    rt.state.composer = rune::TextEdit::new("um comentário pela metade");
+    let (jql, req) = (sprint_jql(&rt), rt.state.lists["sprint"].req);
+    deliver(&mut rt, Ev::List { id: "sprint".into(), jql, req, cards: Err("fora do ar".into()), projects: None });
+    assert!(rt.state.lists["sprint"].cards.is_empty());
+    assert!(rt.state.selected.is_none(), "the old scope's card not left selected");
+    assert!(rt.state.drafts.values().any(|d| d == "um comentário pela metade"), "its unsent comment kept for it");
+}
+
+#[test]
+fn a_rescoped_list_selects_from_its_own_cards() {
+    let mut rt = demo();
+    let req = rt.state.lists["mine"].req;
+    let jql = rt.state.view("mine").map(|v| v.jql.clone()).unwrap_or_default();
+    deliver(&mut rt, Ev::List { id: "mine".into(), jql, req, cards: Ok(vec![]), projects: Some((5, vec!["NOVO".into()])) });
+    rt.state.open_view("sprint", &mut Tx::default());
+    assert!(rt.state.showing_previous_query());
+    let mut cards = rt.state.lists["sprint"].cards.clone();
+    rt.state.selected = Some(cards[0].key.clone());
+    // The new scope's answer, without the card selected: its first card instead.
+    let old = cards.remove(0).key;
+    let (jql, req) = (sprint_jql(&rt), rt.state.lists["sprint"].req);
+    deliver(&mut rt, Ev::List { id: "sprint".into(), jql, req, cards: Ok(cards), projects: None });
+    assert!(!rt.state.showing_previous_query());
+    assert_ne!(rt.state.selected.as_deref(), Some(old.as_str()));
+    assert_eq!(rt.state.selected, rt.state.visible_keys().first().cloned());
+}
+
+fn sprint_jql(rt: &Runtime<App>) -> String {
+    rt.state.view("sprint").map(|v| v.jql.clone()).unwrap_or_default()
 }
 
 fn card_changed(key: &str) -> Ev {
@@ -105,17 +140,22 @@ fn a_refresh_asks_the_search_again_and_keeps_the_selection() {
     typed(&mut rt, "r");
     assert_eq!(rt.state.jql_seq(), before + 1);
     assert!(rt.state.lists["search"].loading);
+    // Its results stay on screen meanwhile, faded: being read again.
+    let stale = |o: f32| (o - crate::ui::pending::STALE).abs() < 0.05;
     advance(&mut rt, 0.25);
     let row = rt.presented(&format!("row-{}", cards[0].key));
-    assert!(row.is_some_and(|(_, o)| o > 0.99), "list row presentation: {row:?}");
+    assert!(row.is_some_and(|(_, o)| stale(o)), "list row presentation: {row:?}");
     typed(&mut rt, "v");
     advance(&mut rt, 0.25);
     let board_card = rt.presented(&format!("bcard-{}", cards[0].key));
-    assert!(board_card.is_some_and(|(_, o)| o > 0.9), "board card presentation: {board_card:?}");
+    assert!(board_card.is_some_and(|(_, o)| stale(o)), "board card presentation: {board_card:?}");
     typed(&mut rt, "v");
     let seq = rt.state.jql_seq();
-    deliver(&mut rt, Ev::Jql { seq, cards: Ok(cards) });
+    deliver(&mut rt, Ev::Jql { seq, cards: Ok(cards.clone()) });
     assert_eq!(rt.state.selected, chosen, "the card stays selected");
+    advance(&mut rt, 0.5);
+    let row = rt.presented(&format!("row-{}", cards[0].key));
+    assert!(row.is_some_and(|(_, o)| o > 0.99), "read again, in full: {row:?}");
 }
 
 #[test]

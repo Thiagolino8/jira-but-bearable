@@ -2,7 +2,7 @@
 //! category), split into swimlanes when asked, and the preferences that shape it. Pure: the
 //! state decides what to do with a layout, the UI draws it.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 
 use jbb_core::board::Board;
@@ -244,6 +244,9 @@ pub struct Layout {
     pub board: Option<(u64, String)>,
     /// Done cards left off for being old.
     pub hidden: usize,
+    /// Cards (by index) whose place the board's filter is being asked about again: where they
+    /// show is its last answer, or a guess (set by the state, which keeps the asks).
+    pub unsure: HashSet<usize>,
 }
 
 /// What [`layout`] reads besides the cards.
@@ -251,8 +254,9 @@ pub struct Input<'a> {
     pub prefs: ViewPrefs,
     /// The project's Jira board, when known.
     pub board: Option<&'a Board>,
-    /// Which issues (by id) the board's filter picks, as far as known, with the card's
-    /// `updated_ms` each holds for: a card changed since isn't known.
+    /// Which issues (by id) the board's filter picks, as last answered, with the card's
+    /// `updated_ms` each answer was for. A card changed since (or an answer doubted) keeps its
+    /// last answer on screen while it's asked again: it doesn't leave its column meanwhile.
     pub members: Option<&'a HashMap<String, (bool, i64)>>,
     /// Every status of the project, when known: a column each by status, the empty ones too.
     pub statuses: &'a [Status],
@@ -307,7 +311,7 @@ pub fn layout(cards: &[Card], shown: &[usize], input: &Input<'_>) -> Layout {
             return Some(i);
         }
         if board.is_some() {
-            let member = input.members.and_then(|m| m.get(&c.id)).filter(|(_, at)| *at == c.updated_ms).map(|(m, _)| *m);
+            let member = input.members.and_then(|m| m.get(&c.id)).map(|(m, _)| *m);
             if !member.unwrap_or_else(|| input.project.is_some_and(|p| p == c.project_key)) {
                 return None;
             }
@@ -324,7 +328,7 @@ pub fn layout(cards: &[Card], shown: &[usize], input: &Input<'_>) -> Layout {
         cols[*col].count += 1;
     }
     let lanes = lanes(cards, &placed, cols.len(), input);
-    Layout { cols, lanes, board: board.map(|b| (b.id, b.name.clone())), hidden }
+    Layout { cols, lanes, board: board.map(|b| (b.id, b.name.clone())), hidden, unsure: HashSet::new() }
 }
 
 /// The board's columns that map a status (the others can never hold a card).

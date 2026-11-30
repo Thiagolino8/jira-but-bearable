@@ -71,7 +71,8 @@ pub struct ViewDef {
 #[derive(Default)]
 pub struct ListState {
     pub cards: Vec<Card>,
-    /// The requested query. In the search view, `cards` can still be from the previous query.
+    /// The requested query. Till its first answer (`fetched_ms` 0), `cards` can still be the
+    /// previous query's (see [`App::showing_previous_query`]).
     pub jql: String,
     /// When the list last arrived (Unix ms; 0: never).
     pub fetched_ms: i64,
@@ -474,6 +475,9 @@ pub struct App {
     pub prs: HashMap<String, Prs>,
     /// The card whose pull requests were asked for last, until they come (or never will).
     prs_waiting: Option<String>,
+    /// The cards whose pull requests were asked for and haven't come yet: a lookup left for
+    /// another card may still be running, and answer.
+    prs_asked: HashSet<String>,
     /// The quick capture's draft, kept while the form is closed.
     pub capture: Option<Capture>,
     /// The draft of a session Jira refused (the token went stale), with its site and account:
@@ -623,17 +627,18 @@ pub struct App {
     /// Cards being assigned to me on their own (`Cmd::TakeIfFree`): no other change of theirs
     /// starts meanwhile.
     taking: HashSet<String>,
-    /// Which issues (by id) each Jira board filter (its JQL) picks, as read, with the card's
-    /// `updated_ms` then: a card changed since isn't known.
-    board_members: HashMap<String, HashMap<String, (bool, i64)>>,
+    /// Which issues (by id) each Jira board filter (its JQL) picks, as read (this session, or a
+    /// previous one through the cache), with the card's `updated_ms` then: a card changed since
+    /// isn't known to a move, but the board shows its last answer till asked again.
+    board_members: crate::engine::Members,
     /// Issues asked about a board filter and not answered yet: the card's `updated_ms` asked
     /// about, when (asked again after a while), and the ask (only its answer counts).
     members_asked: HashMap<String, HashMap<String, board::MemberAsk>>,
     /// The filter shown when `board_members` were last asked about.
     members_for: Option<String>,
-    /// Answers of `board_members` leaving a card out (by filter and issue id) doubted since (their
-    /// board read again, or another filter shown meanwhile): they stand until asked again and
-    /// answered. (Answers taking a card in, doubted, go.)
+    /// Answers of `board_members` (by filter and issue id) doubted since (their board read again,
+    /// another filter shown meanwhile, or read from the cache): till asked again and answered,
+    /// one leaving a card out stands, one taking it in is unknown to a move.
     members_unchecked: HashMap<String, HashSet<String>>,
     /// The last ask of `members_asked`.
     members_seq: u64,
@@ -649,6 +654,9 @@ pub struct App {
     /// Sources asked for in this session: when they are read again (`None`:
     /// on their way).
     boards_asked: HashMap<board::BoardSource, Option<f64>>,
+    /// The boards (by source and id) that came from the cache and Jira hasn't confirmed this
+    /// session: shown, but nothing moves by them (their columns may lead elsewhere now).
+    boards_cached: HashSet<(board::BoardSource, u64)>,
     pub board_catalog: board::BoardCatalog,
     unavailable_picks: HashSet<u64>,
     /// Moves to another column still deciding how to get there, by card.
@@ -686,6 +694,7 @@ impl App {
             boards_read: HashMap::new(),
             prs: HashMap::new(),
             prs_waiting: None,
+            prs_asked: HashSet::new(),
             capture: None,
             held_capture: None,
             capture_project: None,
@@ -772,6 +781,7 @@ impl App {
             boards_asked: HashMap::new(),
             board_catalog: board::BoardCatalog::default(),
             unavailable_picks: HashSet::new(),
+            boards_cached: HashSet::new(),
             moving: HashMap::new(),
             move_asks: HashMap::new(),
             take_after: HashMap::new(),
@@ -802,8 +812,10 @@ impl App {
         self.lists.get(&self.current)
     }
 
+    /// Whether the open list shows another query's cards while its own are read: a new search,
+    /// or a list whose query changed (the sprint lists, rescoped).
     pub fn showing_previous_query(&self) -> bool {
-        self.current == "search" && self.list().is_some_and(|l| l.loading && l.fetched_ms == 0 && !l.cards.is_empty())
+        !self.in_inbox() && self.list().is_some_and(|l| l.loading && l.fetched_ms == 0 && !l.cards.is_empty())
     }
 
     pub fn cards(&self) -> &[Card] {
@@ -1197,13 +1209,12 @@ impl App {
         self.list_req += 1;
         let l = self.lists.entry(v.id.clone()).or_default();
         if l.jql != v.jql {
-            // What's shown answered another query: gone, so a failure can't leave it standing.
-            *l = ListState { jql: v.jql.clone(), ..ListState::default() };
-            if v.id == self.current {
-                self.rebuild_rows();
-            }
+            // What's shown answered another query: it stays, faded, till this one's answer takes
+            // its place; a failure takes it away (see `Ev::List`).
+            l.jql.clone_from(&v.jql);
+            l.fetched_ms = 0;
+            l.error = None;
         }
-        let l = self.lists.entry(v.id.clone()).or_default();
         l.loading = true;
         l.req = self.list_req;
         let l = self.lists.entry(v.id.clone()).or_default();
@@ -1213,6 +1224,22 @@ impl App {
 
     pub fn select(&mut self, key: &str, reveal: bool, tx: &mut Tx) {
         self.select_as(key, "", reveal, tx);
+    }
+
+    /// Empties the comment editor, what it had going back under `prev`'s issue. Empty, nothing
+    /// is removed: what it loaded was taken out then, and anything kept since is another comment.
+    fn keep_draft(&mut self, prev: Option<String>) {
+        let draft = std::mem::replace(&mut self.composer, TextEdit::new(""));
+        if let Some(prev) = prev
+            && !draft.text.trim().is_empty()
+        {
+            let prev_slot = self.draft_slot(&prev);
+            let text = match self.drafts.remove(&prev_slot) {
+                Some(kept) => joined(kept, &draft.text),
+                None => draft.text.clone(),
+            };
+            self.drafts.insert(prev_slot, text);
+        }
     }
 
     /// [`App::select`], `hint` being the issue id the place clicked knows `key` by (empty: none),
@@ -1241,19 +1268,7 @@ impl App {
             match self.selected.take() {
                 Some(prev) if self.draft_slot(&prev) == slot => {}
                 prev => {
-                    let draft = std::mem::replace(&mut self.composer, TextEdit::new(""));
-                    // What the editor had goes back under the issue. Empty, nothing is removed: what
-                    // it loaded was taken out then, and anything kept since is another comment.
-                    if let Some(prev) = prev
-                        && !draft.text.trim().is_empty()
-                    {
-                        let prev_slot = self.draft_slot(&prev);
-                        let text = match self.drafts.remove(&prev_slot) {
-                            Some(kept) => joined(kept, &draft.text),
-                            None => draft.text.clone(),
-                        };
-                        self.drafts.insert(prev_slot, text);
-                    }
+                    self.keep_draft(prev);
                     let id = self.meant(key).map(|c| c.id.clone()).filter(|i| !i.is_empty()).unwrap_or_else(|| hint.to_owned());
                     self.pull_drafts(key, &id);
                 }
@@ -1791,6 +1806,27 @@ impl App {
         self.toast(format!("Branch {branch} copiada"), false);
     }
 
+    /// What is being read again with its last answer on screen, faded: a timer's tick that
+    /// starts a reading changes it, and the window redraws for it.
+    /// The board's filter asks count by their sequence: each fades its own cards.
+    pub fn reading_shown(&self) -> ([bool; 5], u64) {
+        let loading = |id: &str| self.lists.get(id).is_some_and(|l| l.loading);
+        let selected = self.selected.as_deref().unwrap_or_default();
+        let shown = [
+            loading(&self.current),
+            self.boards_reading(),
+            self.prs_searching(selected),
+            self.rereading(selected),
+            self.palette.as_ref().is_some_and(|p| p.remote_pending),
+        ];
+        (shown, self.members_seq)
+    }
+
+    /// Whether `key`'s pull requests are being looked up (any last answer still shown).
+    pub fn prs_searching(&self, key: &str) -> bool {
+        self.prs_asked.contains(key)
+    }
+
     /// Asks for the selected card's pull requests when they're not known, or known for longer
     /// than `PRS_KEPT` (the last answer stays shown meanwhile). When to look again, if a card
     /// is open.
@@ -1807,6 +1843,7 @@ impl App {
         let (key, project, summary) = (c.key.clone(), c.project_key.clone(), c.summary.clone());
         self.prs.entry(key.clone()).or_default().asked = self.now;
         self.prs_waiting = Some(key.clone());
+        self.prs_asked.insert(key.clone());
         self.engine.send(Cmd::Prs { key, project, summary });
         Some(self.now + PRS_KEPT)
     }
@@ -2505,6 +2542,7 @@ impl App {
         self.reset_board();
         self.prs.clear();
         self.prs_waiting = None;
+        self.prs_asked.clear();
         self.capture = None;
         self.capture_project = None;
         self.status_asked.clear();
@@ -2620,9 +2658,10 @@ impl App {
                 form.error = Some(error);
                 self.signin = Some(form);
             }
-            Ev::Booted { me, lists, filters, projects, capture_project } => {
+            Ev::Booted { me, lists, filters, projects, capture_project, boards } => {
                 tx.instant();
                 self.booted = true;
+                self.boards_kept(*boards);
                 self.capture_project = capture_project.or(self.capture_project.take());
                 self.me = me.or(self.me.take());
                 self.load_filters();
@@ -2676,12 +2715,14 @@ impl App {
             // Never asked, after all: asked again when that card shows (not waiting five minutes).
             Ev::PrsSkipped { key } => {
                 self.prs_waiting.take_if(|k| *k == key);
+                self.prs_asked.remove(&key);
                 if let Some(p) = self.prs.get_mut(&key) {
                     p.asked = f64::NEG_INFINITY;
                 }
             }
             Ev::Prs { key, found } => {
                 self.prs_waiting.take_if(|k| *k == key);
+                self.prs_asked.remove(&key);
                 if let Some(p) = self.prs.get_mut(&key) {
                     p.found = Some(found);
                 }
@@ -2730,6 +2771,8 @@ impl App {
                     return;
                 }
                 let first_load = self.lists.get(&id).is_none_or(|l| l.cards.is_empty());
+                // Another query's cards shown till now: the selection waited for this one's.
+                let previous = id == self.current && self.showing_previous_query();
                 // The header says it, but a menu open over the list hides it from screen readers.
                 // As a failure toast: announced in turn with the others, never over one.
                 if let (Err(e), true) = (&cards, id == self.current) {
@@ -2747,6 +2790,10 @@ impl App {
                         self.replace_list(&id, cards, &fresh)
                     }
                     Err(e) => {
+                        // Another query's cards, shown till this one's came: not its answer.
+                        if l.fetched_ms == 0 {
+                            l.cards.clear();
+                        }
                         l.error = Some(e);
                         false
                     }
@@ -2756,10 +2803,18 @@ impl App {
                         tx.instant();
                     }
                     self.rebuild_rows();
-                    if self.selected.is_none()
-                        && let Some(k) = self.visible_keys().first().cloned()
-                    {
-                        self.select(&k, false, tx);
+                    // Kept if this query has it too (as when the list opens); else the first.
+                    // A card of the other query's, not in this one: not left selected.
+                    let keys = self.visible_keys();
+                    let stale = previous && !self.selected.as_ref().is_some_and(|k| keys.contains(k));
+                    if self.selected.is_none() || stale {
+                        match keys.first().cloned() {
+                            Some(k) => self.select(&k, false, tx),
+                            None => {
+                                let prev = self.selected.take();
+                                self.keep_draft(prev);
+                            }
+                        }
                     }
                 }
                 // Fetch the top of the open list ahead of clicks: opening a card should never wait.

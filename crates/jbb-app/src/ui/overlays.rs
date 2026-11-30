@@ -167,9 +167,13 @@ fn item_row(s: &App, item: &PaletteItem, i: usize, selected: bool, l: &Look) -> 
         .center_y()
         .role("option");
     let base = if let PaletteItem::Previous(c) = item {
-        base.opacity(0.55).disabled(true).preserve_focus_on_press(true).label(format!("Resultado anterior: {} {}", c.key, c.summary))
+        base.opacity(super::pending::STALE).disabled(true).preserve_focus_on_press(true).label(format!("Resultado anterior: {} {}", c.key, c.summary))
     } else {
-        base.fill(if selected { k.c.hover } else { k.c.hover.alpha(0.0) })
+        // The cache's results, selectable, faded while Jira is still asked for the query's.
+        let reading = matches!(item, PaletteItem::Card(_)) && s.palette.as_ref().is_some_and(|p| p.remote_pending);
+        base.opacity(if reading { super::pending::STALE } else { 1.0 })
+            .transition(rune::Transition::opacity())
+            .fill(if selected { k.c.hover } else { k.c.hover.alpha(0.0) })
             .hover_fill(k.c.hover)
             .cursor(rune::Cursor::Pointer)
             .checked(selected)

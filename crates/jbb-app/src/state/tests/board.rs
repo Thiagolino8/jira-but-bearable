@@ -176,7 +176,7 @@ fn a_board_s_filter_is_asked_again_for_cards_changed_and_old_answers_drop() {
     rt.frame(0.1);
     let key = "PAG-1224";
     let id = rt.state.card(key).map(|c| c.id.clone()).unwrap_or_default();
-    let asked = |rt: &Runtime<App>| rt.state.engine.waits(|c| matches!(c, engine::Cmd::BoardMembers { ids, .. } if ids.contains(&id)));
+    let asked = |rt: &Runtime<App>| rt.state.engine.waits(|c| matches!(c, engine::Cmd::BoardMembers { ids, .. } if ids.iter().any(|(i, _)| *i == id)));
     assert!(asked(&rt));
     let off = |rt: &Runtime<App>| rt.state.board_layout().cols.iter().any(|c| c.title == "Fora do board");
     let predicate = rt.state.list_board().and_then(|b| b.predicate()).unwrap_or_default();
@@ -209,12 +209,28 @@ fn a_board_s_filter_is_asked_again_for_cards_changed_and_old_answers_drop() {
     deliver(&mut rt, Ev::List { id: "sprint".into(), jql, req, cards: Ok(cards), projects: None });
     assert!(rt.state.lists["mine"].cards.iter().all(|c| c.assignee.is_none()));
     assert!(rt.state.filter_choices(Dim::Assignee).iter().all(|c| c.label != "Bia Santos"));
-    assert!(!off(&rt));
+    // Asked again, its last answer still on screen meanwhile (it doesn't jump columns), faded.
     assert!(asked(&rt));
+    assert!(off(&rt));
+    let i = rt.state.cards().iter().position(|c| c.id == id).expect("the card in the list");
+    assert!(rt.state.board_layout().unsure.contains(&i));
     // An answer about it as it was, late: not taken for it as it is.
     rt.state.engine.emit(left_out(2));
     rt.frame(0.1);
+    assert!(rt.state.board_layout().unsure.contains(&i));
+    // A question that failed: no longer being checked, so not faded as on its way.
+    let seq = rt.state.members_seq;
+    let empty = std::collections::HashSet::new;
+    rt.state.engine.emit(Ev::BoardMembers { predicate: predicate.clone(), seq, picked: empty(), settled: empty() });
+    rt.frame(0.1);
+    assert!(!rt.state.board_layout().unsure.contains(&i));
+    assert!(off(&rt), "its last answer still stands");
+    // The answer about it as it is decides.
+    let it = std::collections::HashSet::from([id.clone()]);
+    rt.state.engine.emit(Ev::BoardMembers { predicate: predicate.clone(), seq, picked: it.clone(), settled: it });
+    rt.frame(0.1);
     assert!(!off(&rt));
+    assert!(!rt.state.board_layout().unsure.contains(&i));
 }
 
 #[test]
@@ -238,10 +254,156 @@ fn boot_keeps_the_newest_cached_copy_across_the_board_and_favorites() {
         filters: Vec::new(),
         projects: (0, vec!["PAG".into()]),
         capture_project: None,
+        boards: Default::default(),
     });
     assert_eq!(rt.state.cards(), newer);
     assert_eq!(rt.state.lists["mine"].cards, newer);
     assert!(rt.state.filter_choices(Dim::Assignee).iter().all(|c| c.label != "Bia Santos"));
+}
+
+#[test]
+fn boot_places_the_cards_as_the_board_s_filter_last_answered() {
+    let mut rt = board();
+    // A card of another project the board's filter took in, as the cache remembers.
+    let (key, id) = ("PAG-1201", "1201");
+    for c in rt.state.lists.values_mut().flat_map(|l| l.cards.iter_mut()) {
+        c.id = c.key.trim_start_matches("PAG-").to_owned();
+        if c.key == key {
+            c.project_key = "QA".into();
+        }
+    }
+    if let Some((bs, _)) = rt.state.project_boards.get_mut("PAG") {
+        bs[0].filter_id = Some(10);
+    }
+    rt.state.set_columns(kanban::Columns::Board);
+    let predicate = rt.state.list_board().and_then(|b| b.predicate()).expect("the board's filter");
+    let board = rt.state.list_board().map(|b| (b.id, b.name.clone()));
+    let cards = rt.state.cards().to_vec();
+    let version = cards.iter().find(|c| c.key == key).map(|c| c.updated_ms).expect("the card");
+    let current = rt.state.current.clone();
+    // A new start: nothing read from Jira yet, only the cache.
+    let (boards, _) = rt.state.project_boards.remove("PAG").expect("the project's boards");
+    rt.state.board_copies.clear();
+    rt.state.boards_asked.clear();
+    rt.state.lists.clear();
+    rt.state.known.clear();
+    rt.state.board_members.clear();
+    let kept = engine::KeptBoards {
+        projects: std::collections::HashMap::from([("PAG".to_owned(), (testing::NOW, boards.into_iter().map(|b| (testing::NOW, b)).collect()))]),
+        members: std::collections::HashMap::from([(predicate.clone(), (testing::NOW, std::collections::HashMap::from([(id.to_owned(), (true, version - 1_000, testing::NOW))])))]),
+        ..Default::default()
+    };
+    deliver(&mut rt, Ev::Booted { me: None, lists: vec![(current, cards, testing::NOW)], filters: Vec::new(), projects: (0, vec!["PAG".into()]), capture_project: None, boards: Box::new(kept) });
+    let lay = rt.state.board_layout();
+    assert_eq!(lay.board, board, "the board's own columns at once");
+    assert!(!lay.cols.iter().any(|c| c.title == "Fora do board"), "on the board as last answered, not out as one of another project");
+    assert!(rt.state.engine.waits(|c| matches!(c, engine::Cmd::ProjectBoards { project } if project == "PAG")), "its boards read again");
+    assert!(rt.state.engine.waits(|c| matches!(c, engine::Cmd::BoardMembers { predicate: p, ids, .. } if *p == predicate && ids.iter().any(|(i, _)| i == id))), "asked again");
+    // Nothing moves by columns Jira hasn't confirmed: they may lead elsewhere now.
+    let other = rt.state.cards().iter().find(|c| c.key != key && c.status.category != jbb_core::model::Category::Done).map(|c| c.key.clone()).expect("another card");
+    reselect(&mut rt, &other);
+    typed(&mut rt, "L");
+    assert!(!rt.state.moving.contains_key(&other));
+    assert_eq!(notice(&rt), said("Confirmando as colunas do board Pagamentos com o Jira. Tente de novo em instantes", true));
+    let boards = rt.state.project_boards.get("PAG").map(|(b, _)| b.clone()).unwrap_or_default();
+    let epoch = rt.state.engine.boards_epoch();
+    deliver(&mut rt, Ev::ProjectBoards { project: "PAG".into(), boards: Ok(boards), statuses: Vec::new(), epoch, read_at: std::time::Instant::now(), complete: true });
+    typed(&mut rt, "L");
+    assert!(rt.state.moving.contains_key(&other), "confirmed: moves");
+}
+
+#[test]
+fn a_reading_in_part_keeps_the_boards_in_their_order() {
+    let mut rt = board();
+    let col = |name: &str| jbb_core::board::Column { name: name.into(), statuses: vec![name.into()], max: None };
+    let a = jbb_core::board::Board { id: 1, name: "A".into(), columns: vec![col("A fazer")], ..Default::default() };
+    let b = jbb_core::board::Board { id: 2, name: "B".into(), columns: vec![col("A fazer")], ..Default::default() };
+    let epoch = rt.state.engine.boards_epoch();
+    let read = |boards, complete| Ev::ProjectBoards { project: "PAG".into(), boards: Ok(boards), statuses: Vec::new(), epoch, read_at: std::time::Instant::now(), complete };
+    deliver(&mut rt, read(vec![a.clone(), b.clone()], true));
+    let b2 = jbb_core::board::Board { name: "B novo".into(), ..b };
+    deliver(&mut rt, read(vec![b2.clone()], false));
+    assert_eq!(rt.state.project_boards["PAG"].0, [a.clone(), b2.clone()], "B read again in its place, A left as it was");
+    // As kept by the cache: a reading in part confirms only the boards it brought.
+    let source = |id| (super::super::board::BoardSource::Project("PAG".into()), id);
+    rt.state.boards_cached.extend([source(1), source(2)]);
+    deliver(&mut rt, read(vec![b2.clone()], false));
+    assert!(rt.state.boards_cached.contains(&source(1)) && !rt.state.boards_cached.contains(&source(2)));
+    deliver(&mut rt, read(vec![b2], true));
+    assert!(rt.state.boards_cached.is_empty(), "read whole: A is gone");
+}
+
+#[test]
+fn boot_shows_the_newest_kept_copy_of_a_picked_board() {
+    let mut rt = board();
+    let (board, _) = rt.state.project_boards.remove("PAG").expect("the project's boards");
+    let id = board[0].id;
+    let named = |name: &str| jbb_core::board::Board { name: name.into(), ..board[0].clone() };
+    let view = rt.state.kanban.views.entry(rt.state.current.clone()).or_default();
+    view.picked = Some(id);
+    view.picked_project = Some("PAG".into());
+    rt.state.board_copies.clear();
+    let boot = |rt: &mut Runtime<App>, picked| {
+        let kept = engine::KeptBoards {
+            projects: std::collections::HashMap::from([("PAG".to_owned(), (testing::NOW - 1_000, vec![(testing::NOW - 1_000, named("Novo"))]))]),
+            picked: std::collections::HashMap::from([(id, picked)]),
+            ..Default::default()
+        };
+        rt.state.boards_kept(kept);
+    };
+    // Picked earlier, read with its project later: the later copy shows.
+    boot(&mut rt, (testing::NOW - 60_000, Some(named("Velho"))));
+    assert_eq!(rt.state.list_board().map(|b| b.name.as_str()), Some("Novo"));
+    // Found gone after that: not shown as it was.
+    rt.state.project_boards.clear();
+    rt.state.board_copies.clear();
+    boot(&mut rt, (testing::NOW, None));
+    assert!(rt.state.list_board().is_none());
+}
+
+#[test]
+fn a_reading_in_part_dates_only_the_boards_it_brought() {
+    let mut rt = board();
+    let (boards, _) = rt.state.project_boards.remove("PAG").expect("the project's boards");
+    let id = boards[0].id;
+    let named = |name: &str| jbb_core::board::Board { name: name.into(), ..boards[0].clone() };
+    let other = jbb_core::board::Board { id: id + 1, name: "Outro".into(), ..boards[0].clone() };
+    let view = rt.state.kanban.views.entry(rt.state.current.clone()).or_default();
+    view.picked = Some(id);
+    view.picked_project = Some("PAG".into());
+    rt.state.board_copies.clear();
+    let mut kept = engine::KeptBoards::default();
+    kept.keep_project("PAG", 10, &[named("Das 10h"), other.clone()], true);
+    kept.keep_picked(id, 11, Some(named("Das 11h")));
+    // A reading in part, later, without the board: its copy is still the one of 10h.
+    kept.keep_project("PAG", 12, std::slice::from_ref(&other), false);
+    assert_eq!(kept.projects["PAG"].1.iter().map(|(at, b)| (*at, b.id)).collect::<Vec<_>>(), [(10, id), (12, id + 1)]);
+    // An older reading, whole, landing late: nothing over the newer.
+    kept.keep_project("PAG", 9, &[named("Das 9h")], true);
+    kept.keep_picked(id, 8, None);
+    assert_eq!(kept.projects["PAG"].1.len(), 2);
+    // A whole reading started before the one in part that brought a new board, written after it:
+    // the new board stays.
+    let new = jbb_core::board::Board { id: id + 2, name: "Novo".into(), ..boards[0].clone() };
+    kept.keep_project("PAG", 14, std::slice::from_ref(&new), false);
+    kept.keep_project("PAG", 13, &[named("Das 13h")], true);
+    assert_eq!(kept.projects["PAG"].1.iter().map(|(at, b)| (*at, b.id)).collect::<Vec<_>>(), [(13, id), (14, id + 2)]);
+    kept.keep_picked(id, 13, Some(named("Das 11h")));
+    rt.state.boards_kept(kept);
+    assert_eq!(rt.state.list_board().map(|b| b.name.as_str()), Some("Das 11h"));
+}
+
+#[test]
+fn a_board_read_again_by_the_clock_redraws_faded() {
+    let mut rt = runtime(crate::shell::scene_board);
+    let boards = rt.state.project_boards.get("PAG").map(|(b, _)| b.clone()).unwrap_or_default();
+    let epoch = rt.state.engine.boards_epoch();
+    deliver(&mut rt, Ev::ProjectBoards { project: "PAG".into(), boards: Ok(boards), statuses: Vec::new(), epoch, read_at: std::time::Instant::now(), complete: true });
+    assert!(!rt.state.boards_reading());
+    // Nothing else happens: the tick that asks again is the frame's only change.
+    let later = rt.state.now + 3_600.0;
+    assert!(crate::shell::poll(&mut rt.state, later, &mut Tx::default()), "redrawn to show it faded");
+    assert!(rt.state.boards_reading());
 }
 
 #[test]
@@ -499,7 +661,7 @@ fn a_board_shown_by_another_copy_with_another_filter_knows_nothing_of_the_old_on
         rt.state.engine.waits(|c| {
             if let engine::Cmd::BoardMembers { predicate, ids, seq, .. } = c
                 && predicate == by
-                && ids.contains(&id)
+                && ids.iter().any(|(i, _)| *i == id)
             {
                 last.set(last.get().max(Some(*seq)));
             }
@@ -568,7 +730,7 @@ fn a_move_deciding_leaves_the_others_asked_again_when_the_board_is_read_again() 
         rt.state.engine.waits(|c| {
             if let engine::Cmd::BoardMembers { predicate, ids, seq, .. } = c
                 && *predicate == ten
-                && ids.iter().any(|i| i == of)
+                && ids.iter().any(|(i, _)| i == of)
             {
                 last = last.max(Some(*seq));
             }
@@ -622,7 +784,7 @@ fn a_card_of_another_project_taken_in_is_judged_anew_when_the_board_is_read_agai
         rt.state.engine.waits(|c| {
             if let engine::Cmd::BoardMembers { predicate, ids, seq, .. } = c
                 && *predicate == ten
-                && ids.contains(&id)
+                && ids.iter().any(|(i, _)| *i == id)
             {
                 last = last.max(Some(*seq));
             }
@@ -651,14 +813,15 @@ fn a_card_of_another_project_taken_in_is_judged_anew_when_the_board_is_read_agai
     rt.state.engine.emit(Ev::Transitions { key: key.clone(), req, list: Ok(vec![way("a"), way("b")]) });
     rt.frame(0.1);
     assert!(rt.state.board_choice.is_some());
-    // The board read again (its filter may leave it out now): unknown again till answered,
-    // so out, as one of another project, and going nowhere, the choice made or not.
+    // The board read again (its filter may leave it out now): unknown again till answered, so
+    // going nowhere, the choice made or not. On screen, it stays where the filter last put it.
     let boards = rt.state.project_boards.get("PAG").map(|(b, _)| b.clone()).unwrap_or_default();
     let epoch = rt.state.engine.boards_epoch();
     rt.state.engine.emit(Ev::ProjectBoards { project: "PAG".into(), boards: Ok(boards), statuses: Vec::new(), epoch, read_at: std::time::Instant::now(), complete: true });
     rt.frame(0.1);
     assert!(last_ask(&rt) > first, "asked anew");
-    assert!(off(&rt));
+    assert!(!off(&rt));
+    assert!(rt.state.card(&key).is_some_and(|c| rt.state.member_pending(c)), "being checked, not known to be off");
     typed(&mut rt, "1");
     assert!(!rt.state.engine.waits(|c| matches!(c, engine::Cmd::Transition { key: k, .. } if *k == key)));
     assert_eq!(status_of(&rt, &key), was);
@@ -724,7 +887,7 @@ fn a_move_on_a_board_left_still_hears_its_filter_leave_the_card_out() {
     rt.state.engine.waits(|c| {
         if let engine::Cmd::BoardMembers { predicate, ids, seq: s, .. } = c
             && *predicate == ten
-            && ids.contains(&id)
+            && ids.iter().any(|(i, _)| *i == id)
         {
             seq = seq.max(Some(*s));
         }

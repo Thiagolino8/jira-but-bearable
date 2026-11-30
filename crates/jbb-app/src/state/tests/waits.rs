@@ -155,6 +155,10 @@ fn a_board_card_shows_each_field_settling_on_its_own() {
     rt.state.taking.insert(key.into());
     redraw(&mut rt);
     assert_eq!(sync(&rt, key), CardSync { status: Some(Sync::Saving), assignee: Some(Sync::Saving) });
+    // The board's columns read again: not dimmed as on their way.
+    let boards = rt.state.project_boards.get("PAG").map(|(b, _)| b.clone()).unwrap_or_default();
+    let epoch = rt.state.engine.boards_epoch();
+    deliver(&mut rt, Ev::ProjectBoards { project: "PAG".into(), boards: Ok(boards), statuses: Vec::new(), epoch, read_at: std::time::Instant::now(), complete: true });
     // The card dims while its move is on its way: what's in it shows at that.
     assert!(seen_still(&mut rt, "bcard-moving", 0.75), "its move");
     assert!(seen_still(&mut rt, "bcard-assigning", 0.75), "its assignee, apart");

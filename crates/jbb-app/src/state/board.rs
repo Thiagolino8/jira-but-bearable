@@ -37,6 +37,9 @@ pub(super) struct MemberAsk {
     version: i64,
     started: f64,
     seq: u64,
+    /// Not answered yet. An ask that came back without the card (a failure) waits for its retry
+    /// as it is, no longer read: the board stops showing it as being checked.
+    reading: bool,
 }
 
 /// A card held by the pointer on the board.
@@ -87,13 +90,24 @@ pub(super) enum BoardSource {
     Picked(u64),
 }
 
+/// The site's boards for the picker. Read again, or failed to, the boards last read stay.
 #[derive(Default)]
 pub enum BoardCatalog {
     #[default]
     Idle,
-    Loading,
+    Loading(Vec<BoardSummary>),
     Ready { boards: Vec<BoardSummary>, until: f64 },
-    Failed(String),
+    Failed { boards: Vec<BoardSummary>, error: String },
+}
+
+impl BoardCatalog {
+    /// The boards last read (none yet: empty).
+    pub fn boards(&self) -> &[BoardSummary] {
+        match self {
+            BoardCatalog::Idle => &[],
+            BoardCatalog::Loading(boards) | BoardCatalog::Ready { boards, .. } | BoardCatalog::Failed { boards, .. } => boards,
+        }
+    }
 }
 
 /// A Jira board as one reading had it.
@@ -156,6 +170,53 @@ impl App {
         self.ask_boards();
     }
 
+    /// The boards as the cache kept them (see `KeptBoards`), where nothing newer is known: the
+    /// board shows as it was, columns and cards in place, while each is read again (asked when
+    /// shown, as never read; the filters' answers doubted).
+    pub(super) fn boards_kept(&mut self, kept: crate::engine::KeptBoards) {
+        // The copies not known otherwise, with when each was read: only a board's newest shows.
+        let mut copies: Vec<(i64, BoardSource, Option<Board>)> = Vec::new();
+        for (project, (_, boards)) in kept.projects {
+            if let std::collections::hash_map::Entry::Vacant(e) = self.project_boards.entry(project.clone()) {
+                let source = BoardSource::Project(project);
+                copies.extend(boards.iter().map(|(at, b)| (*at, source.clone(), Some(b.clone()))));
+                e.insert((boards.into_iter().map(|(_, b)| b).collect(), 0));
+            }
+        }
+        copies.extend(kept.picked.into_iter().map(|(id, (at, b))| (at, BoardSource::Picked(id), b)));
+        let id_of = |source: &BoardSource, b: &Option<Board>| match source {
+            BoardSource::Picked(id) => Some(*id),
+            BoardSource::Project(_) => b.as_ref().map(|b| b.id),
+        };
+        let mut newest: HashMap<u64, i64> = HashMap::new();
+        for (at, source, b) in &copies {
+            if let Some(id) = id_of(source, b) {
+                newest.entry(id).and_modify(|n| *n = (*n).max(*at)).or_insert(*at);
+            }
+        }
+        for (at, source, board) in copies {
+            let Some(id) = id_of(&source, &board) else { continue };
+            let by = self.board_copies.entry(id).or_default();
+            if by.contains_key(&source) {
+                continue;
+            }
+            self.boards_cached.insert((source.clone(), id));
+            if newest.get(&id).is_some_and(|n| at < *n) {
+                continue;
+            }
+            match board {
+                Some(board) => _ = by.insert(source.clone(), BoardCopy { board, epoch: 0, source, read_at: None }),
+                // Found gone or out of reach since any copy of it was read.
+                None => _ = self.unavailable_picks.insert(id),
+            }
+        }
+        self.board_copies.retain(|_, by| !by.is_empty());
+        if self.board_members.is_empty() {
+            self.board_members = kept.members.into_iter().map(|(p, (_, by))| (p, by.into_iter().map(|(id, (m, v, _))| (id, (m, v))).collect())).collect();
+            self.doubt_members(|_| true);
+        }
+    }
+
     /// Forgets the boards and moves of the account left; the preferences stay (they're the
     /// person's, not the account's).
     pub(super) fn reset_board(&mut self) {
@@ -175,6 +236,7 @@ impl App {
         self.project_statuses.clear();
         self.rereads.clear();
         self.board_copies.clear();
+        self.boards_cached.clear();
         self.board_catalog = BoardCatalog::Idle;
         self.unavailable_picks.clear();
     }
@@ -189,19 +251,20 @@ impl App {
     }
 
     pub fn ask_board_catalog(&mut self) {
-        if matches!(&self.board_catalog, BoardCatalog::Loading)
+        if matches!(&self.board_catalog, BoardCatalog::Loading(_))
             || matches!(&self.board_catalog, BoardCatalog::Ready { until, .. } if self.now < *until)
         {
             return;
         }
-        self.board_catalog = BoardCatalog::Loading;
+        let boards = std::mem::take(&mut self.board_catalog).boards().to_vec();
+        self.board_catalog = BoardCatalog::Loading(boards);
         self.engine.send(Cmd::BoardCatalog);
     }
 
     pub(super) fn board_catalog_arrived(&mut self, boards: Result<Vec<BoardSummary>, String>) {
         self.board_catalog = match boards {
             Ok(boards) => BoardCatalog::Ready { boards, until: self.now + BOARDS_FRESH },
-            Err(error) => BoardCatalog::Failed(error),
+            Err(error) => BoardCatalog::Failed { boards: std::mem::take(&mut self.board_catalog).boards().to_vec(), error },
         };
     }
 
@@ -271,6 +334,11 @@ impl App {
         self.list_board().is_some_and(|b| b.filter_id.is_none()) && self.membership_project(self.main_project()).is_none()
     }
 
+    /// Whether the open board is reading its columns (its Jira boards) again.
+    pub fn boards_reading(&self) -> bool {
+        self.on_board() && self.view_prefs().columns == Columns::Board && self.board_sources().any(|p| self.boards_asked.get(&p) == Some(&None))
+    }
+
     /// Reads the open board's sources again when the last reading is old, failed or incomplete.
     pub fn ask_boards(&mut self) {
         if !self.on_board() {
@@ -290,9 +358,10 @@ impl App {
     }
 
     /// Doubts what's known of the filters `gone` names, till asked again and answered: a card
-    /// left out stays out, one taken is unknown (judged as never answered). Asks made before are
-    /// dropped, but for those about a card moving, by the filter of the board it moves on: an
-    /// answer leaving it out still calls its move off.
+    /// left out stays out, one taken is unknown to a move (judged as never answered). The board
+    /// still shows each where its last answer put it meanwhile. Asks made before are dropped, but
+    /// for those about a card moving, by the filter of the board it moves on: an answer leaving it
+    /// out still calls its move off.
     fn doubt_members(&mut self, gone: impl Fn(&str) -> bool) {
         let mut held = HashMap::<String, HashSet<&str>>::new();
         for m in self.moving.values() {
@@ -300,11 +369,8 @@ impl App {
                 held.entry(p).or_default().insert(&m.card.id);
             }
         }
-        for (p, by) in self.board_members.iter_mut().filter(|(p, _)| gone(p)) {
-            by.retain(|_, (member, _)| !*member);
-            if !by.is_empty() {
-                self.members_unchecked.entry(p.clone()).or_default().extend(by.keys().cloned());
-            }
+        for (p, by) in self.board_members.iter().filter(|(p, by)| gone(p) && !by.is_empty()) {
+            self.members_unchecked.entry(p.clone()).or_default().extend(by.keys().cloned());
         }
         self.members_asked.retain(|p, asks| {
             if gone(p) {
@@ -348,9 +414,8 @@ impl App {
         }
         self.members_seq += 1;
         let seq = self.members_seq;
-        let ids = ask.iter().map(|(id, _)| id.clone()).collect();
-        self.members_asked.entry(predicate.clone()).or_default().extend(ask.into_iter().map(|(id, version)| (id, MemberAsk { version, started: now, seq })));
-        self.engine.send(Cmd::BoardMembers { board, predicate, ids, seq });
+        self.members_asked.entry(predicate.clone()).or_default().extend(ask.iter().map(|(id, version)| (id.clone(), MemberAsk { version: *version, started: now, seq, reading: true })));
+        self.engine.send(Cmd::BoardMembers { board, predicate, ids: ask, seq });
     }
 
     /// Filter `predicate` answered ask `seq`: for the cards it is still the latest ask of (not
@@ -358,6 +423,9 @@ impl App {
     pub(super) fn members_arrived(&mut self, predicate: &str, seq: u64, picked: &HashSet<String>, settled: HashSet<String>) {
         let Some(asks) = self.members_asked.get_mut(predicate) else { return };
         let mut unchecked = self.members_unchecked.get_mut(predicate);
+        for ask in asks.values_mut().filter(|ask| ask.seq == seq) {
+            ask.reading = false;
+        }
         let known = self.board_members.entry(predicate.to_owned()).or_default();
         for id in settled {
             let Some(at) = asks.get(&id).filter(|ask| ask.seq == seq).map(|ask| ask.version) else { continue };
@@ -376,10 +444,19 @@ impl App {
         }
     }
 
-    /// Whether filter `predicate` picks card `c`, if known as it is now. Kept by filter, not by
-    /// board: a board read again with another filter starts unknown.
+    /// Whether filter `predicate` picks card `c`, if known as it is now (an answer taking it in,
+    /// doubted since, isn't). Kept by filter, not by board: a board read again with another
+    /// filter starts unknown.
     fn member_in(&self, predicate: &str, c: &Card) -> Option<bool> {
-        self.board_members.get(predicate)?.get(&c.id).filter(|(_, at)| *at == c.updated_ms).map(|(m, _)| *m)
+        let doubted = self.members_unchecked.get(predicate).is_some_and(|u| u.contains(&c.id));
+        self.board_members.get(predicate)?.get(&c.id).filter(|(member, at)| *at == c.updated_ms && !(*member && doubted)).map(|(m, _)| *m)
+    }
+
+    /// Whether the board shown is asking its filter about card `c` again: where it shows now is
+    /// the last answer (or a guess by project), and may change.
+    pub fn member_pending(&self, c: &Card) -> bool {
+        self.view_prefs().columns == Columns::Board
+            && self.list_board().and_then(Board::predicate).and_then(|p| self.members_asked.get(&p)).is_some_and(|asks| asks.get(&c.id).is_some_and(|a| a.reading))
     }
 
     /// From `poll`: the open board's boards read again when due, cards unanswered asked about
@@ -492,6 +569,8 @@ impl App {
                         by.insert(source.clone(), BoardCopy { board: x.clone(), epoch, source: source.clone(), read_at: Some(read_at) });
                     }
                 }
+                // Confirmed: each board read, and (read whole) the source's others, gone.
+                self.boards_cached.retain(|(s, id)| *s != source || (!complete && !b.iter().any(|x| x.id == *id)));
                 if complete {
                     for (id, by) in &mut self.board_copies {
                         if !b.iter().any(|x| x.id == *id) {
@@ -501,6 +580,14 @@ impl App {
                     self.board_copies.retain(|_, by| !by.is_empty());
                 }
                 if let BoardSource::Project(project) = source {
+                    // A reading in part says nothing of the boards it left out: they stay.
+                    let b = match self.project_boards.remove(&project) {
+                        Some((mut known, _)) if !complete => {
+                            jbb_core::board::merge_read(&mut known, b);
+                            known
+                        }
+                        _ => b,
+                    };
                     self.project_boards.insert(project, (b, epoch));
                 }
                 self.ask_members();
@@ -522,17 +609,26 @@ impl App {
         let project = self.main_project();
         let membership_project = self.membership_project(project.clone());
         let board = self.list_board();
+        let predicate = board.and_then(Board::predicate);
         let input = kanban::Input {
             prefs: self.view_prefs(),
             board,
-            members: board.and_then(Board::predicate).and_then(|p| self.board_members.get(&p)),
+            members: predicate.as_ref().and_then(|p| self.board_members.get(p)),
             statuses: project.as_deref().and_then(|p| self.project_statuses.get(p)).map_or(&[][..], Vec::as_slice),
             project: membership_project.as_deref(),
             done_since: self.kanban.hide_old_done.then(|| (self.clock)() / 1000 - kanban::OLD_DONE_DAYS * 86_400),
             me: self.me.as_ref().map(|u| u.account_id.as_str()),
             moving: &moving,
         };
-        kanban::layout(self.cards(), &self.shown(), &input)
+        let cards = self.cards();
+        let mut lay = kanban::layout(cards, &self.shown(), &input);
+        // Placed by the filter's last answer (or a guess), asked again: may change column.
+        if lay.board.is_some()
+            && let Some(asks) = predicate.and_then(|p| self.members_asked.get(&p))
+        {
+            lay.unsure = (0..cards.len()).filter(|&i| asks.get(&cards[i].id).is_some_and(|a| a.reading) && !moving.contains_key(&cards[i].key)).collect();
+        }
+        lay
     }
 
     pub fn folded(&self, c: &Col) -> bool {
@@ -759,7 +855,13 @@ impl App {
         if let Some((_, name)) = &l.board
             && self.off_board(key)
         {
-            self.toast(format!("O board {name} não mostra {key} (o filtro dele não o inclui), então não dá para movê-lo por ele"), true);
+            // Shown by an answer being checked again: not known to be off yet.
+            let text = if self.card(key).is_some_and(|c| self.member_pending(c)) {
+                format!("Confirmando com o Jira se o board {name} mostra {key}. Tente de novo em instantes")
+            } else {
+                format!("O board {name} não mostra {key} (o filtro dele não o inclui), então não dá para movê-lo por ele")
+            };
+            self.toast(text, true);
             return;
         }
         if self.card(key).is_none_or(|c| col.holds(&c.status)) && !self.moving.contains_key(key) {
@@ -776,6 +878,13 @@ impl App {
             let name = b.name.clone();
             self.reread_boards(p);
             self.toast(format!("O board {name} mudou no Jira; relendo as colunas. Tente de novo em instantes"), true);
+            return;
+        }
+        // The board shown as the cache kept it: its columns may lead elsewhere now.
+        if let Some((b, p, ..)) = self.list_board_read().filter(|(b, ..)| l.board.as_ref().is_some_and(|(id, _)| *id == b.id))
+            && self.boards_cached.contains(&(p, b.id))
+        {
+            self.toast(format!("Confirmando as colunas do board {} com o Jira. Tente de novo em instantes", b.name), true);
             return;
         }
         // The row shown under the key is another issue than the window's card by it now (the key

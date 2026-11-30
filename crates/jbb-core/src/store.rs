@@ -339,6 +339,17 @@ impl Store {
         tx.commit()
     }
 
+    /// Reads entry `k` (the default if absent or unreadable), changes it and stores it, in one
+    /// transaction: another connection (another window, the MCP server) can't write in between.
+    pub fn update<T: serde::Serialize + serde::de::DeserializeOwned + Default>(&self, k: &str, change: impl FnOnce(&mut T)) -> Result<()> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let v: Option<String> = tx.prepare_cached("SELECT v FROM kv WHERE k = ?1")?.query_row([k], |r| r.get(0)).optional()?;
+        let mut value: T = v.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default();
+        change(&mut value);
+        tx.prepare_cached(SET)?.execute(params![k, serde_json::to_string(&value).unwrap_or_default()])?;
+        tx.commit()
+    }
+
     pub fn count(&self) -> usize {
         self.conn.query_row("SELECT count(*) FROM issue", [], |r| r.get::<_, i64>(0)).unwrap_or(0) as usize
     }
@@ -650,6 +661,28 @@ mod tests {
         assert!(!root.join("elsewhere").join("y.sqlite3").exists());
     }
     use crate::{model::Status, test_support};
+
+    #[test]
+    fn updates_from_several_connections_lose_none() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("kv.sqlite3");
+        Store::open(&path).unwrap();
+        let writers: Vec<_> = (0..4)
+            .map(|_| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    let s = Store::open(&path).unwrap();
+                    for _ in 0..25 {
+                        s.update("n", |n: &mut u32| *n += 1).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for w in writers {
+            w.join().unwrap();
+        }
+        assert_eq!(Store::open(&path).unwrap().get::<u32>("n"), Some(100));
+    }
 
     #[test]
     fn batches_keep_order_and_follow_ids_without_borrowing_a_reused_key() {

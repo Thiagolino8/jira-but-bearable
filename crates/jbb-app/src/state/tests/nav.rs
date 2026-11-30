@@ -132,6 +132,22 @@ fn the_open_cards_prs_are_asked_for_again_only_after_five_minutes() {
 }
 
 #[test]
+fn a_card_left_and_back_still_shows_its_prs_being_looked_up() {
+    let mut rt = demo();
+    typed(&mut rt, "j");
+    let key = rt.state.selected.clone().expect("a card selected");
+    assert!(rt.state.prs_searching(&key));
+    // Another card shown meanwhile, and back before the answer: still on its way.
+    assert!(rt.state.engine.run_prs(), "a worker runs it");
+    typed(&mut rt, "j");
+    reselect(&mut rt, &key);
+    advance(&mut rt, TICK);
+    assert!(rt.state.prs_searching(&key), "still on its way");
+    deliver(&mut rt, Ev::Prs { key: key.clone(), found: Err("sem gh".into()) });
+    assert!(!rt.state.prs_searching(&key));
+}
+
+#[test]
 fn b_copies_the_open_card_s_branch_whatever_github_said() {
     let mut rt = demo();
     let clipboard = rune::clipboard::memory();

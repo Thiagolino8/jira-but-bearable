@@ -29,13 +29,14 @@ pub fn pane(s: &App, l: &'static Look, cx: &Cx<App>, layer: &mut Vec<El>) -> El 
     let unread = s.list().is_none_or(|x| x.cards.is_empty() && x.fetched_ms == 0);
     // Nothing read yet: the skeleton of a board stands in.
     let first = s.list().is_none_or(super::list::first_reading);
-    let loading = s.list().is_some_and(|x| x.loading);
+    // The list, or the board's columns, read again: what's shown stays, faded.
+    let loading = s.list().is_some_and(|x| x.loading) || s.boards_reading();
     let body = if first {
         pending::board(l, COL_W, GAP, BOARD_PAD).clip_fade(0.0, 0.0, 48.0, 64.0)
     } else if lay.cols.is_empty() || unread || (s.cards().is_empty() && lay.board.is_none()) {
         empty(s, l)
     } else {
-        board(s, &lay, l).opacity(if s.showing_previous_query() { 0.55 } else { 1.0 })
+        board(s, &lay, l).opacity(if loading || s.showing_previous_query() { pending::STALE } else { 1.0 }).transition(Transition::opacity())
     };
     // The card carried, over everything (the columns' viewports would clip it in place), held
     // where the pointer took it, whatever scrolls under it.
@@ -46,7 +47,7 @@ pub fn pane(s: &App, l: &'static Look, cx: &Cx<App>, layer: &mut Vec<El>) -> El 
         let [gx, gy] = s.drag_grab.get().unwrap_or([g.at[0] - g.dx - x, g.at[1] - g.dy - y]);
         s.drag_grab.set(Some([gx, gy]));
         layer.push(
-            face(c, true, s.card_sync(&c.key), s.kanban.compact, l)
+            face(c, true, s.card_sync(&c.key), s.kanban.compact, false, l)
                 .key("board-carried")
                 .absolute(g.at[0] - gx, g.at[1] - gy)
                 .w(w)
@@ -176,10 +177,7 @@ fn board_picker(s: &App, lay: &Layout, l: &Look, layer: &mut Vec<El>) -> El {
     let k = &l.k;
     let picked = s.view_prefs().picked;
     let open = s.menu == Some(Open::BoardPicker);
-    let boards = match &s.board_catalog {
-        BoardCatalog::Ready { boards, .. } => boards.as_slice(),
-        _ => &[],
-    };
+    let boards = s.board_catalog.boards();
     let name = match picked {
         Some(id) => boards.iter().find(|b| b.id == id).map(|b| b.name.clone()).or_else(|| s.list_board().map(|b| b.name.clone())).unwrap_or_else(|| format!("Board #{id}")),
         None => lay.board.as_ref().map_or_else(|| "Board do Jira".to_owned(), |(_, name)| name.clone()),
@@ -213,21 +211,24 @@ fn board_picker(s: &App, lay: &Layout, l: &Look, layer: &mut Vec<El>) -> El {
             s.menu = None;
         }));
         menu = menu.separator();
+        // The boards last read stay to pick from while they're read again (or failed to be).
         match &s.board_catalog {
-            BoardCatalog::Idle | BoardCatalog::Loading => menu = menu.item(MenuItem::new("Carregando boards…").disabled(true)),
-            BoardCatalog::Failed(error) => {
+            BoardCatalog::Idle | BoardCatalog::Loading(_) => {
+                let words = if boards.is_empty() { "Carregando boards…" } else { "Atualizando boards…" };
+                menu = menu.item(MenuItem::new(words).key("board-pick-loading").lead(Loader::new().size(12.0).build(k).a11y_hidden()).disabled(true));
+            }
+            BoardCatalog::Failed { error, .. } => {
                 menu = menu.item(MenuItem::new("Tentar carregar os boards de novo").description(error.clone()).on_select(|s: &mut App| s.ask_board_catalog()));
             }
             BoardCatalog::Ready { .. } if boards.is_empty() => menu = menu.item(MenuItem::new("Nenhum board disponível").disabled(true)),
-            BoardCatalog::Ready { .. } => {
-                for b in boards {
-                    let id = b.id;
-                    menu = menu.item(MenuItem::new(b.name.clone()).key(format!("board-pick-{id}")).badge(format!("#{id}")).checked(picked == Some(id)).on_select(move |s: &mut App| {
-                        s.pick_board(id);
-                        s.menu = None;
-                    }));
-                }
-            }
+            BoardCatalog::Ready { .. } => {}
+        }
+        for b in boards {
+            let id = b.id;
+            menu = menu.item(MenuItem::new(b.name.clone()).key(format!("board-pick-{id}")).badge(format!("#{id}")).checked(picked == Some(id)).on_select(move |s: &mut App| {
+                s.pick_board(id);
+                s.menu = None;
+            }));
         }
     }
     menu.build(k, layer)
@@ -508,26 +509,29 @@ fn cell(s: &App, lay: &Layout, c: &Col, cards: &[usize], l: &Look) -> El {
             .child(text(t).font(k.ty.small_medium).color(color))
     });
     let all = s.cards();
-    let items = cards.iter().filter_map(|&i| all.get(i)).map(|card| card_el(s, card, &c.id, l));
+    // Cards the filter is asked about again fade, unless the whole board already does.
+    let loading = s.list().is_some_and(|x| x.loading) || s.boards_reading();
+    let items = cards.iter().filter_map(|&i| Some((all.get(i)?, !loading && lay.unsure.contains(&i)))).map(|(card, unsure)| card_el(s, card, &c.id, unsure, l));
     let empty = (cards.is_empty() && drop.is_none()).then(|| row().w_full().h(36.0).center().child(text("—").font(k.ty.small).color(k.c.text_faint)));
     col().w_full().px(8.0).pb(8.0).pt(2.0).gap(8.0).children(drop).children(items).children(empty)
 }
 
-fn card_el(s: &App, c: &Card, col_id: &str, l: &Look) -> El {
+fn card_el(s: &App, c: &Card, col_id: &str, unsure: bool, l: &Look) -> El {
     let selected = s.selected.as_deref() == Some(c.key.as_str());
     let sync = s.card_sync(&c.key);
     let compact = s.kanban.compact;
     match s.dragging.as_ref().filter(|g| g.key == c.key) {
         // Where it was picked up from, faded: the card itself goes with the pointer (see `pane`).
-        Some(g) if g.lifted => card(c, col_id, selected, sync, compact, l).opacity(0.35).cursor(rune::Cursor::Grabbing),
-        _ => memo(format!("bcard-{}", c.key), (c, col_id, selected, sync, compact, l.dark), || card(c, col_id, selected, sync, compact, l)),
+        Some(g) if g.lifted => card(c, col_id, selected, sync, compact, false, l).opacity(0.35).cursor(rune::Cursor::Grabbing),
+        _ => memo(format!("bcard-{}", c.key), (c, col_id, selected, sync, compact, unsure, l.dark), || card(c, col_id, selected, sync, compact, unsure, l)),
     }
 }
 
 /// How a card on the board looks. `sync`: its changes still settling, each on its own field:
 /// a loader before the priority while its move is on its way, another by the avatar (which
-/// breathes) while its assignee is.
-fn face(c: &Card, selected: bool, sync: CardSync, compact: bool, l: &Look) -> El {
+/// breathes) while its assignee is. `unsure`: faded while the board's filter is asked again
+/// whether it shows the card (see `Layout::unsure`).
+fn face(c: &Card, selected: bool, sync: CardSync, compact: bool, unsure: bool, l: &Look) -> El {
     let k = &l.k;
     let done = c.status.category == jbb_core::Category::Done;
     let who = match &c.assignee {
@@ -563,20 +567,20 @@ fn face(c: &Card, selected: bool, sync: CardSync, compact: bool, l: &Look) -> El
         .fill(l.paper)
         .border(1.0, if selected { l.accent } else if sync.status == Some(Sync::Saving) { l.accent.alpha(0.45) } else { k.c.border_weak })
         .shadow(1.0, 2.0, rune::oklcha(0.0, 0.0, 0.0, if l.dark { 0.25 } else { 0.06 }))
-        .opacity(if sync.status == Some(Sync::Saving) { 0.75 } else { 1.0 })
-        .busy(sync != CardSync::default())
+        .opacity(if unsure { pending::STALE } else if sync.status == Some(Sync::Saving) { 0.75 } else { 1.0 })
+        .busy(unsure || sync != CardSync::default())
         .child(body)
 }
 
 /// A card on the board.
-fn card(c: &Card, col_id: &str, selected: bool, sync: CardSync, compact: bool, l: &Look) -> El {
+fn card(c: &Card, col_id: &str, selected: bool, sync: CardSync, compact: bool, unsure: bool, l: &Look) -> El {
     let k = &l.k;
     let key = c.key.clone();
     let drag_key = c.key.clone();
     let target = Target::Card { key: c.key.clone(), id: c.id.clone() };
     let held = (c.id.clone(), c.status.id.clone());
     let from = col_id.to_owned();
-    face(c, selected, sync, compact, l)
+    face(c, selected, sync, compact, unsure, l)
         .key(format!("bcard-{}", c.key))
         .matched(format!("bcard-{}", c.key))
         .hover_fill(k.c.hover)
