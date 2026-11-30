@@ -372,8 +372,8 @@ impl App {
         rows.extend(n.partial.iter().map(|(name, why)| Row::Note(format!("“{name}” foi lida em parte, o restante é o que ela trouxe da última vez: {why}"))));
         rows.extend(n.cut.iter().map(|name| Row::Note(format!("“{name}” tem cards demais: ficaram de fora os de prioridade mais baixa."))));
         let b = &self.inbox.bands;
-        // Those past "Agora" that the filter shows: told under "Agora", or where it would be.
-        let spilled = b.spilled.iter().filter_map(|id| b.next.iter().position(|k| k == id)).filter(|j| shown(&(b.now.len() + j))).count();
+        let mut spilled = b.spilled.iter().filter_map(|id| b.next.iter().position(|k| k == id)).map(|i| b.now.len() + i).filter(shown);
+        let mut more = spilled.next().map(|first| Row::InboxMore { count: 1 + spilled.count(), first });
         let mut at = 0;
         for (band, n) in [(Band::Now, b.now.len()), (Band::Next, b.next.len()), (Band::Waiting, b.waiting.len()), (Band::Later, b.later.len())] {
             let idx: Vec<usize> = (at..at + n).filter(shown).collect();
@@ -384,8 +384,8 @@ impl App {
                     rows.extend(idx.into_iter().map(Row::Card));
                 }
             }
-            if band == Band::Now && spilled > 0 {
-                rows.push(Row::Note(format!("+{spilled} que também {} atenção", if spilled == 1 { "pede" } else { "pedem" })));
+            if band == Band::Now {
+                rows.extend(more.take());
             }
         }
         rows

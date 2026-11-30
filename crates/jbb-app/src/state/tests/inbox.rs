@@ -1,7 +1,7 @@
 //! The inbox as it runs: triage keys and undo, cards that change in the window, and when Jira is
 //! read again.
 
-use jbb_core::inbox::{Band, Signal};
+use jbb_core::inbox::{self, Band, Signal};
 
 use super::*;
 use crate::engine::InboxData;
@@ -143,6 +143,33 @@ fn tab_opens_the_band_that_can_wait() {
     assert!(visible(&rt, "PAG-1230"));
     press(&mut rt, Key::Tab, Mods::default());
     assert!(!visible(&rt, "PAG-1230"));
+}
+
+#[test]
+fn the_extra_attention_button_reveals_the_cards_in_next() {
+    let mut rt = runtime_with_size(scene_inbox, (1320.0, 460.0));
+    let rows = (1..=9)
+        .map(|i| inbox::Row {
+            card: Card { id: i.to_string(), ..crate::testing::card(&format!("PAG-{i}")) },
+            facts: inbox::Facts { corrects: vec!["PAG-100".into()], flagged: true, ..inbox::Facts::default() },
+            found: Vec::new(),
+            partial: false,
+        })
+        .collect();
+    let req = rt.state.inbox.req();
+    deliver(&mut rt, Ev::Inbox { req, data: Ok(Box::new(InboxData { rows, ..InboxData::default() })), cached: false });
+    let selected = rt.state.selected.clone();
+    rt.update(|_, tx| tx.scroll_into_view("inbox-more"));
+    rt.frame(TICK);
+    let on_screen = |rt: &Runtime<App>, key: &str| rt.elements().iter().any(|el| el.key.as_deref() == Some(key) && el.visible[3] > 0.0);
+    assert!(!on_screen(&rt, "row-PAG-8"));
+    let (x, y) = rt.find("inbox-more").expect("the extra attention button");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    advance(&mut rt, 1.0);
+    assert!(on_screen(&rt, "row-PAG-8"));
+    assert!(on_screen(&rt, "row-PAG-9"));
+    assert_eq!(rt.state.selected, selected);
 }
 
 #[test]
