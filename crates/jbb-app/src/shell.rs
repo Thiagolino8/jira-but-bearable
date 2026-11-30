@@ -62,8 +62,9 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     s.now = now;
     let reading = s.reading_shown();
     let open = s.menu.is_some();
-    let mut changed = s.absorb(tx);
-    changed |= poll_shortcut_hints(s, now, tx);
+    let mut changed = poll_shortcut_hints(s, now, tx);
+    // Engine events can still request an instant commit in this poll.
+    changed |= s.absorb(tx);
     changed |= s.mark_drawn_read();
     changed |= s.inbox_tick(tx);
     if let Some(at) = s.development_tick() {
@@ -175,9 +176,8 @@ fn poll_shortcut_hints(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         return false;
     }
     s.shortcuts_visible = visible;
-    if !visible {
-        tx.animated();
-    }
+    // This gesture can finish on a timer frame without queued input.
+    tx.animated();
     true
 }
 
