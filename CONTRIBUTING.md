@@ -19,12 +19,12 @@ Abra uma [issue](https://github.com/Thiagolino8/jira-but-bearable/issues) para r
 
 Use [Conventional Commits](https://www.conventionalcommits.org/pt-br/v1.0.0/) nas mensagens. Se os commits forem reunidos em um squash, a mensagem final precisa seguir a mesma convenção. Escreva o resumo do ponto de vista de quem usa o app, por exemplo `fix(busca): mantém os resultados durante a atualização`.
 
-O changelog inclui funcionalidades (`feat`), correções (`fix`), melhorias de desempenho (`perf`) e reversões (`revert`). Use `fix(segurança)` para uma correção de segurança. Marque mudanças incompatíveis com `!` no título ou com o rodapé `BREAKING CHANGE:` e explique como migrar.
+O changelog inclui funcionalidades (`feat`), correções (`fix`), melhorias de desempenho (`perf`) e reversões (`revert`). Correções internas do CI (`fix(ci)`) ficam fora. Use `fix(segurança)` para uma correção de segurança. Marque mudanças incompatíveis com `!` no título ou com o rodapé `BREAKING CHANGE:` e explique como migrar.
 
 O job **Changelog** do CI disponibiliza o histórico completo, incluindo mudanças ainda não publicadas, no artefato `changelog`. Para gerar a mesma prévia localmente, instale o [git-cliff](https://git-cliff.org/docs/installation/) e rode na raiz do repositório.
 
 ```sh
-git fetch --tags
+git fetch --tags https://github.com/Thiagolino8/jira-but-bearable.git
 git cliff
 ```
 
