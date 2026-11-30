@@ -10,7 +10,7 @@ use crate::testing;
 /// The keys of the cards the palette offers, in order.
 fn offered(rt: &Runtime<App>) -> Vec<String> {
     rt.state
-        .palette_items()
+        .palette_items(false)
         .into_iter()
         .filter_map(|i| match i {
             PaletteItem::Card(c) => Some(c.key),
@@ -42,7 +42,7 @@ fn the_palette_shows_a_newer_card_the_cache_found() {
     newer.summary = "Pix com título novo".into();
     let seq = seq(&rt);
     deliver(&mut rt, Ev::Local { seq, cards: vec![newer] });
-    let summary = rt.state.palette_items().into_iter().find_map(|i| match i {
+    let summary = rt.state.palette_items(false).into_iter().find_map(|i| match i {
         PaletteItem::Card(c) if c.key == TOP => Some(c.summary),
         _ => None,
     });
@@ -51,15 +51,40 @@ fn the_palette_shows_a_newer_card_the_cache_found() {
 }
 
 #[test]
-fn the_palette_never_shows_results_of_an_earlier_query() {
+fn the_palette_keeps_previous_cards_visible_until_the_current_search_finishes() {
     let mut rt = demo();
     palette(&mut rt, "pix");
-    let pix = rt.state.lists["mine"].cards[..2].to_vec();
+    let local = testing::card("PAG-1");
+    let remote = testing::card("PAG-2");
+    let first = seq(&rt);
+    deliver(&mut rt, Ev::Local { seq: first, cards: vec![local.clone()] });
+    deliver(&mut rt, Ev::Remote { seq: first, cards: Ok(vec![remote]) });
+
+    typed(&mut rt, "zz");
+    advance(&mut rt, 0.25);
+    assert!(offered(&rt).is_empty(), "awaiting the current query");
+    let (x, y) = rt.find("pal-card-PAG-1").expect("the previous cache match is still visible");
+    assert!(rt.presented("pal-card-PAG-1").is_some_and(|(_, o)| o < 0.9));
+    assert!(rt.find("pal-card-PAG-2").is_some());
+    assert!(rt.find("pal-skeleton").is_none());
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    advance(&mut rt, TICK);
+    assert!(rt.state.palette.as_ref().is_some_and(|p| p.input.focused), "clicking a previous result keeps the search input focused");
+
     let seq = seq(&rt);
-    deliver(&mut rt, Ev::Local { seq, cards: pix });
-    assert_eq!(offered(&rt).len(), 2);
-    typed(&mut rt, "z");
-    assert!(offered(&rt).is_empty(), "\"pixz\" hasn't been answered yet");
+    deliver(&mut rt, Ev::Local { seq, cards: vec![local] });
+    assert_eq!(offered(&rt), ["PAG-1"]);
+    advance(&mut rt, 0.25);
+    let fresh = rt.presented("pal-card-PAG-1");
+    assert!(fresh.is_some_and(|(_, o)| o > 0.99), "fresh card presentation: {fresh:?}");
+    assert!(matches!(rt.state.palette_items(true).as_slice(), [PaletteItem::Card(_), PaletteItem::Previous(c)] if c.key == "PAG-2"));
+    deliver(&mut rt, Ev::Remote { seq: first, cards: Ok(Vec::new()) });
+    assert!(rt.find("pal-card-PAG-2").is_some(), "an old response cannot end the current search");
+
+    deliver(&mut rt, Ev::Remote { seq, cards: Ok(Vec::new()) });
+    assert!(rt.find("pal-card-PAG-2").is_none());
+    assert_eq!(offered(&rt), ["PAG-1"]);
 }
 
 #[test]
@@ -110,7 +135,7 @@ fn the_palette_keeps_room_for_what_only_jira_found() {
 fn a_bare_colon_offers_nothing() {
     let mut rt = demo();
     palette(&mut rt, ":");
-    assert!(rt.state.palette_items().is_empty());
+    assert!(rt.state.palette_items(false).is_empty());
     typed(&mut rt, "x");
-    assert!(matches!(rt.state.palette_items()[..], [PaletteItem::Jql(ref q)] if q == "x"));
+    assert!(matches!(rt.state.palette_items(false)[..], [PaletteItem::Jql(ref q)] if q == "x"));
 }

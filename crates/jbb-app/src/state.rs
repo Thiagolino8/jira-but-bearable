@@ -71,7 +71,7 @@ pub struct ViewDef {
 #[derive(Default)]
 pub struct ListState {
     pub cards: Vec<Card>,
-    /// The query `cards` answer: another one (the sprint lists, rescoped) starts empty.
+    /// The requested query. In the search view, `cards` can still be from the previous query.
     pub jql: String,
     /// When the list last arrived (Unix ms; 0: never).
     pub fetched_ms: i64,
@@ -112,6 +112,7 @@ pub struct Palette {
     pub choose: bool,
     pub local: Vec<Card>,
     pub remote: Vec<Card>,
+    previous: Vec<Card>,
     pub remote_pending: bool,
     /// When typing paused long enough to ask Jira (clock seconds), and whether it was asked.
     pub remote_due: f64,
@@ -119,10 +120,32 @@ pub struct Palette {
     pub remote_error: Option<String>,
 }
 
+const PALETTE_CARD_LIMIT: usize = 40;
+
+impl Palette {
+    fn searching(&self) -> bool {
+        self.local_seq != self.seq || self.remote_pending
+    }
+
+    fn cards(&self, show_previous: bool) -> impl Iterator<Item = (&Card, bool)> {
+        let local: &[Card] = if self.local_seq == self.seq { &self.local } else { &[] };
+        let keys: HashSet<&str> = local.iter().map(|c| c.key.as_str()).collect();
+        let remote: Vec<&Card> = self.remote.iter().filter(|c| !keys.contains(c.key.as_str())).collect();
+        // The cache never crowds out what only Jira found: keep up to 15 places for Jira.
+        let room = PALETTE_CARD_LIMIT - remote.len().min(15);
+        let fresh: Vec<_> = local.iter().take(room).chain(remote).take(PALETTE_CARD_LIMIT).collect();
+        let remaining = PALETTE_CARD_LIMIT - fresh.len();
+        let keys: HashSet<_> = fresh.iter().map(|c| c.key.as_str()).collect();
+        let previous = self.previous.iter().filter(move |c| !keys.contains(c.key.as_str())).take(if show_previous { remaining } else { 0 });
+        fresh.into_iter().map(|c| (c, false)).chain(previous.map(|c| (c, true)))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum PaletteItem {
     Open(String),
     Card(Box<Card>),
+    Previous(Box<Card>),
     View(String),
     Jql(String),
     Action(Action),
@@ -745,6 +768,10 @@ impl App {
         self.lists.get(&self.current)
     }
 
+    pub fn showing_previous_query(&self) -> bool {
+        self.current == "search" && self.list().is_some_and(|l| l.loading && l.fetched_ms == 0 && !l.cards.is_empty())
+    }
+
     pub fn cards(&self) -> &[Card] {
         self.list().map_or(&[], |l| l.cards.as_slice())
     }
@@ -1034,12 +1061,15 @@ impl App {
         }
         self.refetch_again(); // whatever the list (`refresh` did it already: nothing left then)
         self.rebuild_rows();
-        // Keep the open card if it's in this list too; otherwise take the first.
-        let keys = self.visible_keys();
-        if !self.selected.as_ref().is_some_and(|k| keys.contains(k))
-            && let Some(first) = keys.first().cloned() {
+        // A new JQL search still shows the previous query's cards. Wait for its own first card.
+        if !self.showing_previous_query() {
+            let keys = self.visible_keys();
+            if !self.selected.as_ref().is_some_and(|k| keys.contains(k))
+                && let Some(first) = keys.first().cloned()
+            {
                 self.select(&first, false, tx);
             }
+        }
         tx.scroll_to_instant("list-scroll", 0.0, 0.0);
     }
 
@@ -1807,6 +1837,7 @@ impl App {
             choose: false,
             local: Vec::new(),
             remote: Vec::new(),
+            previous: Vec::new(),
             remote_pending: false,
             remote_due: 0.0,
             remote_sent: false,
@@ -1820,13 +1851,19 @@ impl App {
         self.search_seq += 1;
         let seq = self.search_seq;
         let Some(p) = self.palette.as_mut() else { return };
+        let q = p.input.text.trim().to_owned();
+        let search = !q.is_empty() && !q.starts_with(':');
+        if search {
+            p.previous = p.cards(true).map(|(c, _)| c.clone()).collect();
+        } else {
+            p.previous.clear();
+        }
         p.seq = seq;
         p.sel = 0;
         p.choose = false;
-        let q = p.input.text.trim().to_owned();
         p.remote.clear();
         p.remote_error = None;
-        if q.is_empty() || q.starts_with(':') {
+        if !search {
             p.local.clear();
             p.local_seq = seq;
             p.remote_pending = false;
@@ -1839,7 +1876,7 @@ impl App {
         p.remote_due = clock + 0.28;
     }
 
-    pub fn palette_items(&self) -> Vec<PaletteItem> {
+    pub fn palette_items(&self, show_previous: bool) -> Vec<PaletteItem> {
         let Some(p) = self.palette.as_ref() else { return Vec::new() };
         let q = p.input.text.trim();
         let ql = q.to_lowercase();
@@ -1853,18 +1890,13 @@ impl App {
         if looks_like_key(q) {
             out.push(PaletteItem::Open(q.to_uppercase()));
         }
-        // Up to 40 cards; the cache never crowds out what only Jira found (15 places kept).
-        // Cache results of an earlier query are never shown (nor clicked): they wait for this one's.
-        let local: &[Card] = if p.local_seq == p.seq { &p.local } else { &[] };
-        let keys: HashSet<&str> = local.iter().map(|c| c.key.as_str()).collect();
-        let remote: Vec<&Card> = p.remote.iter().filter(|c| !keys.contains(c.key.as_str())).collect();
-        let room = 40 - remote.len().min(15);
-        let cards = local.iter().take(room).chain(remote).take(40);
         // Each as the window shows it now (a newer reading, a change of ours), wherever it came from.
-        let shown = |c: &Card| PaletteItem::Card(Box::new(self.card(&c.key).unwrap_or(c).clone()));
-        out.extend(cards.map(shown));
+        let shown = |c: &Card| Box::new(self.card(&c.key).unwrap_or(c).clone());
+        out.extend(p.cards(show_previous).map(|(c, previous)| {
+            if previous { PaletteItem::Previous(shown(c)) } else { PaletteItem::Card(shown(c)) }
+        }));
         if q.is_empty() {
-            out.extend(self.seen.iter().take(8).map(shown));
+            out.extend(self.seen.iter().take(8).map(|c| PaletteItem::Card(shown(c))));
         }
         for v in &self.views {
             if q.is_empty() || v.title.to_lowercase().contains(&ql) {
@@ -1890,13 +1922,16 @@ impl App {
     }
 
     pub fn palette_choose(&mut self, i: usize, tx: &mut Tx) {
-        if let Some(item) = self.palette_items().get(i).cloned() {
+        if let Some(item) = self.palette_items(false).into_iter().nth(i) {
             self.palette_open(item, tx);
         }
     }
 
     /// Opens `item`: the one clicked, whatever the list shows by the time the click lands.
     pub fn palette_open(&mut self, item: PaletteItem, tx: &mut Tx) {
+        if matches!(item, PaletteItem::Previous(_)) {
+            return;
+        }
         self.palette = None;
         match item {
             PaletteItem::Open(k) => self.open_key(&k, tx),
@@ -1904,6 +1939,7 @@ impl App {
             PaletteItem::View(id) => self.open_view(&id, tx),
             PaletteItem::Jql(jql) => self.run_jql(jql, tx),
             PaletteItem::Action(a) => self.act(a, tx),
+            PaletteItem::Previous(_) => {}
         }
     }
 
@@ -1913,10 +1949,11 @@ impl App {
         self.rebuild_views();
         let l = self.lists.entry("search".into()).or_default();
         l.loading = true;
-        l.cards.clear();
-        l.jql.clone_from(&jql);
         l.error = None;
-        l.fetched_ms = 0; // another query: not read yet
+        if l.jql != jql {
+            l.jql.clone_from(&jql);
+            l.fetched_ms = 0;
+        }
         let reconcile = self.reconcile();
         self.search_stale = false; // asked now, as it is
         if let Some(l) = self.lists.get_mut("search") {
@@ -2998,6 +3035,9 @@ impl App {
                 let Some(p) = self.palette.as_mut().filter(|p| p.seq == seq) else { return };
                 p.local = cards;
                 p.local_seq = seq;
+                if !p.searching() {
+                    p.previous.clear();
+                }
                 if std::mem::take(&mut p.choose) {
                     let sel = p.sel;
                     self.palette_choose(sel, tx);
@@ -3012,6 +3052,9 @@ impl App {
                         Err(e) => p.remote_error = Some(e),
                     }
                     p.remote_pending = false;
+                    if !p.searching() {
+                        p.previous.clear();
+                    }
                 }
             }
             Ev::Jql { seq, cards } => {
@@ -3034,6 +3077,9 @@ impl App {
                         self.replace_list("search", c, &fresh)
                     }
                     Err(e) => {
+                        if l.fetched_ms == 0 {
+                            l.cards.clear();
+                        }
                         l.error = Some(e);
                         false
                     }

@@ -15,8 +15,9 @@ const ITEM_H: f32 = 40.0;
 pub fn palette(s: &App, l: &Look, layer: &mut Vec<El>) {
     let Some(p) = s.palette.as_ref() else { return };
     let k = &l.k;
-    let items = s.palette_items();
-    let sel = p.sel.min(items.len().saturating_sub(1));
+    let items = s.palette_items(true);
+    let selectable = items.iter().filter(|item| !matches!(item, PaletteItem::Previous(_))).count();
+    let sel = p.sel.min(selectable.saturating_sub(1));
 
     let input = TextInput::new(&p.input)
         .label("Buscar")
@@ -30,7 +31,8 @@ pub fn palette(s: &App, l: &Look, layer: &mut Vec<El>) {
             s.palette_submit(i, tx);
         })
         .on_key(|s: &mut App, ev: &KeyEvent, tx: &mut Tx| {
-            let n = s.palette_items().len();
+            let items = s.palette_items(false);
+            let n = items.len();
             let Some(p) = s.palette.as_mut() else { return false };
             match &ev.key {
                 Key::Down => p.sel = (p.sel + 1).min(n.saturating_sub(1)),
@@ -40,13 +42,17 @@ pub fn palette(s: &App, l: &Look, layer: &mut Vec<El>) {
                 _ if ev.is_command('p') => p.sel = p.sel.saturating_sub(1),
                 _ => return false,
             }
-            tx.scroll_into_view(format!("pal-{}", s.palette.as_ref().map_or(0, |p| p.sel)));
+            if let Some(p) = &s.palette
+                && let Some(item) = items.get(p.sel)
+            {
+                tx.scroll_into_view(item_key(item, p.sel));
+            }
             true
         })
         .build(k)
         .key("palette-input");
 
-    let busy = p.remote_pending;
+    let busy = p.remote_pending || selectable < items.len();
     let field = row()
         .key("palette-field")
         .w_full()
@@ -57,15 +63,20 @@ pub fn palette(s: &App, l: &Look, layer: &mut Vec<El>) {
         .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
         .child(icon(&theme::SEARCH, 16.0).color(k.c.icon_muted))
         .child(el().grow(1.0).shrink().min_w(0.0).child(input))
-        .child(if busy { Loader::new().build(k).key("palette-busy").label("Buscando no Jira") } else { el().key("palette-idle") });
+        .child(el().w(16.0).center().children(busy.then(|| Loader::new().size(16.0).build(k).key("palette-busy").label("Buscando cards"))));
 
     let mut list = col().key("palette-items").w_full().py(6.0);
     let mut last: Option<&'static str> = None;
-    for (i, item) in items.iter().enumerate() {
+    let mut index = 0;
+    let mut has_cards = false;
+    for item in &items {
         let group = match item {
             PaletteItem::Open(_) | PaletteItem::Jql(_) => "Ir",
             PaletteItem::Card(_) if p.input.text.trim().is_empty() => "Abertos recentemente",
-            PaletteItem::Card(_) => "Cards",
+            PaletteItem::Card(_) | PaletteItem::Previous(_) => {
+                has_cards = true;
+                "Cards"
+            }
             PaletteItem::View(_) => "Listas",
             PaletteItem::Action(_) => "Ações",
         };
@@ -73,11 +84,15 @@ pub fn palette(s: &App, l: &Look, layer: &mut Vec<El>) {
             last = Some(group);
             list = list.child(row().key(format!("pal-h-{group}")).w_full().h(28.0).px(16.0).pt(6.0).center_y().child(text(group).font(k.ty.small_medium).color(k.c.text_faint)).role("heading"));
         }
-        list = list.child(item_row(s, item, i, i == sel, l));
+        list = list.child(item_row(s, item, index, index == sel, l));
+        if !matches!(item, PaletteItem::Previous(_)) {
+            index += 1;
+        }
     }
     if busy {
-        // Jira's answer still on its way: rows the shape of its cards, under what's here already.
-        list = list.child(pending::palette_rows(l, ITEM_H));
+        if !has_cards {
+            list = list.child(pending::palette_rows(l, ITEM_H));
+        }
     } else if items.is_empty() {
         let q = p.input.text.trim();
         let msg = match &p.remote_error {
@@ -134,29 +149,40 @@ pub fn palette(s: &App, l: &Look, layer: &mut Vec<El>) {
     layer.push(col().key("palette-layer").absolute(0.0, 0.0).w_full().h_full().px(16.0).pt(88.0).pb(16.0).items_center().child(panel));
 }
 
+fn item_key(item: &PaletteItem, i: usize) -> String {
+    match item {
+        PaletteItem::Card(c) | PaletteItem::Previous(c) => format!("pal-card-{}", c.key),
+        _ => format!("pal-{i}"),
+    }
+}
+
 fn item_row(s: &App, item: &PaletteItem, i: usize, selected: bool, l: &Look) -> El {
     let k = &l.k;
     let base = row()
-        .key(format!("pal-{i}"))
+        .key(item_key(item, i))
         .w_full()
         .h(ITEM_H)
         .px(16.0)
         .gap(10.0)
         .center_y()
-        .fill(if selected { k.c.hover } else { k.c.hover.alpha(0.0) })
-        .hover_fill(k.c.hover)
-        .cursor(rune::Cursor::Pointer)
-        .role("option")
-        .checked(selected)
-        .on_hover(move |s: &mut App| {
-            if let Some(p) = s.palette.as_mut() {
-                p.sel = i;
-            }
-        })
-        .on_press_tx({
-            let item = item.clone();
-            move |s: &mut App, tx| s.palette_open(item.clone(), tx)
-        });
+        .role("option");
+    let base = if let PaletteItem::Previous(c) = item {
+        base.opacity(0.55).disabled(true).preserve_focus_on_press(true).label(format!("Resultado anterior: {} {}", c.key, c.summary))
+    } else {
+        base.fill(if selected { k.c.hover } else { k.c.hover.alpha(0.0) })
+            .hover_fill(k.c.hover)
+            .cursor(rune::Cursor::Pointer)
+            .checked(selected)
+            .on_hover(move |s: &mut App| {
+                if let Some(p) = s.palette.as_mut() {
+                    p.sel = i;
+                }
+            })
+            .on_press_tx({
+                let item = item.clone();
+                move |s: &mut App, tx| s.palette_open(item.clone(), tx)
+            })
+    };
     let lead = |e: El| el().w(18.0).center().child(e);
     match item {
         PaletteItem::Open(key) => base
@@ -167,7 +193,7 @@ fn item_row(s: &App, item: &PaletteItem, i: usize, selected: bool, l: &Look) -> 
             .child(lead(icon(&theme::FUNNEL, 15.0).color(l.accent)))
             .child(text("Rodar JQL").font(k.ty.ui).color(k.c.text_muted))
             .child(text(jql.clone()).font(l.mono(12.0)).color(k.c.text_strong).truncate().shrink().min_w(0.0)),
-        PaletteItem::Card(c) => base
+        PaletteItem::Card(c) | PaletteItem::Previous(c) => base
             .child(lead(theme::status_mark(l, c.status.category, 14.0)))
             .child(text(c.key.clone()).font(l.mono(11.5)).color(k.c.text_muted).w(84.0).truncate())
             .child(text(c.summary.clone()).font(k.ty.ui).color(k.c.text_base).truncate().shrink().min_w(0.0).grow(1.0))

@@ -219,10 +219,10 @@ pub fn prs(l: &Look) -> El {
     region("prs-skeleton", "Procurando PRs…").children(rows)
 }
 
-/// More rows on their way under the palette's: the search in Jira not back yet.
+/// First search results on their way to the palette.
 pub fn palette_rows(l: &Look, item_h: f32) -> El {
     let rows = [0.58, 0.42].into_iter().enumerate().map(|(i, w)| {
         row().key(format!("sk-pal-{i}")).w_full().h(item_h).px(16.0).gap(10.0).center_y().child(dot(l, 14.0, i)).child(bone(l, 9.0, i).w(52.0)).child(line(l, 10.0, w, i))
     });
-    region("pal-skeleton", "Buscando no Jira…").children(rows)
+    region("pal-skeleton", "Buscando cards…").children(rows)
 }

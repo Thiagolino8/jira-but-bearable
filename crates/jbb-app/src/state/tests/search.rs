@@ -102,9 +102,17 @@ fn a_refresh_asks_the_search_again_and_keeps_the_selection() {
     assert!(chosen.is_some());
     // A refresh (as after advancing a card) asks the same query again, as a new search.
     let before = rt.state.jql_seq();
-    rt.state.refresh();
+    typed(&mut rt, "r");
     assert_eq!(rt.state.jql_seq(), before + 1);
     assert!(rt.state.lists["search"].loading);
+    advance(&mut rt, 0.25);
+    let row = rt.presented(&format!("row-{}", cards[0].key));
+    assert!(row.is_some_and(|(_, o)| o > 0.99), "list row presentation: {row:?}");
+    typed(&mut rt, "v");
+    advance(&mut rt, 0.25);
+    let board_card = rt.presented(&format!("bcard-{}", cards[0].key));
+    assert!(board_card.is_some_and(|(_, o)| o > 0.9), "board card presentation: {board_card:?}");
+    typed(&mut rt, "v");
     let seq = rt.state.jql_seq();
     deliver(&mut rt, Ev::Jql { seq, cards: Ok(cards) });
     assert_eq!(rt.state.selected, chosen, "the card stays selected");
@@ -113,11 +121,19 @@ fn a_refresh_asks_the_search_again_and_keeps_the_selection() {
 #[test]
 fn a_failed_search_says_so() {
     let mut rt = demo();
-    searched(&mut rt);
+    let cards = searched(&mut rt);
     rt.state.refresh();
     let seq = rt.state.jql_seq();
     deliver(&mut rt, Ev::Jql { seq, cards: Err("rede".into()) });
     assert_eq!(notice(&rt), said("Não deu para buscar: rede", true));
+    assert_eq!(rt.state.cards().len(), cards.len(), "the same query keeps its results");
+
+    palette(&mut rt, ":status = Feito");
+    press(&mut rt, Key::Enter, Mods::default());
+    let seq = rt.state.jql_seq();
+    deliver(&mut rt, Ev::Jql { seq, cards: Err("rede".into()) });
+    assert!(rt.state.cards().is_empty(), "a failed new query drops the previous query's cards");
+    assert!(rt.find("list-empty").is_some());
 }
 
 #[test]
@@ -136,12 +152,29 @@ fn a_card_changed_elsewhere_has_the_search_ask_again_once_back() {
 #[test]
 fn a_new_query_asks_once_even_with_the_search_stale() {
     let mut rt = demo();
-    searched(&mut rt);
+    let cards = searched(&mut rt);
     go_to(&mut rt, "mine");
     deliver(&mut rt, card_changed(TOP));
+    rt.state.selected = None;
     let before = rt.state.jql_seq();
     palette(&mut rt, ":status = Feito");
     press(&mut rt, Key::Enter, Mods::default());
     assert_eq!(rt.state.current, "search");
     assert_eq!(rt.state.jql_seq(), before + 1);
+    assert_eq!(rt.state.cards().len(), cards.len());
+    assert!(rt.state.selected.is_none(), "the previous query's list doesn't take the selection");
+    advance(&mut rt, 0.25);
+    let row = rt.presented(&format!("row-{}", cards[0].key));
+    assert!(row.is_some_and(|(_, o)| (o - 0.55).abs() < 0.01), "list row presentation: {row:?}");
+    assert!(rt.find("list-skeleton").is_none());
+    typed(&mut rt, "v");
+    assert!(rt.state.selected.is_none(), "the previous query's board doesn't take the selection");
+    advance(&mut rt, 0.25);
+    let board_card = rt.presented(&format!("bcard-{}", cards[0].key));
+    assert!(board_card.is_some_and(|(_, o)| (0.5..0.6).contains(&o)), "board card presentation: {board_card:?}");
+    typed(&mut rt, "v");
+
+    deliver(&mut rt, Ev::Jql { seq: before + 1, cards: Ok(Vec::new()) });
+    assert!(rt.state.cards().is_empty());
+    assert!(rt.find("list-empty").is_some());
 }
