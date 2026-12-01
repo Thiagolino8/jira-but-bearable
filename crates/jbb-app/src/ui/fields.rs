@@ -48,6 +48,7 @@ pub fn view(s: &App, l: &Look, room: f32, layer: &mut Vec<El>) {
     // Always a way out: a value the app can't offer (another person, a field only Jira fills).
     let url = s.cfg.as_ref().map(|cfg| format!("{}/browse/{}", cfg.base_url(), f.key));
     let footer = row().w_full().px(20.0).pt(12.0).pb(18.0).gap(8.0).center_y().children(url.map(|url| in_jira(l, url))).child(rune::el().grow(1.0)).child(cancel).child(send.build(k).key("fields-send"));
+    let walk = f.walk.as_ref().map(|w| format!(" Depois, o card segue até {}.", w.column)).unwrap_or_default();
     let saved = if f.saved.is_empty() { String::new() } else { format!(" Já gravado no card: {}.", f.saved.join(", ")) };
     let waiting = match s.fields_waiting.len() {
         0 => String::new(),
@@ -56,7 +57,7 @@ pub fn view(s: &App, l: &Look, room: f32, layer: &mut Vec<El>) {
     };
     // Its own key per card: a press begun on one form never lands on the next one's controls.
     Dialog::new(format!("fields-{}", f.key), format!("Mover {} para {}", f.key, f.transition.to.name))
-        .description(format!("Campos desta mudança no Jira; o motivo da recusa aparece abaixo. Esc cancela.{saved}{waiting}"))
+        .description(format!("Campos desta mudança no Jira; o motivo da recusa aparece abaixo. Esc cancela.{walk}{saved}{waiting}"))
         .close_label("Fechar")
         .open(true)
         .fit()

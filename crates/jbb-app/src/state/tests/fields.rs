@@ -4,7 +4,7 @@ use jbb_core::capture::{Field, Input};
 use serde_json::json;
 
 use super::*;
-use crate::engine::{Cmd, Fill, Needed, Was};
+use crate::engine::{Cmd, Fill, Needed, Resume, Was};
 
 const REFUSED: &str = "O Jira respondeu 400. customfield_10016: Story Points é obrigatório.";
 
@@ -28,7 +28,7 @@ fn was(card: &Card) -> Was {
 fn refused(rt: &mut Runtime<App>) -> Card {
     let card = shown(rt, TOP);
     assert!(rt.state.transition_of(TOP, &done(), Some(&card)));
-    deliver(rt, Ev::Fields { key: TOP.into(), was: was(&card), transition: done(), fields: needed(), saved: Vec::new() });
+    deliver(rt, Ev::Fields { key: TOP.into(), was: was(&card), transition: done(), fields: needed(), saved: Vec::new(), visited: Vec::new() });
     deliver(rt, changed(TOP, Err(REFUSED)));
     card
 }
@@ -65,7 +65,7 @@ fn asked_again_the_form_comes_back_with_what_was_filled_and_every_field_named() 
     rt.state.submit_fields();
     // Named alone this time (the answer to that sending): the resolution asked before still goes.
     let points = needed().into_iter().take(1).collect();
-    deliver(&mut rt, Ev::Fields { key: TOP.into(), was: was(&card), transition: done(), fields: points, saved: Vec::new() });
+    deliver(&mut rt, Ev::Fields { key: TOP.into(), was: was(&card), transition: done(), fields: points, saved: Vec::new(), visited: Vec::new() });
     deliver(&mut rt, changed(TOP, Err("O Jira respondeu 400. customfield_10016: valor inválido.")));
     let f = rt.state.fields_form.as_ref().expect("the form back");
     assert!(!f.sent && f.texts["customfield_10016"].text == "5" && f.picks["resolution"] == "1");
@@ -79,7 +79,7 @@ fn the_move_goes_again_only_from_where_it_started_and_only_for_that_issue() {
     let card = refused(&mut rt);
     // Where the refused move started, whatever shows now.
     let then = Was { issue: card.id.clone(), status: "9".into() };
-    deliver(&mut rt, Ev::Fields { key: TOP.into(), was: then, transition: done(), fields: needed(), saved: Vec::new() });
+    deliver(&mut rt, Ev::Fields { key: TOP.into(), was: then, transition: done(), fields: needed(), saved: Vec::new(), visited: Vec::new() });
     let f = rt.state.fields_form.as_mut().expect("the form");
     f.texts.get_mut("customfield_10016").expect("points").text = "2".into();
     f.picks.insert("resolution".into(), "1".into());
@@ -93,7 +93,7 @@ fn the_move_goes_again_only_from_where_it_started_and_only_for_that_issue() {
     refused(&mut rt);
     rt.state.fields_form.as_mut().expect("the form").picks.insert("resolution".into(), "1".into());
     let other = Was { issue: "777".into(), status: card.status.id.clone() };
-    deliver(&mut rt, Ev::Fields { key: TOP.into(), was: other, transition: done(), fields: needed(), saved: Vec::new() });
+    deliver(&mut rt, Ev::Fields { key: TOP.into(), was: other, transition: done(), fields: needed(), saved: Vec::new(), visited: Vec::new() });
     let f = rt.state.fields_form.as_mut().expect("the form");
     assert!(f.picks.is_empty(), "a new form");
     f.texts.get_mut("customfield_10016").expect("points").text = "2".into();
@@ -113,7 +113,7 @@ fn fields_jira_already_set_on_the_card_are_not_sent_again() {
     rt.state.submit_fields();
     // The resolution went on the card; the move was refused for something else.
     let other = Needed { field: Field { id: "customfield_7".into(), name: "Sprint".into(), input: Input::Text, required: true, default: false }, screen: true };
-    deliver(&mut rt, Ev::Fields { key: TOP.into(), was: was(&card), transition: done(), fields: vec![other], saved: vec!["resolution".into()] });
+    deliver(&mut rt, Ev::Fields { key: TOP.into(), was: was(&card), transition: done(), fields: vec![other], saved: vec!["resolution".into()], visited: Vec::new() });
     let f = rt.state.fields_form.as_ref().expect("the form back");
     assert_eq!(f.fields().map(|f| f.id.as_str()).collect::<Vec<_>>(), ["customfield_10016", "customfield_7"]);
     assert_eq!(f.saved, ["Resolução"]);
@@ -128,7 +128,7 @@ fn a_form_back_closes_a_menu_opened_meanwhile() {
     f.picks.insert("resolution".into(), "1".into());
     rt.state.submit_fields();
     rt.state.menu = Some(crate::state::Menu::Assignee); // opened while Jira answers
-    deliver(&mut rt, Ev::Fields { key: TOP.into(), was: was(&card), transition: done(), fields: needed(), saved: Vec::new() });
+    deliver(&mut rt, Ev::Fields { key: TOP.into(), was: was(&card), transition: done(), fields: needed(), saved: Vec::new(), visited: Vec::new() });
     assert!(rt.state.fields_open() && rt.state.menu.is_none());
 }
 
@@ -138,7 +138,7 @@ fn a_card_dropped_on_the_board_still_becomes_mine_once_moved_with_its_fields() {
     let card = shown(&rt, TOP);
     assert!(rt.state.transition_of(TOP, &done(), Some(&card)));
     rt.state.take_after.insert(TOP.into(), card.clone());
-    deliver(&mut rt, Ev::Fields { key: TOP.into(), was: was(&card), transition: done(), fields: needed(), saved: Vec::new() });
+    deliver(&mut rt, Ev::Fields { key: TOP.into(), was: was(&card), transition: done(), fields: needed(), saved: Vec::new(), visited: Vec::new() });
     deliver(&mut rt, changed(TOP, Err(REFUSED)));
     assert!(!rt.state.take_after.contains_key(TOP), "the refused move took it away");
     let f = rt.state.fields_form.as_mut().expect("the form");
@@ -165,7 +165,7 @@ fn another_card_s_refusal_waits_its_turn_and_escape_shows_it() {
     let mut rt = demo();
     refused(&mut rt);
     let other = Was { issue: "9".into(), status: "1".into() };
-    deliver(&mut rt, Ev::Fields { key: "PAG-9".into(), was: other, transition: done(), fields: needed(), saved: Vec::new() });
+    deliver(&mut rt, Ev::Fields { key: "PAG-9".into(), was: other, transition: done(), fields: needed(), saved: Vec::new(), visited: Vec::new() });
     deliver(&mut rt, changed("PAG-9", Err(REFUSED)));
     assert_eq!(rt.state.fields_form.as_ref().map(|f| f.key.as_str()), Some(TOP), "the open form stays");
     assert_eq!(rt.state.fields_waiting.front().and_then(|f| f.problem.as_deref()), Some(REFUSED), "its refusal kept with it");
@@ -189,7 +189,7 @@ fn escape(rt: &mut Runtime<App>, repeat: bool) {
 #[test]
 fn a_form_waiting_goes_once_the_card_moves_by_another_change() {
     let mut rt = demo();
-    deliver(&mut rt, Ev::Fields { key: "PAG-9".into(), was: Was { issue: "9".into(), status: "1".into() }, transition: done(), fields: needed(), saved: Vec::new() });
+    deliver(&mut rt, Ev::Fields { key: "PAG-9".into(), was: Was { issue: "9".into(), status: "1".into() }, transition: done(), fields: needed(), saved: Vec::new(), visited: Vec::new() });
     let card = refused(&mut rt);
     assert_eq!(rt.state.fields_waiting.front().map(|f| f.key.as_str()), Some(TOP));
     // Another change that leaves the status (its assignee's) keeps it.
@@ -203,7 +203,7 @@ fn a_form_waiting_goes_once_the_card_moves_by_another_change() {
     assert_eq!(rt.state.fields_form.as_ref().map(|f| f.key.as_str()), Some("PAG-9"), "the one shown stays");
     // A walk that moved it and then failed: the status it read is Jira's.
     let mut rt = demo();
-    deliver(&mut rt, Ev::Fields { key: "PAG-9".into(), was: Was { issue: "9".into(), status: "1".into() }, transition: done(), fields: needed(), saved: Vec::new() });
+    deliver(&mut rt, Ev::Fields { key: "PAG-9".into(), was: Was { issue: "9".into(), status: "1".into() }, transition: done(), fields: needed(), saved: Vec::new(), visited: Vec::new() });
     refused(&mut rt);
     rt.state.advance(TOP, board(1), "Concluído".into());
     let read = Status { id: "77".into(), name: "Fazendo".into(), category: Category::InProgress };
@@ -212,7 +212,7 @@ fn a_form_waiting_goes_once_the_card_moves_by_another_change() {
     assert!(rt.state.fields_waiting.is_empty());
     // One that read nothing says nothing of where the card is.
     let mut rt = demo();
-    deliver(&mut rt, Ev::Fields { key: "PAG-9".into(), was: Was { issue: "9".into(), status: "1".into() }, transition: done(), fields: needed(), saved: Vec::new() });
+    deliver(&mut rt, Ev::Fields { key: "PAG-9".into(), was: Was { issue: "9".into(), status: "1".into() }, transition: done(), fields: needed(), saved: Vec::new(), visited: Vec::new() });
     let card = refused(&mut rt);
     let doing = Transition { id: "21".into(), name: "Fazer".into(), to: Status { id: "77".into(), name: "Fazendo".into(), category: Category::InProgress } };
     assert!(rt.state.transition_of(TOP, &doing, Some(&card)));
@@ -229,7 +229,7 @@ fn a_form_whose_start_jira_didnt_say_stays_through_other_changes() {
     assert!(rt.state.transition_of(TOP, &done(), None));
     let unknown = Was { issue: card.id.clone(), status: String::new() };
     let only_jira = Needed { field: Field { id: "customfield_10016".into(), name: "Story Points".into(), input: Input::Unsupported, required: true, default: false }, screen: true };
-    deliver(&mut rt, Ev::Fields { key: TOP.into(), was: unknown, transition: done(), fields: vec![only_jira], saved: Vec::new() });
+    deliver(&mut rt, Ev::Fields { key: TOP.into(), was: unknown, transition: done(), fields: vec![only_jira], saved: Vec::new(), visited: Vec::new() });
     deliver(&mut rt, changed(TOP, Err(REFUSED)));
     // Its assignee changed: the way out ("Abrir no Jira") stays.
     deliver(&mut rt, changed(TOP, Ok(())));
@@ -242,12 +242,12 @@ fn a_user_left_empty_on_a_move_stays_as_it_is() {
     let card = shown(&rt, TOP);
     assert!(rt.state.transition_of(TOP, &done(), Some(&card)));
     let who = Needed { field: Field { id: "assignee".into(), name: "Responsável".into(), input: Input::User, required: false, default: false }, screen: true };
-    deliver(&mut rt, Ev::Fields { key: TOP.into(), was: was(&card), transition: done(), fields: vec![who], saved: Vec::new() });
+    deliver(&mut rt, Ev::Fields { key: TOP.into(), was: was(&card), transition: done(), fields: vec![who], saved: Vec::new(), visited: Vec::new() });
     deliver(&mut rt, changed(TOP, Err(REFUSED)));
     rt.state.submit_fields();
     assert!(rt.state.engine.waits(|c| matches!(c, Cmd::Transition { fill: Some(f), .. } if f.screen.is_empty())), "not sent: the card keeps it");
     // "Ninguém", chosen, clears it.
-    deliver(&mut rt, Ev::Fields { key: TOP.into(), was: was(&card), transition: done(), fields: Vec::new(), saved: Vec::new() });
+    deliver(&mut rt, Ev::Fields { key: TOP.into(), was: was(&card), transition: done(), fields: Vec::new(), saved: Vec::new(), visited: Vec::new() });
     deliver(&mut rt, changed(TOP, Err(REFUSED)));
     rt.state.fields_form.as_mut().expect("the form back").picks.insert("assignee".into(), jbb_core::capture::NOBODY.into());
     rt.state.submit_fields();
@@ -260,7 +260,7 @@ fn a_user_jira_names_must_be_chosen_and_a_form_with_nothing_to_fill_sends_nothin
     let card = shown(&rt, TOP);
     assert!(rt.state.transition_of(TOP, &done(), Some(&card)));
     let who = Needed { field: Field { id: "assignee".into(), name: "Responsável".into(), input: Input::User, required: true, default: false }, screen: true };
-    deliver(&mut rt, Ev::Fields { key: TOP.into(), was: was(&card), transition: done(), fields: vec![who], saved: Vec::new() });
+    deliver(&mut rt, Ev::Fields { key: TOP.into(), was: was(&card), transition: done(), fields: vec![who], saved: Vec::new(), visited: Vec::new() });
     deliver(&mut rt, changed(TOP, Err(REFUSED)));
     rt.state.submit_fields();
     assert_eq!(rt.state.fields_form.as_ref().and_then(|f| f.problem.as_deref()), Some("Escolha alguém em Responsável."));
@@ -269,9 +269,106 @@ fn a_user_jira_names_must_be_chosen_and_a_form_with_nothing_to_fill_sends_nothin
     let card = shown(&rt, TOP);
     assert!(rt.state.transition_of(TOP, &done(), Some(&card)));
     let gone = Needed { field: Field { id: "customfield_3".into(), name: "customfield_3".into(), input: Input::Unsupported, required: false, default: false }, screen: false };
-    deliver(&mut rt, Ev::Fields { key: TOP.into(), was: was(&card), transition: done(), fields: vec![gone], saved: Vec::new() });
+    deliver(&mut rt, Ev::Fields { key: TOP.into(), was: was(&card), transition: done(), fields: vec![gone], saved: Vec::new(), visited: Vec::new() });
     deliver(&mut rt, changed(TOP, Err(REFUSED)));
     rt.state.submit_fields();
     assert_eq!(rt.state.fields_form.as_ref().and_then(|f| f.problem.as_deref()), Some("Nada aqui para preencher; mova PAG-1214 pelo Jira."));
     assert!(!rt.state.engine.waits(|c| matches!(c, Cmd::Transition { fill: Some(_), .. })));
+}
+
+/// The walks waiting to go to Jira, to `column`: where each starts (status, issue) and the step
+/// it resumes with, if any.
+fn walks(rt: &Runtime<App>, column: &str) -> Vec<(String, String, Option<Resume>)> {
+    let mut found = Vec::new();
+    rt.state.engine.waits(|c| {
+        if let Cmd::Advance { column: to, from, issue, resume, .. } = c
+            && to == column
+        {
+            found.push((from.clone(), issue.clone(), resume.as_deref().cloned()));
+        }
+        false
+    });
+    found
+}
+
+/// In review, the status a walk of [`TOP`] to "Concluído" stopped in.
+fn in_review() -> Status {
+    Status { id: "2".into(), name: "Em revisão".into(), category: Category::InProgress }
+}
+
+/// [`TOP`] walked to "Concluído", refused at its second step (in [`in_review`]) for want of
+/// [`needed`], filled. The card as it was.
+fn walk_refused(rt: &mut Runtime<App>) -> Card {
+    let card = shown(rt, TOP);
+    rt.state.advance(TOP, board(1), "Concluído".into());
+    let at = Was { issue: card.id.clone(), status: in_review().id };
+    let visited = vec![card.status.id.clone(), in_review().id];
+    deliver(rt, Ev::Fields { key: TOP.into(), was: at, transition: done(), fields: needed(), saved: Vec::new(), visited });
+    rt.state.engine.emit(Ev::Walked { key: TOP.into(), status: Some(in_review()), issue: card.id.clone() });
+    deliver(rt, changed(TOP, Err(REFUSED)));
+    let f = rt.state.fields_form.as_mut().expect("the form");
+    f.texts.get_mut("customfield_10016").expect("points").text = "3".into();
+    f.picks.insert("resolution".into(), "1".into());
+    card
+}
+
+#[test]
+fn a_walk_whose_step_wanted_fields_goes_on_with_them_from_where_jira_refused() {
+    let mut rt = demo();
+    let card = walk_refused(&mut rt);
+    rt.state.take_after.insert(TOP.into(), card.clone()); // as one dropped on the board does
+    let f = rt.state.fields_form.as_mut().expect("the form");
+    assert_eq!(f.walk.as_ref().map(|w| w.column.as_str()), Some("Concluído"));
+    f.take = Some(card.clone());
+    // A reading from the cache, without the issue's id, shows meanwhile.
+    rt.state.put_card(&Card { id: String::new(), ..shown(&rt, TOP) });
+    rt.state.submit_fields();
+    // The walk again, from the issue and status Jira refused at, its first step the one refused
+    // (with the fields), never back to a status it stood in.
+    let sent = walks(&rt, "Concluído");
+    let [_, (from, issue, Some(r))] = sent.as_slice() else { panic!("{sent:?}") };
+    assert_eq!((from.as_str(), issue.as_str()), (in_review().id.as_str(), card.id.as_str()));
+    assert_eq!(r.transition.id, done().id);
+    assert_eq!(r.visited, [card.status.id.clone(), in_review().id]);
+    assert!(r.fill.screen.contains_key("customfield_10016") && r.fill.edit.contains_key("resolution"), "{:?}", r.fill);
+    assert!(rt.state.advancing.contains(TOP), "no other change of it starts meanwhile");
+    // There: the form goes, and the card dropped becomes mine.
+    rt.state.engine.emit(Ev::Walked { key: TOP.into(), status: Some(done().to), issue: card.id.clone() });
+    deliver(&mut rt, changed(TOP, Ok(())));
+    assert!(rt.state.fields_form.is_none());
+    assert!(!rt.state.advancing.contains(TOP));
+    assert!(rt.state.engine.waits(|c| matches!(c, Cmd::TakeIfFree { key, .. } if key == TOP)));
+}
+
+#[test]
+fn a_walk_goes_no_further_once_its_board_changed_or_its_step_failed() {
+    // The board found changed while the form was open: nothing goes, the form stays to cancel.
+    let mut rt = demo();
+    walk_refused(&mut rt);
+    rt.state.engine.forget_board_now(1);
+    rt.state.submit_fields();
+    assert_eq!(walks(&rt, "Concluído").len(), 1, "only the first");
+    assert!(rt.state.fields_open());
+    assert!(toast(&rt).is_some_and(|t| t.contains("mudou no Jira")), "{:?}", toast(&rt));
+    // Asked again at the same step: the same form, the walk still with it.
+    let mut rt = demo();
+    let card = walk_refused(&mut rt);
+    rt.state.submit_fields();
+    let at = Was { issue: card.id.clone(), status: in_review().id };
+    let visited = vec![card.status.id.clone(), in_review().id];
+    deliver(&mut rt, Ev::Fields { key: TOP.into(), was: at, transition: done(), fields: needed(), saved: vec!["resolution".into()], visited });
+    deliver(&mut rt, changed(TOP, Err(REFUSED)));
+    let f = rt.state.fields_form.as_ref().expect("the form");
+    assert!(rt.state.fields_open() && f.walk.is_some());
+    assert_eq!(f.problem.as_deref(), Some(REFUSED));
+    // Failed for another reason: the form goes, the walk with it.
+    rt.state.submit_fields();
+    assert_eq!(walks(&rt, "Concluído").len(), 3);
+    deliver(&mut rt, changed(TOP, Err("O Jira está indisponível.")));
+    assert!(rt.state.fields_form.is_none());
+    assert!(!rt.state.advancing.contains(TOP));
+    // A move from the status menu: its form has no walk to go on with.
+    let mut rt = demo();
+    refused(&mut rt);
+    assert!(rt.state.fields_form.as_ref().is_some_and(|f| f.walk.is_none()));
 }

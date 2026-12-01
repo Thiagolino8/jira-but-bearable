@@ -536,6 +536,9 @@ pub struct App {
     status_asked: HashMap<String, String>,
     /// Cards being walked to a later column (see `advance`).
     pub advancing: HashSet<String>,
+    /// Where each walk goes: the board and its column (a step refused for want of fields goes
+    /// on there once its form's move goes, see `FieldsForm::walk`).
+    walk_to: HashMap<String, (Board, String)>,
     /// Cards whose walk ended and whose refetch (numbered as here, for this walk alone) hasn't
     /// yet shown where Jira has them: the status shown may be one the walk saw on its way, so
     /// their status menu still waits. Another reading (a comment's refetch, sent before) may be
@@ -766,6 +769,7 @@ impl App {
             status_seq: 0,
             status_asked: HashMap::new(),
             advancing: HashSet::new(),
+            walk_to: HashMap::new(),
             walk_unsettled: HashMap::new(),
             keys_dropped_until: 0.0,
             drawing_offer: std::cell::Cell::new(None),
@@ -1777,24 +1781,32 @@ impl App {
     /// workflow demands on the way. Jira's answer comes as an [`Ev::Changed`]. Waits for any
     /// change of the card still settling, so the walk never races it.
     pub fn advance(&mut self, key: &str, board: Board, column: String) {
-        let key = key.to_owned();
         self.menu = None;
+        let (from, issue) = self.card(key).map(|c| (c.status.id.clone(), c.id.clone())).unwrap_or_default();
+        self.walk(key, board, column, (from, issue), None);
+    }
+
+    /// [`App::advance`] from status `from` of issue `issue` (either empty: unknown), with
+    /// `resume` its first step (see [`crate::engine::Resume`]); whether it went.
+    pub(super) fn walk(&mut self, key: &str, board: Board, column: String, (from, issue): (String, String), resume: Option<crate::engine::Resume>) -> bool {
+        let key = key.to_owned();
         // Offered from a reading of the board made before a walk found it changed (that walk's
         // worker may have found it just now): the open menu isn't rebuilt under the pointer or
         // the keyboard, the choice refuses here instead.
         if self.engine.board_forgotten_since(board.id, self.boards_read.get(&key).copied().unwrap_or_default()) {
             self.toast(format!("O board {} mudou no Jira. Abra o menu de status de novo para ver as colunas atuais.", board.name), true);
-            return;
+            return false;
         }
         if self.saving(&key) {
             self.toast(format!("{key} ainda está salvando a mudança anterior"), true);
-            return;
+            return false;
         }
         self.advancing.insert(key.clone());
+        self.walk_to.insert(key.clone(), (board.clone(), column.clone()));
         self.forget_status(&key);
         self.toast(format!("Movendo {key} até {column}…"), false);
-        let (from, issue) = self.card(&key).map(|c| (c.status.id.clone(), c.id.clone())).unwrap_or_default();
-        self.engine.send(Cmd::Advance { key, board: Box::new(board), column, from, issue });
+        self.engine.send(Cmd::Advance { key, board: Box::new(board), column, from, issue, resume: resume.map(Box::new) });
+        true
     }
 
     /// A change of card `key` still on its way to Jira: no other starts meanwhile.
@@ -2700,6 +2712,7 @@ impl App {
         self.capture_project = None;
         self.status_asked.clear();
         self.advancing.clear();
+        self.walk_to.clear();
         self.walk_unsettled.clear();
         self.walked.clear();
         self.pending.clear();
@@ -2861,7 +2874,7 @@ impl App {
                     }
                 }
             }
-            Ev::Fields { key, was, transition, fields, saved } => self.on_fields(key, was, transition, fields, &saved),
+            Ev::Fields { key, was, transition, fields, saved, visited } => self.on_fields(key, was, transition, fields, &saved, visited),
             Ev::CaptureKinds { project, kinds } => self.on_capture_kinds(project, kinds),
             Ev::CaptureFields { project, kind, fields } => self.on_capture_fields(project, kind, fields),
             Ev::CaptureParent { key, card } => self.on_capture_parent(key, card),
@@ -3243,6 +3256,9 @@ impl App {
                 // A walk ("Avançar até") made no change shown here: its result leaves alone any
                 // earlier one still pending, which the refetch below settles.
                 let walked = change == Change::Card && self.advancing.remove(&key);
+                if walked {
+                    self.walk_to.remove(&key);
+                }
                 let made = match &change {
                     Change::Comment(made) => made.clone(),
                     Change::Card => None,

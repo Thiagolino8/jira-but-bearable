@@ -4,12 +4,23 @@
 
 use std::collections::BTreeMap;
 
+use jbb_core::board::Board;
 use jbb_core::capture::{self, Field, Input};
 use jbb_core::model::{Card, Transition};
 use rune::TextEdit;
 
 use super::App;
-use crate::engine::{Fill, Needed, Was};
+use crate::engine::{Fill, Needed, Resume, Was};
+
+/// Where a walk ("Avançar até") was taking the card when Jira refused its step for want of
+/// fields: with them, it goes on there (see [`Resume`]).
+#[derive(Clone)]
+pub struct Walking {
+    pub board: Board,
+    pub column: String,
+    /// The statuses it stood in so far, by id.
+    pub visited: Vec<String>,
+}
 
 pub struct FieldsForm {
     pub key: String,
@@ -24,6 +35,8 @@ pub struct FieldsForm {
     pub menu: Option<String>,
     /// The card as dropped on the board, to become mine once moved (see `take_after`).
     pub take: Option<Card>,
+    /// Refused at a walk's step: the walk, which goes on from this form's move.
+    pub walk: Option<Walking>,
     /// Fields Jira already set on the card in a sending whose move it refused, by name.
     pub saved: Vec<String>,
     /// Sent with the transition: hidden while Jira answers, back if it asks again.
@@ -54,11 +67,14 @@ impl FieldsForm {
     /// Asked again for the same move: the fields named before stay (Jira names only what it
     /// checked this time), and what was filled; those Jira set on the card (`saved`, by id) go,
     /// unless named again, so a later sending never writes them over someone's change.
-    fn again(&mut self, was: Was, fields: Vec<Needed>, saved: &[String]) {
+    fn again(&mut self, was: Was, fields: Vec<Needed>, saved: &[String], visited: Vec<String>) {
         let (gone, kept): (Vec<Needed>, Vec<Needed>) = self.fields.drain(..).filter(|old| !fields.iter().any(|n| n.field.id == old.field.id)).partition(|old| saved.contains(&old.field.id));
         self.saved.extend(gone.into_iter().map(|n| n.field.name));
         self.fields = kept.into_iter().chain(fields).collect();
         self.was = was;
+        if let Some(w) = &mut self.walk {
+            w.visited = visited;
+        }
         self.sent = false;
         self.refusal_due = true;
         self.menu = None;
@@ -102,15 +118,17 @@ impl App {
 
     /// Jira refused `transition` of card `key` for want of `fields`: their form, or the same
     /// move's again with what was filled; behind the one showing when that's another card's.
-    /// `saved`: fields Jira set on the card before refusing, by id.
-    pub(crate) fn on_fields(&mut self, key: String, was: Was, transition: Transition, fields: Vec<Needed>, saved: &[String]) {
+    /// `saved`: fields Jira set on the card before refusing, by id; `visited`: a walk's statuses.
+    pub(crate) fn on_fields(&mut self, key: String, was: Was, transition: Transition, fields: Vec<Needed>, saved: &[String], visited: Vec<String>) {
         // A move dropped on the board: the card becomes mine once it goes after all.
         let take = self.take_after.get(&key).cloned();
+        // A step of a walk: it goes on from there.
+        let walk = self.walk_to.get(&key).filter(|_| self.advancing.contains(&key)).map(|(board, column)| Walking { board: board.clone(), column: column.clone(), visited: visited.clone() });
         // The answer to the form's own sending: the same move of the same issue (a key may name
         // another one by now) from the same status. Any other refusal is a move of its own.
         let same = |f: &FieldsForm| f.sent && f.key == key && f.transition.id == transition.id && f.was.issue == was.issue && f.was.status == was.status;
         if let Some(f) = self.fields_form.as_mut().filter(|f| same(f)) {
-            f.again(was, fields, saved);
+            f.again(was, fields, saved, visited);
             self.fields_shown();
             return;
         }
@@ -123,6 +141,7 @@ impl App {
             picks: BTreeMap::new(),
             menu: None,
             take,
+            walk,
             saved: Vec::new(),
             sent: false,
             refusal_due: true,
@@ -167,13 +186,18 @@ impl App {
         false
     }
 
-    /// Takes the transition again with the form's values.
+    /// Takes the transition again with the form's values; a walk's goes on to where it was going.
     pub fn submit_fields(&mut self) {
         let Some(f) = self.fields_form.as_ref().filter(|f| !f.sent) else { return };
-        let ready = self.filled(f).map(|fill| (f.key.clone(), f.transition.clone(), f.was.clone(), f.take.clone(), fill));
+        let ready = self.filled(f).map(|fill| (f.key.clone(), f.transition.clone(), f.was.clone(), f.take.clone(), f.walk.clone(), fill));
         // Refused here (another change of the card still settling): a toast says so.
-        let sent = ready.map(|(key, transition, was, take, fill)| {
-            let sent = self.transition_with(&key, &transition, Some(was), Some(fill));
+        let sent = ready.map(|(key, transition, was, take, walk, fill)| {
+            let sent = match walk {
+                // From where Jira refused, the issue it refused (not the card shown, maybe read
+                // from the cache without its id), the walk's statuses so far.
+                Some(Walking { board, column, visited }) => self.walk(&key, board, column, (was.status, was.issue), Some(Resume { transition, fill, visited })),
+                None => self.transition_with(&key, &transition, Some(was), Some(fill)),
+            };
             if let Some(card) = take.filter(|_| sent) {
                 self.take_after.insert(key, card);
             }

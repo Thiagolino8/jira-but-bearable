@@ -522,7 +522,7 @@ pub fn scene_fields(s: &mut App) {
         field("customfield_10050", "Link do PR", Input::Text, false),
     ];
     let was = s.card(demo::TOP).map(|c| crate::engine::Was { issue: c.id.clone(), status: c.status.id.clone() }).unwrap_or_default();
-    s.on_fields(demo::TOP.into(), was, transition, fields, &[]);
+    s.on_fields(demo::TOP.into(), was, transition, fields, &[], Vec::new());
     if let Some(f) = s.fields_form.as_mut() {
         f.problem = Some("O Jira respondeu 400. customfield_10016: Story Points é obrigatório.".into());
     }
