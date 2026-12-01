@@ -808,6 +808,7 @@ impl App {
         let req = self.next_status_req(key);
         self.transitions.remove(key);
         self.boards.remove(key);
+        self.boards_live.remove(key);
         self.status_asked.insert(key.to_owned(), status.clone());
         self.move_asks.insert(key.to_owned(), (req, status, issue.clone()));
         self.engine.send(Cmd::Transitions { key: key.to_owned(), req, issue });

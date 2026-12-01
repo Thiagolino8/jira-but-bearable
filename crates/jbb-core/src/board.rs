@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::Transition;
+use crate::model::{Status, Transition};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BoardSummary {
@@ -21,6 +21,15 @@ pub struct Column {
     /// The most cards the column should hold (Jira's WIP limit), when the board limits by count.
     #[serde(default)]
     pub max: Option<u32>,
+}
+
+impl Column {
+    /// Whether a card of a project whose workflows use statuses `live` (empty: not known) can
+    /// stand here: one of the column's statuses is among them. A column of statuses deleted from
+    /// Jira, or only other projects', never holds it.
+    pub fn takes(&self, live: &[Status]) -> bool {
+        !self.statuses.is_empty() && (live.is_empty() || self.statuses.iter().any(|id| live.iter().any(|s| s.id == *id)))
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,11 +68,11 @@ impl Board {
         self.columns.iter().position(|c| c.statuses.iter().any(|s| s == status_id))
     }
 
-    /// The columns after the one holding `status_id` that a card can reach (each maps some
-    /// status), with their index: the "Avançar até" destinations.
-    pub fn later_columns(&self, status_id: &str) -> Vec<(usize, &Column)> {
+    /// The columns after the one holding `status_id` that a card can reach (see
+    /// [`Column::takes`], with `live`), with their index: the "Avançar até" destinations.
+    pub fn later_columns(&self, status_id: &str, live: &[Status]) -> Vec<(usize, &Column)> {
         let Some(current) = self.column_of(status_id) else { return Vec::new() };
-        self.columns.iter().enumerate().skip(current + 1).filter(|(_, c)| !c.statuses.is_empty()).collect()
+        self.columns.iter().enumerate().skip(current + 1).filter(|(_, c)| c.takes(live)).collect()
     }
 }
 
@@ -168,9 +177,14 @@ mod tests {
             assert_eq!(b.column_of(status), index, "{status:?}");
             assert_eq!(b.shows(status), index.is_some(), "{status:?}");
         }
-        let destinations: Vec<_> = b.later_columns("3").into_iter().map(|(i, c)| (i, c.name.as_str())).collect();
-        assert_eq!(destinations, [(3, "Revisão"), (4, "QA"), (5, "Feito")]);
-        assert!(b.later_columns("99").is_empty());
+        let destinations = |live: &[Status]| b.later_columns("3", live).into_iter().map(|(i, c)| (i, c.name.clone())).collect::<Vec<_>>();
+        let named = |pairs: &[(usize, &str)]| pairs.iter().map(|&(i, n)| (i, n.to_owned())).collect::<Vec<_>>();
+        assert_eq!(destinations(&[]), named(&[(3, "Revisão"), (4, "QA"), (5, "Feito")]));
+        assert!(b.later_columns("99", &[]).is_empty());
+        // The project's workflows known: a column of only statuses they don't use (QA's, deleted
+        // from Jira) never holds the card, and isn't offered.
+        let live: Vec<Status> = ["1", "2", "3", "4", "6"].iter().map(|&id| to(id).to).collect();
+        assert_eq!(destinations(&live), named(&[(3, "Revisão"), (5, "Feito")]));
     }
 
     #[test]

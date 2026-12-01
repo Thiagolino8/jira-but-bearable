@@ -505,6 +505,9 @@ pub struct App {
     pub detail_error: HashMap<String, String>,
     pub t3_launching: bool,
     pub transitions: HashMap<String, Vec<Transition>>,
+    /// The statuses each card's project uses, read with its `boards` (empty: not known): a column
+    /// of none of them isn't offered (see `Column::takes`).
+    pub boards_live: HashMap<String, Vec<jbb_core::model::Status>>,
     /// The boards that show each card where it is now, for "Avançar até".
     pub boards: HashMap<String, Vec<Board>>,
     /// Per card, the engine's boards epoch its `boards` were read in: an option of a board found
@@ -755,6 +758,7 @@ impl App {
             t3_launching: false,
             transitions: HashMap::new(),
             boards: HashMap::new(),
+            boards_live: HashMap::new(),
             boards_read: HashMap::new(),
             development: HashMap::new(),
             development_waiting: None,
@@ -1677,6 +1681,7 @@ impl App {
         // What was offered before may be about another status: offered again only when asked.
         self.transitions.remove(key);
         self.boards.remove(key);
+        self.boards_live.remove(key);
         self.status_asked.insert(key.to_owned(), self.card(key).map(|c| c.status.id.clone()).unwrap_or_default());
         if self.status_waits(key) {
             return;
@@ -1775,6 +1780,7 @@ impl App {
         self.next_status_req(key);
         self.transitions.remove(key);
         self.boards.remove(key);
+        self.boards_live.remove(key);
     }
 
     /// Moves the open card to column `column` of board `board`, through every column the
@@ -2701,6 +2707,7 @@ impl App {
         self.t3_launching = false;
         self.transitions.clear();
         self.boards.clear();
+        self.boards_live.clear();
         self.boards_read.clear();
         self.reset_board();
         self.development.clear();
@@ -3183,24 +3190,27 @@ impl App {
                     }
                 }
             },
-            Ev::Columns { key, status, boards, epoch, req } => {
+            Ev::Columns { key, status, boards, statuses, epoch, req } => {
                 // Only about where the card is shown to be now.
                 let project = self.card(&key).filter(|c| c.status.id == status).map(|c| c.project_key.clone());
                 match project {
                     Some(_) if epoch == self.engine.boards_epoch() => {
                         self.boards_read.insert(key.clone(), epoch);
+                        self.boards_live.insert(key.clone(), statuses);
                         self.boards.insert(key, boards);
                     }
                     // A board was found unusable while these were read: read them again, if the
                     // menu still waits on them.
                     Some(project) => {
                         self.boards.remove(&key);
+                        self.boards_live.remove(&key);
                         if self.status_menu_key() == Some(key.as_str()) {
                             self.engine.send(Cmd::Columns { key, project, status, req });
                         }
                     }
                     None => {
                         self.boards.remove(&key);
+                        self.boards_live.remove(&key);
                     }
                 }
             }

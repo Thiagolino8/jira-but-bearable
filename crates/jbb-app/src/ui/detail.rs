@@ -308,10 +308,12 @@ fn status_items(mut status_menu: Menu, s: &App, c: &Card, failed: bool, l: &Look
         None => status_menu = status_menu.item(MenuItem::new("Carregando transições…").lead(menu_loader(l, "status-wait-read")).disabled(true)),
     }
     // Later columns of each board that shows the card: reached through as many transitions as
-    // it takes. Columns with no status can't be reached and aren't offered.
+    // it takes. Columns with no status of the card's project (deleted from Jira, say) can't be
+    // reached and aren't offered.
     let boards = s.boards.get(&c.key).map(Vec::as_slice).unwrap_or_default();
+    let live = s.boards_live.get(&c.key).map(Vec::as_slice).unwrap_or_default();
     for (b, name) in boards.iter().zip(board_labels(boards)) {
-        let later = b.later_columns(&c.status.id);
+        let later = b.later_columns(&c.status.id, live);
         if later.is_empty() {
             continue;
         }
