@@ -59,6 +59,12 @@ jobs:
       - name: Pacotes Linux (deb, AppImage, rpm, tar.gz)
         if: runner.os == 'Linux'
         run: |
+          # cargo-packager baixa o AppRun com modo 0764 e o copia para o AppDir como 0744;
+          # o appimagetool atual recusa AppRun sem 0755. Baixado antes, o packager reaproveita este.
+          tools="${XDG_CACHE_HOME:-$HOME/.cache}/.cargo-packager/AppImage"
+          mkdir -p "$tools"
+          curl -fsSL -o "$tools/AppRun-x86_64" https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64
+          chmod 755 "$tools/AppRun-x86_64"
           cargo packager --release -p jbb-app --formats deb,appimage
           cargo generate-rpm -p crates/jbb-app -o dist/
           mkdir -p upload
