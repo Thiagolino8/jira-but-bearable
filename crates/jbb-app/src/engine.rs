@@ -259,6 +259,18 @@ pub enum Cmd {
     /// `issue`: the id it goes to (empty: whatever is under `key`).
     Comment { key: String, issue: String, body: String },
     Assign { key: String, issue: String, to: Option<User> },
+    /// Deletes issue `issue` (shown as `key`) for good, never its subtasks (see
+    /// `Client::delete_issue`). Answers with an [`Ev::Deleted`].
+    Delete { key: String, issue: String },
+    /// The fields card `key` lets the person change, with what they hold (see `jbb_core::edit`).
+    /// `issue`: its id when known, read by it (empty: by key).
+    Editables { key: String, issue: String, req: u64 },
+    /// Sets `field` of card `key` (`issue`: its id, empty when not known) to `to`, only if it
+    /// still holds `then` (see `Client::set_field`). `what`: the toast once Jira takes it.
+    SetField { key: String, issue: String, field: Box<capture::Field>, then: Box<serde_json::Value>, to: Box<serde_json::Value>, what: String },
+    /// People matching `query` for a user field of card `key`: those it can be assigned to when
+    /// `assignable`.
+    People { key: String, seq: u64, query: String, assignable: bool },
     /// Assigns card `key` to `me` if it is still issue `issue` (empty: not known), "in progress"
     /// and nobody's, as Jira has it now (the board's "take on start"). Answers with an
     /// [`Ev::Taken`].
@@ -427,6 +439,13 @@ pub enum Ev {
     /// A [`Cmd::TakeIfFree`] ended: whether it assigned the card.
     /// `issue`: the id it was asked by (empty: by `key`).
     Taken { key: String, issue: String, result: Result<bool, String> },
+    /// The answer to `Cmd::Editables`: the issue's id and its fields.
+    /// `points`: the story points' field id, when the site has one.
+    /// `missed`: the sprints to choose from couldn't be read (the rest could).
+    Editables { key: String, req: u64, result: Result<(String, Vec<jbb_core::edit::Editable>), String>, points: Option<String>, missed: bool },
+    People { seq: u64, result: Result<Vec<User>, String> },
+    /// A [`Cmd::Delete`] ended.
+    Deleted { key: String, issue: String, result: Result<(), String> },
     /// A [`Cmd::BoardMembers`] answered: of the ids asked, those `settled` are members of filter
     /// `predicate` if `picked` (both empty when the search failed).
     BoardMembers { predicate: String, seq: u64, picked: HashSet<String>, settled: HashSet<String> },
@@ -773,7 +792,7 @@ impl Engine {
                 q.now.retain(|j| !matches!(&j.cmd, Cmd::List { id, .. } if *id == list));
                 q.now.push_back(job);
             }
-            Cmd::Remote { .. } | Cmd::Jql { .. } => {
+            Cmd::Remote { .. } | Cmd::Jql { .. } | Cmd::People { .. } => {
                 let same = std::mem::discriminant(&job.cmd);
                 q.now.retain(|j| std::mem::discriminant(&j.cmd) != same);
                 q.now.push_back(job);
@@ -1062,9 +1081,12 @@ impl Engine {
                 eprintln!("jbb: avanço de {key} até {column} parou: {error}");
                 Ev::Changed { key, change: Change::Card, what: String::new(), result: Err(error) }
             }
-            Cmd::Transition { key, .. } | Cmd::Assign { key, .. } => Ev::Changed { key, change: Change::Card, what: String::new(), result: Err(error) },
+            Cmd::Transition { key, .. } | Cmd::Assign { key, .. } | Cmd::SetField { key, .. } => Ev::Changed { key, change: Change::Card, what: String::new(), result: Err(error) },
             Cmd::Comment { key, .. } => Ev::Changed { key, change: Change::Comment(None), what: String::new(), result: Err(error) },
             Cmd::Remote { seq, .. } => Ev::Remote { seq, cards: Err(error) },
+            Cmd::Editables { key, req, .. } => Ev::Editables { key, req, result: Err(error), points: None, missed: false },
+            Cmd::People { seq, .. } => Ev::People { seq, result: Err(error) },
+            Cmd::Delete { key, issue } => Ev::Deleted { key, issue, result: Err(error) },
             Cmd::Jql { seq, .. } => Ev::Jql { seq, cards: Err(error) },
             Cmd::Inbox { req } => Ev::Inbox { req, data: Err(error), cached: false },
             Cmd::DevelopmentItems { issue, kind, req, .. } => Ev::DevelopmentItems { issue, kind, req, result: Err(error) },
@@ -2138,6 +2160,28 @@ impl Engine {
                 let result = self.write(id, || client.assign(target, to.as_ref().map(|u| u.account_id.as_str())).map_err(|e| e.to_string()));
                 let who = to.map_or_else(|| "ninguém".to_owned(), |u| u.name);
                 self.emit_in(id, Ev::Changed { key: key.clone(), change: Change::Card, what: format!("{key} atribuído a {who}"), result });
+            }
+            Cmd::Delete { key, issue } => {
+                let result = self.write(id, || client.delete_issue(&issue).map_err(|e| e.to_string()));
+                self.emit_in(id, Ev::Deleted { key, issue, result });
+            }
+            Cmd::Editables { key, issue, req } => {
+                let ids = self.fields(id, client, store);
+                let points = ids.as_ref().ok().and_then(|ids| ids.points.clone());
+                let target = if issue.is_empty() { &key } else { &issue };
+                let read = ids.and_then(|ids| client.editables(target, &ids).map_err(|e| e.to_string()));
+                let missed = read.as_ref().is_ok_and(|r| r.2);
+                let result = read.map(|(issue, list, _)| (issue, list));
+                self.emit_in(id, Ev::Editables { key, req, result, points, missed });
+            }
+            Cmd::SetField { key, issue, field, then, to, what } => {
+                let target = if issue.is_empty() { &key } else { &issue };
+                let result = self.write(id, || client.set_field(target, &field, &then, &to).map_err(|e| e.to_string()));
+                self.emit_in(id, Ev::Changed { key: key.clone(), change: Change::Card, what, result });
+            }
+            Cmd::People { key, seq, query, assignable } => {
+                let result = client.people(&key, &query, assignable).map_err(|e| e.to_string());
+                self.emit_in(id, Ev::People { seq, result });
             }
             Cmd::TakeIfFree { key, issue, me } => {
                 let result = self.write(id, || {

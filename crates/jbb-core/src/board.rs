@@ -11,6 +11,8 @@ use crate::model::{Status, Transition};
 pub struct BoardSummary {
     pub id: u64,
     pub name: String,
+    /// `scrum`, `kanban` or `simple` (a team-managed board, sprints on or off).
+    pub kind: String,
 }
 
 /// One column of a board: the workflow statuses mapped to it, by id.

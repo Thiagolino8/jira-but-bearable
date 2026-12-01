@@ -47,6 +47,8 @@ fn a_warning_left_waiting_shows_with_nothing_on_screen() {
 #[test]
 fn a_warning_gets_its_time_from_when_it_shows() {
     let mut rt = demo();
+    // Nothing else due: the open card's fields read once it rests.
+    advance(&mut rt, 1.0);
     rt.state.warn_lost("perdeu", true);
     // The frame that shows it comes long after (a busy main thread).
     advance(&mut rt, 30.0);

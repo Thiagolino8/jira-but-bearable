@@ -115,6 +115,24 @@ fn a_click_on_a_row_whose_key_passed_on_opens_the_row_s_issue() {
 }
 
 #[test]
+fn a_change_refused_after_another_issue_took_the_key_leaves_ours_off_it() {
+    let mut rt = demo();
+    opened_as(&mut rt, "101");
+    unassigned_confirmed(&mut rt);
+    let to = Status { id: "t-rev".into(), name: "Revisão".into(), category: Category::InProgress };
+    rt.state.transition(&Transition { id: "31".into(), name: "Para revisão".into(), to });
+    // Another issue got the key since, read before the refusal.
+    let mut b = moved(detail(&rt, TOP), TOP, 60_000);
+    b.card.id = "202".into();
+    b.card.summary = "Outro issue".into();
+    assert!(b.card.assignee.is_some(), "Jira has someone on it");
+    deliver(&mut rt, from_jira(b.clone()));
+    deliver(&mut rt, changed(TOP, Err("sem permissão")));
+    assert_eq!(rt.state.card(TOP), Some(&b.card), "the other issue as Jira has it");
+    assert!(rt.state.pending_change(TOP).is_none(), "nothing of ours over the other issue");
+}
+
+#[test]
 fn a_late_reading_from_before_a_move_never_brings_the_old_key_back() {
     let mut rt = demo();
     let read = opened_as(&mut rt, "301");

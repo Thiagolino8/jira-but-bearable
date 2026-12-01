@@ -607,6 +607,9 @@ pub fn lossy_node(doc: &Value) -> Option<String> {
         if span("colspan") || span("rowspan") {
             return Some("célula mesclada".into());
         }
+        if doc["attrs"]["background"].as_str().is_some_and(|b| !b.is_empty()) {
+            return Some("célula com cor".into());
+        }
         // A Markdown cell holds one line of text.
         let content = items(&doc["content"]);
         if content.len() > 1 || content.iter().any(|c| c["type"] != "paragraph" || items(&c["content"]).iter().any(|n| n["type"] == "hardBreak")) {
@@ -616,6 +619,11 @@ pub fn lossy_node(doc: &Value) -> Option<String> {
     let marks = items(&doc["marks"]);
     if let Some(m) = marks.iter().find_map(|m| m["type"].as_str().filter(|t| !MARKS.contains(t))) {
         return Some(m.to_owned());
+    }
+    // Markdown keeps a link's address only: a title or a reference to media would be lost.
+    let more = |m: &Value| m["type"] == "link" && m["attrs"].as_object().is_some_and(|a| a.iter().any(|(k, v)| k != "href" && !v.is_null()));
+    if marks.iter().any(more) {
+        return Some("link com título".into());
     }
     // Inline code in Markdown can't also be bold, italic or struck through.
     if marks.iter().any(|m| m["type"] == "code") && marks.iter().any(|m| matches!(m["type"].as_str(), Some("strong" | "em" | "strike"))) {
@@ -852,10 +860,13 @@ mod tests {
         let plain = from_markdown("> text");
         let mut marked = plain.clone();
         marked["content"][0]["content"][0]["content"][0]["marks"] = json!([{ "type": "underline" }, { "type": "subsup" }]);
+        let titled = json!({"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":"doc","marks":[{"type":"link","attrs":{"href":"https://a.b","title":"Guia"}}]}]}]});
         for (doc, why) in [
+            (titled, Some("link com título")),
             (panel, Some("panel")),
             (card, Some("inlineCard")),
             (merged, Some("célula mesclada")),
+            (json!({"type":"doc","content":[{"type":"table","content":[{"type":"tableRow","content":[{"type":"tableHeader","attrs":{"background":"#ff0000"},"content":[{"type":"paragraph"}]}]}]}]}), Some("célula com cor")),
             (marked, Some("underline")),
             (plain, None),
             (Value::Null, None),

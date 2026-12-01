@@ -6,6 +6,7 @@ mod capture;
 mod fields;
 mod context;
 mod detail;
+mod edit;
 mod list;
 mod overlays;
 pub(crate) mod pending;
@@ -23,6 +24,8 @@ use crate::theme::{self, Look};
 const BOARD_DETAIL_W: (f32, f32) = (320.0, 560.0);
 /// The least the board keeps beside that panel: its header's title, switch and tools.
 const BOARD_MIN_W: f32 = 400.0;
+
+pub const EDIT_INPUT: &str = edit::INPUT;
 
 const COMMAND: &str = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl" };
 
@@ -153,6 +156,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     let room = cx.layout_size("panes").map_or(840.0, |[_, h]| h);
     capture::view(s, l, room, &mut layer);
     fields::view(s, l, room, &mut layer);
+    overlays::delete(s, l, &mut layer);
     context::menu(s, l, cx, &mut layer);
     overlays::palette(s, l, &mut layer);
     overlays::toast(s, l, &mut layer);

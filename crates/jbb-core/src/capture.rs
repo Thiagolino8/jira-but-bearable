@@ -15,6 +15,8 @@ pub const PROPERTY: &str = "jbb.capture";
 pub const ME: &str = "me";
 /// A user field's value meaning "nobody" (empty: the field's default, or nobody without one).
 pub const NOBODY: &str = "nobody";
+/// Before an account id, a user field's value meaning that person.
+pub const ACCOUNT: &str = "account:";
 
 /// How far before the sending the search for an unanswered creation starts, in minutes (clocks
 /// apart, and Jira's own stamp).
@@ -36,12 +38,27 @@ pub enum Input {
     LongText,
     /// One of these `(id, name)`.
     Choice(Vec<(String, String)>),
-    /// Me ([`ME`]), nobody ([`NOBODY`], sent as `null`) or, left empty, the field's default.
+    /// Any of these `(id, name)` (components, versions, a multi-select): their ids, joined by
+    /// commas.
+    Multi(Vec<(String, String)>),
+    /// Words without spaces (labels), separated by spaces.
+    Labels,
+    /// One of these `(id, name)`: an option alone, or an option and one of its children (their
+    /// ids joined by [`CHILD`], named `A › B`).
+    Cascade(Vec<(String, String)>),
+    /// Me ([`ME`]), nobody ([`NOBODY`], sent as `null`), someone ([`ACCOUNT`] and their account
+    /// id) or, left empty, the field's default.
     User,
+    /// Any number of people, as [`Input::User`] names each, joined by commas; [`NOBODY`] for none.
+    Users,
+    /// One of these open sprints `(id, name)`, sent by its number.
+    Sprint(Vec<(String, String)>),
     /// A card, by key.
     Parent,
     /// `AAAA-MM-DD`.
     Date,
+    /// `AAAA-MM-DD HH:MM`, in the computer's zone.
+    DateTime,
     /// A number (story points, say).
     Number,
     /// Only Jira's own form fills it.
@@ -98,23 +115,58 @@ pub fn field(v: &Value) -> Option<Field> {
         (_, "parent", _) => Input::Parent,
         ("string", "", "textfield" | "url") => Input::Text,
         ("string", "", "textarea") => Input::LongText,
+        // Any other text a field takes (an app's own, say) is a line of it.
+        ("string", "", _) => Input::Text,
         ("user", ..) => Input::User,
+        ("array", ..) if text("items") == "user" => Input::Users,
+        ("option-with-child", ..) => {
+            let options = cascade(v);
+            if options.is_empty() { Input::Unsupported } else { Input::Cascade(options) }
+        }
         ("date", ..) => Input::Date,
+        ("datetime", ..) => Input::DateTime,
         ("number", ..) => Input::Number,
         ("option" | "priority" | "resolution", ..) => {
-            let options: Vec<_> = v["allowedValues"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|o| !o["disabled"].as_bool().unwrap_or(false))
-                .filter_map(|o| Some((o["id"].as_str()?.to_owned(), o["value"].as_str().or(o["name"].as_str())?.to_owned())))
-                .collect();
+            let options = allowed(v);
             if options.is_empty() { Input::Unsupported } else { Input::Choice(options) }
+        }
+        ("array", "labels", _) | ("array", "", "labels") => Input::Labels,
+        ("array", ..) if matches!(text("items"), "option" | "component" | "version") => {
+            let options = allowed(v);
+            if options.is_empty() { Input::Unsupported } else { Input::Multi(options) }
         }
         _ => Input::Unsupported,
     };
     let (required, default) = (v["required"].as_bool().unwrap_or(false), v["hasDefaultValue"].as_bool().unwrap_or(false));
     Some(Field { id: id.to_owned(), name: v["name"].as_str().unwrap_or(id).to_owned(), input, required, default })
+}
+
+/// The `(id, name)` of the values field `v` allows that aren't disabled, in Jira's order.
+fn allowed(v: &Value) -> Vec<(String, String)> {
+    v["allowedValues"].as_array().into_iter().flatten().filter_map(option).collect()
+}
+
+/// Option `o`'s `(id, name)`, unless it's disabled or archived.
+fn option(o: &Value) -> Option<(String, String)> {
+    if o["disabled"].as_bool().unwrap_or(false) || o["archived"].as_bool().unwrap_or(false) {
+        return None;
+    }
+    Some((o["id"].as_str()?.to_owned(), o["value"].as_str().or(o["name"].as_str())?.to_owned()))
+}
+
+/// What joins an option's id to its child's in an [`Input::Cascade`] value.
+pub const CHILD: char = '>';
+
+/// A cascading select's options, each followed by its children (see [`Input::Cascade`]).
+fn cascade(v: &Value) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for o in v["allowedValues"].as_array().into_iter().flatten() {
+        let Some((id, name)) = option(o) else { continue };
+        let children: Vec<(String, String)> = o["children"].as_array().into_iter().flatten().filter_map(option).collect();
+        out.push((id.clone(), name.clone()));
+        out.extend(children.into_iter().map(|(cid, cname)| (format!("{id}{CHILD}{cid}"), format!("{name} › {cname}"))));
+    }
+    out
 }
 
 /// The fields the form shows, in its order: the summary, the description, the parent and the
@@ -151,7 +203,8 @@ pub fn body(project_id: &str, type_id: &str, fields: &[Field], values: &BTreeMap
 pub fn values_of(fields: &[Field], values: &BTreeMap<String, String>, me: &str) -> Result<Map<String, Value>, String> {
     let mut out = Map::new();
     for f in fields {
-        let v = values.get(&f.id).map_or("", |v| v.trim());
+        let raw = values.get(&f.id).map_or("", String::as_str);
+        let v = raw.trim();
         // A user field without a default, left empty, is nobody's: said so, since Jira may still
         // put someone there (a project lead it doesn't call a default).
         let nobody = v == NOBODY || (v.is_empty() && f.input == Input::User && !f.default);
@@ -170,11 +223,52 @@ pub fn values_of(fields: &[Field], values: &BTreeMap<String, String>, me: &str) 
         }
         let value = match &f.input {
             Input::Text => json!(v),
-            Input::LongText => adf::from_markdown(v),
+            // As typed: leading spaces may make a code block.
+            Input::LongText => adf::from_markdown(raw),
             Input::Choice(options) if options.iter().any(|(id, _)| id == v) => json!({ "id": v }),
             Input::Choice(_) => return Err(format!("Escolha {} de novo.", f.name)),
+            Input::Cascade(options) if options.iter().any(|(id, _)| id == v) => match v.split_once(CHILD) {
+                Some((parent, child)) => json!({ "id": parent, "child": { "id": child } }),
+                None => json!({ "id": v }),
+            },
+            Input::Cascade(_) => return Err(format!("Escolha {} de novo.", f.name)),
+            Input::Sprint(options) => match v.parse::<u64>().ok().filter(|_| options.iter().any(|(id, _)| id == v)) {
+                Some(n) => json!(n),
+                None => return Err(format!("Escolha {} de novo.", f.name)),
+            },
+            Input::Users if v == NOBODY => json!([]),
+            Input::Users => {
+                let mut ids: Vec<&str> = Vec::new();
+                for p in v.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+                    let id = if p == ME { me } else { p.strip_prefix(ACCOUNT).filter(|id| !id.is_empty()).ok_or_else(|| format!("Escolha {} de novo.", f.name))? };
+                    if !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                }
+                json!(ids.into_iter().map(|id| json!({ "accountId": id })).collect::<Vec<_>>())
+            }
             Input::User if v == ME => json!({ "accountId": me }),
-            Input::User => return Err(format!("Escolha {} de novo.", f.name)),
+            Input::User => match v.strip_prefix(ACCOUNT).filter(|id| !id.is_empty()) {
+                Some(id) => json!({ "accountId": id }),
+                None => return Err(format!("Escolha {} de novo.", f.name)),
+            },
+            Input::Multi(options) => {
+                let mut ids: Vec<&str> = v.split(',').map(str::trim).filter(|id| !id.is_empty()).collect();
+                ids.dedup();
+                if ids.iter().any(|id| !options.iter().any(|(o, _)| o == id)) {
+                    return Err(format!("Escolha {} de novo.", f.name));
+                }
+                json!(ids.into_iter().map(|id| json!({ "id": id })).collect::<Vec<_>>())
+            }
+            Input::Labels => {
+                let mut labels: Vec<&str> = Vec::new();
+                for l in v.split_whitespace() {
+                    if !labels.contains(&l) {
+                        labels.push(l);
+                    }
+                }
+                json!(labels)
+            }
             Input::Parent => {
                 let key = v.to_uppercase();
                 if !looks_like_key(&key) {
@@ -184,6 +278,10 @@ pub fn values_of(fields: &[Field], values: &BTreeMap<String, String>, me: &str) 
             }
             Input::Date if date(v) => json!(v),
             Input::Date => return Err(format!("{}: escreva a data como AAAA-MM-DD.", f.name)),
+            Input::DateTime => match datetime_in(v, &jiff::tz::TimeZone::system()) {
+                Some(at) => json!(at),
+                None => return Err(format!("{}: escreva a data e a hora como AAAA-MM-DD HH:MM (uma hora que exista uma só vez no seu fuso).", f.name)),
+            },
             Input::Number => match v.replace(',', ".").parse::<f64>().ok().filter(|n| n.is_finite()).and_then(serde_json::Number::from_f64) {
                 Some(n) => Value::Number(n),
                 None => return Err(format!("{}: escreva um número.", f.name)),
@@ -193,6 +291,23 @@ pub fn values_of(fields: &[Field], values: &BTreeMap<String, String>, me: &str) 
         out.insert(f.id.clone(), value);
     }
     Ok(out)
+}
+
+/// `AAAA-MM-DD HH:MM` in zone `tz`, as Jira takes a date and time (`2027-03-01T14:30:00.000-0300`).
+/// None for a time the zone skips or repeats (a change of daylight saving): which is meant
+/// can't be told.
+pub fn datetime_in(s: &str, tz: &jiff::tz::TimeZone) -> Option<String> {
+    let at = jiff::civil::DateTime::strptime("%Y-%m-%d %H:%M", s).ok()?;
+    let zoned = tz.to_ambiguous_zoned_datetime(at).unambiguous().ok()?;
+    let offset = zoned.offset().seconds();
+    let (sign, offset) = if offset < 0 { ('-', -offset) } else { ('+', offset) };
+    Some(format!("{}:00.000{sign}{:02}{:02}", zoned.datetime().strftime("%Y-%m-%dT%H:%M"), offset / 3600, offset % 3600 / 60))
+}
+
+/// A date and time as Jira gives it, as `AAAA-MM-DD HH:MM` in zone `tz`.
+pub fn local_in(s: &str, tz: &jiff::tz::TimeZone) -> Option<String> {
+    let stamp = jiff::Timestamp::from_millisecond(crate::time::parse_ms(s)?).ok()?;
+    Some(tz.to_datetime(stamp).strftime("%Y-%m-%d %H:%M").to_string())
 }
 
 /// `AAAA-MM-DD`, a day that exists.

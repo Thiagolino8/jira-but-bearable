@@ -11,8 +11,8 @@ use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant
 
 use jbb_core::inbox::{Snooze, TriageState};
 
-use super::pending;
-use crate::state::{App, Development, Menu as Open, Posted, Sync, Target};
+use super::{edit, pending};
+use crate::state::{ASSIGNEE, App, DESCRIPTION, Development, Menu as Open, Place, Posted, Sync, TITLE, Target};
 use crate::theme::{self, Look};
 
 const MEASURE: f32 = 720.0;
@@ -29,7 +29,7 @@ pub fn pane(s: &App, l: &Rc<Look>, layer: &mut Vec<El>) -> El {
                 // The card is known but its detail isn't here yet: show what we have, at once, and
                 // the shape of the rest where it will be.
                 let busy = s.detail_loading.contains(key);
-                col().w_full().child(head(s, c, None, l, layer)).child(if let Some(e) = s.detail_error.get(key) {
+                col().w_full().child(head(s, c, None, l, layer)).children(edit::loose(s, c, l)).child(if let Some(e) = s.detail_error.get(key) {
                     text(e.clone()).font(k.ty.small).color(k.c.danger.fg).wrap().pt(18.0)
                 } else if busy {
                     pending::reading(l)
@@ -151,6 +151,13 @@ fn head(s: &App, c: &Card, d: Option<&Detail>, l: &Look, layer: &mut Vec<El>) ->
     }
     let copy = IconButton::new(&theme::COPY).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Small).help("Copiar chave (Y)").on_press_tx(|s: &mut App, tx: &mut Tx| s.copy_key(false, tx)).build(k).key("copy-key");
     let link = IconButton::new(&theme::LINK).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Small).help("Copiar link (Shift Y)").on_press_tx(|s: &mut App, tx: &mut Tx| s.copy_key(true, tx)).build(k).key("copy-link");
+    let rename = IconButton::new(&theme::PEN)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .help("Editar título (F2)")
+        .on_press_tx(|s: &mut App, tx: &mut Tx| s.edit(TITLE, Place::Head, tx))
+        .build(k)
+        .key("edit-title");
     let web = IconButton::new(&theme::EXTERNAL).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Small).help("Abrir no Jira (O)").on_press_tx(|s: &mut App, tx: &mut Tx| s.open_in_browser(tx)).build(k).key("open-web");
     let t3 = s.cfg.is_some().then(|| {
         let (key, id) = (c.key.clone(), c.id.clone());
@@ -171,6 +178,7 @@ fn head(s: &App, c: &Card, d: Option<&Detail>, l: &Look, layer: &mut Vec<El>) ->
         .child(text(c.key.clone()).font(l.mono(11.0)).color(k.c.text_muted))
         .child(el().grow(1.0))
         .children(rereading)
+        .child(rename)
         .child(copy)
         .child(link)
         .child(web)
@@ -181,7 +189,13 @@ fn head(s: &App, c: &Card, d: Option<&Detail>, l: &Look, layer: &mut Vec<El>) ->
     title_font.weight = 620.0;
     title_font.line_height = 29.0;
     title_font.tracking = -0.3;
-    let title = text(c.summary.clone()).key("title").font(title_font).color(k.c.text_strong).wrap().selectable(true).selection_color(k.selection());
+    let title = edit::title(s, &c.key, l).unwrap_or_else(|| {
+        let title = text(c.summary.clone()).key("title").font(title_font).color(k.c.text_strong).wrap().selectable(true).selection_color(k.selection());
+        match s.pending_field(&c.key, TITLE) {
+            Some((_, Some(st))) => pending::pulsing(title, st),
+            _ => title,
+        }
+    });
 
     // Properties: the two you change are menus; the rest are facts. A change of ours still
     // settling shows on its own chip: a loader in the chevron's place, the accent while it's on
@@ -218,6 +232,7 @@ fn head(s: &App, c: &Card, d: Option<&Detail>, l: &Look, layer: &mut Vec<El>) ->
     };
     let assignee_trigger = syncing_chip(l, chip(l, "assignee-chip"), sync.assignee)
         .focusable(true)
+        .press_on_return()
         .focus_ring(2.0, 1.0, k.c.border_focus)
         .cursor(rune::Cursor::Pointer)
         .hover_fill(k.c.hover)
@@ -226,9 +241,11 @@ fn head(s: &App, c: &Card, d: Option<&Detail>, l: &Look, layer: &mut Vec<El>) ->
             Some(st) => format!("Responsável, {}. Mudar", pending::sync_word(st)),
             None => "Responsável. Mudar".to_owned(),
         })
-        .on_press(|s: &mut App| s.open_menu(Open::Assignee))
+        .on_press_tx(|s: &mut App, tx: &mut Tx| s.edit(ASSIGNEE, Place::Head, tx))
         .child(who)
         .child(chevron(l, sync.assignee));
+    // The person picker opens under it (the menu too, from the board's `a`).
+    let assignee_trigger = edit::popover(s, &c.key, ASSIGNEE, Place::Head, assignee_trigger, l, layer);
     let mine = s.me.as_ref().zip(c.assignee.as_ref()).is_some_and(|(me, a)| me.account_id == a.account_id);
     let mut assignee_menu = Menu::new("assignee-menu").trigger(assignee_trigger).open(s.menu == Some(Open::Assignee)).on_close(|s: &mut App| s.menu = None);
     if !mine {
@@ -242,6 +259,31 @@ fn head(s: &App, c: &Card, d: Option<&Detail>, l: &Look, layer: &mut Vec<El>) ->
     let fact = |key: &str, label: &str, value: String| {
         chip(l, key).child(text(label.to_owned()).font(k.ty.small).color(k.c.text_faint)).child(text(value).font(k.ty.small_medium).color(k.c.text_base).truncate().max_w(220.0))
     };
+    // A chip of a field the person may change: pressed, its editor opens under it.
+    let fields = s.editables_of(&c.key);
+    let editable = |id: &str| fields.and_then(|f| f.get(id)).is_some_and(jbb_core::edit::Editable::editable);
+    // An editor open under a chip keeps it, emptied or no longer editable meanwhile.
+    let open_here = |id: &str| s.editor(&c.key, id).is_some_and(|e| e.place == Place::Head);
+    let mut layer_edits = Vec::new();
+    let mut editing_chip = |id: &str, label: String, chip: El| -> El {
+        let id = id.to_owned();
+        if !editable(&id) && !open_here(&id) {
+            return chip;
+        }
+        let chip = chip
+            .focusable(true)
+            .press_on_return()
+            .focus_ring(2.0, 1.0, k.c.border_focus)
+            .cursor(rune::Cursor::Pointer)
+            .hover_fill(k.c.hover)
+            .role("button")
+            .label(format!("{label}. Editar"))
+            .on_press_tx({
+                let id = id.clone();
+                move |s: &mut App, tx: &mut Tx| s.edit(&id, Place::Head, tx)
+            });
+        edit::popover(s, &c.key, &id, Place::Head, chip, l, &mut layer_edits)
+    };
     let mut props = row().key("props").w_full().gap(6.0).flex_wrap().child(status).child(assignee);
     props = props.child(chip(l, "kind-chip").child(theme::kind_mark(l, c.kind.kind(), 13.0)).child(text(c.kind.name.clone()).font(k.ty.small_medium).color(k.c.text_base)));
     if let Some(p) = &c.priority {
@@ -249,22 +291,58 @@ fn head(s: &App, c: &Card, d: Option<&Detail>, l: &Look, layer: &mut Vec<El>) ->
         if let Some(m) = theme::priority_mark(l, p) {
             ch = ch.child(m);
         }
-        props = props.child(ch.child(text(p.clone()).font(k.ty.small_medium).color(k.c.text_base)));
+        props = props.child(editing_chip("priority", format!("Prioridade: {p}"), ch.child(text(p.clone()).font(k.ty.small_medium).color(k.c.text_base))));
+    } else if editable("priority") || open_here("priority") {
+        props = props.child(editing_chip("priority", "Sem prioridade".into(), chip(l, "priority-chip").child(text("Sem prioridade").font(k.ty.small).color(k.c.text_muted))));
     }
     if let Some(d) = d {
-        if let Some(sp) = &d.sprint {
-            props = props.child(fact("sprint-chip", "Sprint", sp.clone()));
+        // A change on its way shows in place of what was read.
+        let pending = |id: &str| s.pending_field(&c.key, id).map(|(text, _)| text.to_owned());
+        // The sprint as a field the person may change: the open one it's in. Its editor, open
+        // under the chip, keeps it even if a reading no longer offers sprints.
+        let is_sprint = |input: &jbb_core::capture::Input| matches!(input, jbb_core::capture::Input::Sprint(_));
+        let sprint_field = fields.and_then(|f| f.list.as_ref()?.as_ref().ok()?.iter().find(|x| is_sprint(&x.field.input)));
+        let sprint_id = sprint_field.map(|x| x.field.id.clone()).or_else(|| s.editing.as_ref().filter(|e| e.place == Place::Head && is_sprint(&e.field.input) && s.editor(&c.key, &e.field.id).is_some()).map(|e| e.field.id.clone()));
+        let sprint = match sprint_id.as_deref().and_then(pending) {
+            Some(text) => (!text.is_empty()).then_some(text),
+            None => sprint_field.map_or_else(|| d.sprint.clone(), |x| Some(x.text()).filter(|t| !t.is_empty())),
+        };
+        // Its editor's popover only while it can be edited (or is open).
+        let sprint_id = sprint_id.filter(|id| editable(id) || open_here(id));
+        if let Some(sp) = sprint.or_else(|| sprint_id.as_deref().filter(|id| open_here(id)).map(|_| "—".to_owned())) {
+            let chip = fact("sprint-chip", "Sprint", sp.clone());
+            props = props.child(match &sprint_id {
+                Some(id) => editing_chip(id, format!("Sprint: {sp}"), chip),
+                None => chip,
+            });
         }
-        if let Some(p) = d.points {
-            props = props.child(fact("points-chip", "Pontos", format_points(p)));
+        let points_id = fields.and_then(|f| f.points.clone());
+        let points = match points_id.as_deref().and_then(pending) {
+            Some(text) => (!text.is_empty()).then_some(text),
+            None => d.points.map(format_points),
+        };
+        let points = points.or_else(|| points_id.as_deref().filter(|id| open_here(id)).map(|_| "—".to_owned()));
+        if let Some(p) = points {
+            let chip = fact("points-chip", "Pontos", p.clone());
+            props = props.child(match &points_id {
+                Some(id) => editing_chip(id, format!("Pontos: {p}"), chip),
+                None => chip,
+            });
         }
-        if let Some(due) = &d.due {
-            props = props.child(fact("due-chip", "Prazo", due_label(due)));
+        let due = match pending("duedate") {
+            Some(text) => (!text.is_empty()).then_some(text),
+            None => d.due.as_deref().map(due_label),
+        };
+        if let Some(due) = due.or_else(|| open_here("duedate").then(|| "—".to_owned())) {
+            props = props.child(editing_chip("duedate", format!("Prazo: {due}"), fact("due-chip", "Prazo", due)));
         }
     }
-    for (i, label) in c.labels.iter().enumerate() {
-        props = props.child(row().key(format!("label-{i}")).h(26.0).px(9.0).center_y().radius(13.0).fill(l.tint(0.12)).child(text(label.clone()).font(k.ty.small_medium).color(l.accent)));
+    if !c.labels.is_empty() || open_here("labels") {
+        let labels = c.labels.iter().enumerate().map(|(i, label)| row().key(format!("label-{i}")).h(26.0).px(9.0).center_y().radius(13.0).fill(l.tint(0.12)).child(text(label.clone()).font(k.ty.small_medium).color(l.accent)));
+        let labels = row().key("labels").gap(6.0).flex_wrap().radius(13.0).children(labels);
+        props = props.child(editing_chip("labels", format!("Rótulos: {}", c.labels.join(", ")), labels));
     }
+    layer.append(&mut layer_edits);
     let reporter = c.reporter.as_ref().map_or_else(String::new, |u| format!("Criado por {} {} · ", u.name, crate::ui::list::ago(c.created())));
     let stamp = text(format!("{reporter}atualizado {}", crate::ui::list::ago(c.updated()))).font(k.ty.small).color(k.c.text_faint);
     let triage = triage_bar(s, c, l, layer);
@@ -276,6 +354,8 @@ fn head(s: &App, c: &Card, d: Option<&Detail>, l: &Look, layer: &mut Vec<El>) ->
             (&["O"], "Abrir no Jira"),
             (&["S"], "Mudar status"),
             (&["A"], "Mudar responsável"),
+            (&["F2"], "Editar título"),
+            (&["Shift", "E"], "Editar descrição"),
         ];
         if s.me.is_some() && !mine {
             shortcuts.push((&["I"], "Pegar para mim"));
@@ -509,11 +589,44 @@ fn reading(s: &App, d: &Detail, l: &Rc<Look>, layer: &mut Vec<El>) -> El {
     // read again for it; the header (the newest card) and the composer stay as they are.
     let stale = |e: El| e.opacity(if s.rereading(&d.card.key) { pending::STALE } else { 1.0 }).transition(Transition::opacity());
 
-    page = page.child(stale(col().key("description").w_full().pt(26.0).child(if d.description.trim().is_empty() {
-        text("Sem descrição.").font(k.ty.ui).color(k.c.text_faint)
-    } else {
-        markdown(&format!("desc-{}", c.key), &d.description, l)
-    })));
+    // Being edited, or a change of ours on its way: that, not the reading.
+    let description = match (edit::description(s, &c.key, l), s.pending_field(&c.key, DESCRIPTION)) {
+        (Some(editor), _) => editor,
+        (None, Some((text_now, sync))) => {
+            let shown = if text_now.trim().is_empty() { text("Sem descrição.").font(k.ty.ui).color(k.c.text_faint) } else { markdown(&format!("desc-saving-{}", c.key), text_now, l) };
+            match sync {
+                Some(st) => pending::pulsing(shown, st),
+                None => shown,
+            }
+        }
+        (None, None) => stale(if d.description.trim().is_empty() {
+            text("Sem descrição.").font(k.ty.ui).color(k.c.text_faint)
+        } else {
+            markdown(&format!("desc-{}", c.key), &d.description, l)
+        }),
+    };
+    let editing_description = s.editor(&c.key, DESCRIPTION).is_some();
+    let edit_description = (!editing_description).then(|| {
+        Button::new("Editar")
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .shortcut("shift+e")
+            .on_press_tx(|s: &mut App, tx: &mut Tx| s.edit(DESCRIPTION, Place::Head, tx))
+            .build(k)
+            .key("edit-description")
+    });
+    page = page.child(
+        col()
+            .key("description")
+            .w_full()
+            .pt(18.0)
+            .gap(4.0)
+            .child(row().w_full().center_y().child(text("Descrição").font(k.ty.small_medium).color(k.c.text_muted)).child(el().grow(1.0)).children(edit_description))
+            .child(description),
+    );
+    if let Some(fields) = edit::fields(s, c, l, layer) {
+        page = page.child(section(l, "sec-fields", "Campos", None)).child(fields);
+    }
 
     if !d.children.is_empty() || d.children_partial {
         // Each child as the window shows it now (a newer reading, a change of ours), if the window's
