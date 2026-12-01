@@ -156,6 +156,19 @@ struct Refusal {
     guessed: bool,
 }
 
+/// What a walk learnt on its way, whatever its end (see `Engine::advance`).
+#[derive(Default)]
+struct Walk {
+    /// The last status read from Jira, or that Jira accepted a move to.
+    seen: Option<Status>,
+    /// The card's id, once read.
+    issue: String,
+    /// The statuses it stood in, by id: it never goes back to one.
+    visited: HashSet<String>,
+    /// The move Jira refused for want of fields, and how.
+    refused: Option<(Transition, Refusal)>,
+}
+
 /// What to ask for before a transition Jira refused naming fields `bad`: each on its `screen`,
 /// else among the fields editing the card may set (`editable`; only there when `on_edit`: the
 /// card refused them), else one only Jira's own form fills. Required, whatever the field's settings
@@ -198,6 +211,15 @@ pub struct Fill {
     pub edit: serde_json::Map<String, serde_json::Value>,
 }
 
+/// A walk's step Jira refused for want of fields, taken again with them (see [`Cmd::Advance`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Resume {
+    pub transition: Transition,
+    pub fill: Fill,
+    /// The statuses the walk stood in before the refusal, by id: it never goes back to one.
+    pub visited: Vec<String>,
+}
+
 /// A field Jira asks for before taking a transition; `screen`: on the transition's own screen
 /// (else set on the card first, see [`Fill`]).
 #[derive(Clone, Debug, PartialEq)]
@@ -231,8 +253,9 @@ pub enum Cmd {
     /// Moves the card one transition at a time until it reaches column `column` of `board` (as
     /// the menu showed it), read afresh from Jira first: if it changed since, nothing moves.
     /// `from`: the status id the window showed when the person chose, and `issue` the issue the
-    /// key named then (either empty: unknown).
-    Advance { key: String, board: Box<Board>, column: String, from: String, issue: String },
+    /// key named then (either empty: unknown). With `resume`, the first step is the one Jira
+    /// refused for want of fields, taken with them, and the walk goes on from there.
+    Advance { key: String, board: Box<Board>, column: String, from: String, issue: String, resume: Option<Box<Resume>> },
     /// `issue`: the id it goes to (empty: whatever is under `key`).
     Comment { key: String, issue: String, body: String },
     Assign { key: String, issue: String, to: Option<User> },
@@ -371,8 +394,9 @@ pub enum Ev {
     /// Jira refused `transition` of card `key` for want of these fields; `was`: the card's issue
     /// and status the move started from, where taking it again starts from (empty: unknown, the
     /// form only offers Jira's). `saved`: fields set on the card before the refusal, by id. The
-    /// refusal's own `Changed` comes next.
-    Fields { key: String, was: Was, transition: Transition, fields: Vec<Needed>, saved: Vec<String> },
+    /// refusal's own `Changed` comes next. `visited`: refused at a walk's step, the statuses the
+    /// walk stood in, by id (see [`Resume`]); else empty.
+    Fields { key: String, was: Was, transition: Transition, fields: Vec<Needed>, saved: Vec<String>, visited: Vec<String> },
     CaptureKinds { project: String, kinds: Result<(String, Vec<capture::Kind>), String> },
     CaptureFields { project: String, kind: String, fields: Result<Vec<capture::Field>, String> },
     /// What came of draft `draft`'s creation; `project` where it was sent.
@@ -1105,14 +1129,14 @@ impl Engine {
     /// (the person picked it: its columns give the order) is read afresh; before each move the
     /// card is read, then read again right before the move, with the session checked, so a
     /// change by someone else stops the walk instead of being undone. Jira has no conditional
-    /// transition, so a change landing between that last read and the move can't be ruled out. Stops, saying the last status seen, when nothing available leads on,
-    /// when there's a choice between ways (the person's), or when the card isn't where the last
-    /// move put it. The number of moves.
-    /// `seen`: the last status read from Jira, or that Jira accepted a move to. `issue`: the card's
-/// id, once read.
+    /// transition, so a change landing between that last read and the move can't be ruled out.
+    /// Stops, saying the last status seen, when nothing available leads on, when there's a choice
+    /// between ways (the person's), or when the card isn't where the last move put it. The number
+    /// of moves. With `resume`, the first step is that one, with its values: those set on the
+    /// card first, then the board and the card checked again before the move. `walk` gathers
+    /// what it learnt on its way, whatever its end.
     #[expect(clippy::too_many_arguments, reason = "the fields of `Cmd::Advance`, borrowed")]
-    /// `refused`: the move Jira refused for want of fields, and their ids.
-    fn advance(&self, id: u64, client: &Client, key: &str, shown: &Board, column: &str, (from, was): (&str, &str), seen: &mut Option<Status>, issue: &mut String, refused: &mut Option<(Transition, Refusal)>) -> Result<usize, String> {
+    fn advance(&self, id: u64, client: &Client, key: &str, shown: &Board, column: &str, (from, was): (&str, &str), mut resume: Option<&Resume>, walk: &mut Walk) -> Result<usize, String> {
         let log = |what: &str, e: &dyn std::fmt::Display, last: &str| {
             eprintln!("jbb: avanço de {key}: {what}: {e}");
             format!("{key}: não deu para {what} no Jira (último status confirmado: {last})")
@@ -1138,7 +1162,6 @@ impl Engine {
         // The issue the key named when the person chose (else when first read): every read and
         // move goes to it by id, whatever key it has meanwhile.
         let mut at = if was.is_empty() { key.to_owned() } else { was.to_owned() };
-        let mut visited = HashSet::new();
         let mut expected: Option<Status> = None;
         let mut steps = 0;
         let mut last = String::from("não lido");
@@ -1167,8 +1190,8 @@ impl Engine {
             if !read_id.is_empty() {
                 at.clone_from(&read_id);
             }
-            *issue = read_id;
-            *seen = Some(status.clone());
+            walk.issue = read_id;
+            walk.seen = Some(status.clone());
             last.clone_from(&status.name); // `last` names what `seen` holds, always
             // Someone moved it since the person chose: the walk was planned from where it was.
             if std::mem::take(&mut first) && !from.is_empty() && status.id != from {
@@ -1189,47 +1212,73 @@ impl Engine {
             if current > target {
                 return Err(format!("{key} já passou de {column} (está em {})", status.name));
             }
-            visited.insert(status.id.clone());
+            walk.visited.insert(status.id.clone());
             if self.generation() != id {
                 return Err(ended(&last));
             }
             let available = client.transitions(&at).map_err(|e| log("ler as transições", &e, &last))?;
-            let t = match next_step(&board, current, target, &available, &visited) {
-                Step::Go(t) => t,
-                Step::Stuck => return Err(format!("{key} parou em {last}: nenhuma transição disponível leva a {column}")),
-                Step::Ambiguous(ts) => {
-                    let names: Vec<&str> = ts.iter().map(|t| t.to.name.as_str()).collect();
-                    return Err(format!("{key} parou em {last}: há mais de um caminho ({}); escolha o próximo no menu", names.join(", ")));
-                }
+            let (t, fill) = match resume.take() {
+                // The step Jira refused for want of fields, with them: the same move (to the same
+                // status: a workflow edited meanwhile may lead it elsewhere), still offered.
+                Some(r) => match available.iter().find(|t| t.id == r.transition.id && t.to.id == r.transition.to.id) {
+                    Some(t) => (t, Some(&r.fill)),
+                    None => return Err(format!("{key} parou em {last}: a mudança para {} não está mais disponível", r.transition.to.name)),
+                },
+                None => match next_step(&board, current, target, &available, &walk.visited) {
+                    Step::Go(t) => (t, None),
+                    Step::Stuck => return Err(format!("{key} parou em {last}: nenhuma transição disponível leva a {column}")),
+                    Step::Ambiguous(ts) => {
+                        let names: Vec<&str> = ts.iter().map(|t| t.to.name.as_str()).collect();
+                        return Err(format!("{key} parou em {last}: há mais de um caminho ({}); escolha o próximo no menu", names.join(", ")));
+                    }
+                },
             };
             {
                 let _moving = lock(&self.moving);
-                // A sign-out while waiting for it: no read held up for nothing.
-                if self.generation() != id {
-                    return Err(ended(&last));
-                }
-                same_board(&last)?;
-                let (now, _) = client.status_of(&at).map_err(|e| log("ler o status", &e, &last))?;
-                *seen = Some(now.clone());
-                last.clone_from(&now.name);
-                // Checked after that read, the last wait before the move: a sign-out during it
-                // stops here, and one after waits on `moving` until the move is done.
-                if self.generation() != id {
-                    return Err(ended(&last));
-                }
-                if now.id != status.id {
-                    return Err(match steps {
-                        0 => format!("{key} foi para {} enquanto eu decidia o próximo passo; parei sem mexer nele", now.name),
-                        n => format!("{key} foi para {} por outra mudança depois de {n} {} do avanço; parei antes do próximo", now.name, if n == 1 { "passo" } else { "passos" }),
-                    });
-                }
-                client.transition(&at, &t.id, &serde_json::Map::new()).map_err(|e| {
-                    if let jbb_core::Error::Fields { fields, guessed, .. } = &e {
-                        *refused = Some((t.clone(), Refusal { bad: fields.clone(), guessed: *guessed, ..Refusal::default() }));
+                // The board as chosen, and the card where this step starts, right before writing:
+                // a sign-out during the reads stops here, one after waits on `moving`.
+                let still = |walk: &mut Walk, last: &mut String| -> Result<(), String> {
+                    if self.generation() != id {
+                        return Err(ended(last));
                     }
-                    log(&format!("mover para {}", t.to.name), &e, &last)
+                    same_board(last)?;
+                    let (now, _) = client.status_of(&at).map_err(|e| log("ler o status", &e, last))?;
+                    walk.seen = Some(now.clone());
+                    last.clone_from(&now.name);
+                    if self.generation() != id {
+                        return Err(ended(last));
+                    }
+                    if now.id != status.id {
+                        return Err(match steps {
+                            0 => format!("{key} foi para {} enquanto eu decidia o próximo passo; parei sem mexer nele", now.name),
+                            n => format!("{key} foi para {} por outra mudança depois de {n} {} do avanço; parei antes do próximo", now.name, if n == 1 { "passo" } else { "passos" }),
+                        });
+                    }
+                    Ok(())
+                };
+                // Jira refused a write: for want of fields, asked for; the form's own step says
+                // Jira's reason, so what's wrong in it can be fixed there.
+                let refuse = |e: &jbb_core::Error, what: &str, refusal: Refusal, walk: &mut Walk, last: &str| {
+                    if let jbb_core::Error::Fields { fields, guessed, .. } = e {
+                        walk.refused = Some((t.clone(), Refusal { bad: fields.clone(), guessed: *guessed, ..refusal }));
+                    }
+                    let said = log(what, e, last);
+                    if fill.is_some() { e.to_string() } else { said }
+                };
+                still(walk, &mut last)?;
+                let mut saved = Vec::new();
+                if let Some(edit) = fill.map(|f| &f.edit).filter(|e| !e.is_empty()) {
+                    client.set_fields(&at, edit).map_err(|e| refuse(&e, &format!("gravar os campos de {}", t.to.name), Refusal { on_edit: true, ..Refusal::default() }, walk, &last))?;
+                    // Set on the card from here on, whatever fails next: said with it.
+                    saved = edit.keys().cloned().collect();
+                    still(walk, &mut last).map_err(|e| format!("{e} Os campos do formulário já foram gravados no card."))?;
+                }
+                let screen = fill.map(|f| f.screen.clone()).unwrap_or_default();
+                client.transition(&at, &t.id, &screen).map_err(|e| {
+                    let e = refuse(&e, &format!("mover para {}", t.to.name), Refusal { saved: saved.clone(), ..Refusal::default() }, walk, &last);
+                    if saved.is_empty() { e } else { format!("{e} Os campos do formulário já foram gravados no card.") }
                 })?;
-                *seen = Some(t.to.clone());
+                walk.seen = Some(t.to.clone());
                 // Jira took the move: that's where it is, whatever fails next.
                 last.clone_from(&t.to.name);
             }
@@ -1241,8 +1290,9 @@ impl Engine {
     /// Jira refused `transition` of card `key` (`issue`: its id or key) as `refusal` says: what
     /// to fill goes to the window ([`Ev::Fields`]), with where the move started (`was`, when
     /// whole; else read now). Whatever can't be read leaves the fields to Jira's own form.
+    /// `visited`: a walk's statuses so far (see [`Resume`]).
     #[expect(clippy::too_many_arguments, reason = "the refused move and where it started")]
-    fn ask_fields(&self, id: u64, client: &Client, key: &str, issue: &str, was: Option<Was>, transition: Transition, refusal: Refusal) {
+    fn ask_fields(&self, id: u64, client: &Client, key: &str, issue: &str, was: Option<Was>, transition: Transition, refusal: Refusal, visited: Vec<String>) {
         let read = || client.status_of(issue).ok().filter(|(_, id)| !id.is_empty()).map(|(status, issue)| Was { issue, status: status.id });
         let was = was.filter(|w| !w.issue.is_empty() && !w.status.is_empty()).or_else(read);
         let screen = was.as_ref().and_then(|_| client.transition_fields(issue, &transition.id).ok());
@@ -1251,7 +1301,7 @@ impl Engine {
         let fields = needed(screen.unwrap_or_default(), editable, &refusal.bad, refusal.on_edit, refusal.guessed);
         // Nowhere to start from: only Jira's form (the fields stay unsupported, sending refused).
         let fields = if was.is_some() { fields } else { fields.into_iter().map(|n| Needed { field: capture::Field { input: capture::Input::Unsupported, ..n.field }, ..n }).collect() };
-        self.emit_in(id, Ev::Fields { key: key.to_owned(), was: was.unwrap_or_default(), transition, fields, saved: refusal.saved });
+        self.emit_in(id, Ev::Fields { key: key.to_owned(), was: was.unwrap_or_default(), transition, fields, saved: refusal.saved, visited });
     }
 
     /// The boards of `project`, cached when the list is complete. A board found unusable meanwhile
@@ -1920,7 +1970,7 @@ impl Engine {
                         .map_err(|e| format!("{e} Os campos do formulário já foram gravados no card."))
                 });
                 if let Some(refusal) = refused {
-                    self.ask_fields(id, client, &key, target, was.as_deref().cloned(), (*transition).clone(), refusal);
+                    self.ask_fields(id, client, &key, target, was.as_deref().cloned(), (*transition).clone(), refusal, Vec::new());
                 }
                 self.emit_in(id, Ev::Changed { key: key.clone(), change: Change::Card, what: format!("{key} → {}", transition.to.name), result });
             }
@@ -2019,15 +2069,15 @@ impl Engine {
                 };
                 self.emit_in(id, Ev::BoardMembers { predicate, seq, picked, settled });
             }
-            Cmd::Advance { key, board, column, from, issue: was } => {
-                let mut seen = None;
-                let mut issue = String::new();
-                let mut refused = None;
-                let result = self.advance(id, client, &key, &board, &column, (&from, &was), &mut seen, &mut issue, &mut refused);
-                // Refused at a step: it started where the walk last read the card.
+            Cmd::Advance { key, board, column, from, issue: was, resume } => {
+                let mut walk = Walk { visited: resume.as_ref().map(|r| r.visited.iter().cloned().collect()).unwrap_or_default(), ..Walk::default() };
+                let result = self.advance(id, client, &key, &board, &column, (&from, &was), resume.as_deref(), &mut walk);
+                let Walk { seen, issue, visited, refused } = walk;
+                // Refused at a step: it started where the walk last read the card, and goes on
+                // from there with the fields (see `Resume`).
                 if let Some((t, refusal)) = refused {
                     let at = seen.as_ref().map(|s| Was { issue: issue.clone(), status: s.id.clone() });
-                    self.ask_fields(id, client, &key, if issue.is_empty() { &key } else { &issue }, at, t, refusal);
+                    self.ask_fields(id, client, &key, if issue.is_empty() { &key } else { &issue }, at, t, refusal, visited.into_iter().collect());
                 }
                 self.emit_in(id, Ev::Walked { key: key.clone(), status: seen, issue });
                 let what = match &result {
