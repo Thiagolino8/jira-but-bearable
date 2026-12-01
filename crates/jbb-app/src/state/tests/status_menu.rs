@@ -8,14 +8,15 @@ use crate::state::Menu;
 
 /// The status menu of the selected card, open with no transitions and the columns of boards
 /// `ids` (B<id>: its status, then "Concluído") shown. The card's key.
-fn menu_with_boards(rt: &mut Runtime<App>, ids: &[u64]) -> String {
+/// `statuses`: those the card's project's workflows use (empty: not known).
+fn menu_with_boards(rt: &mut Runtime<App>, ids: &[u64], statuses: Vec<Status>) -> String {
     typed(rt, "s");
     let key = rt.state.selected.clone().expect("a card selected");
     let (req, status) = (rt.state.status_req(&key).expect("asked"), shown(rt, &key).status.id);
     let col = |name: &str| Column { name: name.into(), statuses: vec![name.into()], max: None };
     let boards = ids.iter().map(|&id| Board { id, name: format!("B{id}"), columns: vec![col(&status), col("Concluído")], ..Default::default() }).collect();
     let epoch = rt.state.engine.boards_epoch();
-    rt.state.engine.emit(Ev::Columns { key: key.clone(), req, status, boards, epoch });
+    rt.state.engine.emit(Ev::Columns { key: key.clone(), req, status, boards, statuses, epoch });
     deliver(rt, Ev::Transitions { key: key.clone(), req, list: Ok(Vec::new()) });
     rt.state.frame_drawn(); // headless: no window draws, so as one would
     assert!(rt.state.boards.contains_key(&key) && rt.state.transitions.contains_key(&key));
@@ -25,7 +26,7 @@ fn menu_with_boards(rt: &mut Runtime<App>, ids: &[u64]) -> String {
 #[test]
 fn a_column_of_a_board_found_changed_refuses_when_chosen() {
     let mut rt = demo();
-    let key = menu_with_boards(&mut rt, &[1, 2]);
+    let key = menu_with_boards(&mut rt, &[1, 2], Vec::new());
     rt.state.engine.forget_board_now(1);
     deliver(&mut rt, Ev::Transitions { key: key.clone(), req: 0, list: Ok(Vec::new()) });
     assert_eq!(rt.state.menu, Some(Menu::Status), "nothing in the open menu moves under the keyboard");
@@ -35,17 +36,32 @@ fn a_column_of_a_board_found_changed_refuses_when_chosen() {
     assert!(!rt.state.advancing.contains(&key));
     assert_eq!(notice(&rt), said("O board B1 mudou no Jira. Abra o menu de status de novo para ver as colunas atuais.", true));
     // Another board's columns still stand.
-    let key = menu_with_boards(&mut rt, &[2]);
+    let key = menu_with_boards(&mut rt, &[2], Vec::new());
     let b2 = board(&rt, 2);
     rt.state.advance(&key, b2, "Concluído".into());
     assert!(rt.state.advancing.contains(&key));
 }
 
 #[test]
+fn a_column_of_no_status_the_project_uses_is_not_offered() {
+    let mut rt = demo();
+    menu_with_boards(&mut rt, &[1], Vec::new());
+    rt.frame(0.1);
+    assert!(rt.find("advance-1-1").is_some(), "offered while the project's statuses aren't known");
+    // "Concluído" deleted from Jira: only the card's own status is in its workflows.
+    let mut rt = demo();
+    let key = rt.state.selected.clone().expect("a card selected");
+    let status = shown(&rt, &key).status;
+    menu_with_boards(&mut rt, &[1], vec![status]);
+    rt.frame(0.1);
+    assert!(rt.find("advance-1-1").is_none());
+}
+
+#[test]
 fn a_status_menu_with_nothing_to_choose_asks_again_on_a_new_status() {
     // "Nenhuma transição disponível" and no column to reach.
     let mut rt = demo();
-    let key = menu_with_boards(&mut rt, &[]);
+    let key = menu_with_boards(&mut rt, &[], Vec::new());
     let req = rt.state.status_req(&key);
     moved_elsewhere(&mut rt, &key);
     assert_eq!(rt.state.menu, Some(Menu::Status));
@@ -69,7 +85,7 @@ fn a_status_menu_asks_again_when_its_transitions_came_with_the_new_status() {
 #[test]
 fn a_status_menu_with_columns_on_screen_closes_on_a_new_status() {
     let mut rt = demo();
-    let key = menu_with_boards(&mut rt, &[1]);
+    let key = menu_with_boards(&mut rt, &[1], Vec::new());
     moved_elsewhere(&mut rt, &key);
     assert_eq!(rt.state.menu, None, "closed rather than changed under the keyboard");
     assert_eq!(notice(&rt), said(&format!("{key} mudou de status. Abra o menu de novo para ver as opções atuais."), true));
@@ -140,7 +156,7 @@ fn a_status_menu_waits_while_a_status_of_ours_is_shown_on_top() {
 #[test]
 fn a_menu_trigger_does_nothing_while_keys_for_a_closed_menu_arrive() {
     let mut rt = demo();
-    let key = menu_with_boards(&mut rt, &[1]);
+    let key = menu_with_boards(&mut rt, &[1], Vec::new());
     deliver(&mut rt, changed(&key, Ok(())));
     assert_eq!(rt.state.menu, None);
     rt.state.open_menu(Menu::Filter);
@@ -153,7 +169,7 @@ fn a_menu_trigger_does_nothing_while_keys_for_a_closed_menu_arrive() {
 #[test]
 fn a_status_menu_reopened_during_a_change_closes_and_drops_the_keys_on_their_way() {
     let mut rt = demo();
-    let key = menu_with_boards(&mut rt, &[1]);
+    let key = menu_with_boards(&mut rt, &[1], Vec::new());
     rt.state.engine.emit(changed(&key, Ok(())));
     typed(&mut rt, "a");
     assert_eq!(rt.state.menu, None, "closed rather than emptied under the keyboard, and the \"a\" typed into it opened nothing");

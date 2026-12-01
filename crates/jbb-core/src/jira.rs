@@ -958,6 +958,19 @@ impl Client {
         Ok((status(&v["fields"]["status"]), s(&v["id"])))
     }
 
+    /// A client of the Jira at `base`: a fake one, see [`crate::test_support::FakeJira`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn for_tests(base: String) -> Self {
+        let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).timeout_global(Some(Duration::from_secs(5))).proxy(None).build().into();
+        Client { agent, base, auth: "Basic x".into(), live: None, meter: None, held: Default::default() }
+    }
+
+    /// [`Client::status_of`], and the key of the project the issue is in now.
+    pub fn place_of(&self, key: &str) -> Result<(Status, String, String)> {
+        let v = self.get(&format!("/rest/api/3/issue/{}", issue_or_id(key)?), &[("fields", "status,project")])?;
+        Ok((status(&v["fields"]["status"]), s(&v["id"]), s(&v["fields"]["project"]["key"])))
+    }
+
     /// Every status the issue types of project `project` use, each once, in Jira's order.
     pub fn project_statuses(&self, project: &str) -> Result<Vec<Status>> {
         let v = self.get(&format!("/rest/api/3/project/{}/statuses", project_key(project)?), &[])?;
@@ -1526,8 +1539,7 @@ mod tests {
     }
 
     fn client_of(base: String) -> Client {
-        let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).timeout_global(Some(Duration::from_secs(5))).proxy(None).build().into();
-        Client { agent, base, auth: "Basic x".into(), live: None, meter: None, held: Default::default() }
+        Client::for_tests(base)
     }
 
     fn with_budget(client: Client, allowed: impl IntoIterator<Item = bool>) -> Client {

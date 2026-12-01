@@ -375,8 +375,8 @@ pub enum Ev {
     Transitions { key: String, req: u64, list: Result<Vec<Transition>, String> },
     /// Empty: no board of the card's project shows it.
     /// `epoch`: [`Engine::boards_epoch`] when the boards were read; a board forgotten since may
-    /// be among them.
-    Columns { key: String, req: u64, status: String, boards: Vec<Board>, epoch: u64 },
+    /// be among them. `statuses`: those the project's workflows use (empty: not known).
+    Columns { key: String, req: u64, status: String, boards: Vec<Board>, statuses: Vec<Status>, epoch: u64 },
     /// A step of an [`Cmd::Advance`] landed; the walk goes on.
     Progress { text: String },
     /// An [`Cmd::Advance`] ended (its `Changed` comes next): the last status it read from Jira or
@@ -1055,10 +1055,14 @@ impl Engine {
             Cmd::Detail { key, need, .. } => Ev::Detail { key, detail: Err(error), cached: false, need, read: None },
             Cmd::StartT3Thread { .. } => Ev::T3Thread(Err(error)),
             Cmd::Transitions { key, req, .. } => Ev::Transitions { key, req, list: Err(error) },
-            Cmd::Columns { key, status, req, .. } => Ev::Columns { key, req, status, boards: Vec::new(), epoch: self.boards_epoch() },
+            Cmd::Columns { key, status, req, .. } => Ev::Columns { key, req, status, boards: Vec::new(), statuses: Vec::new(), epoch: self.boards_epoch() },
             Cmd::TakeIfFree { key, issue, .. } => Ev::Taken { key, issue, result: Err(error) },
             Cmd::BoardMembers { predicate, seq, .. } => Ev::BoardMembers { predicate, seq, picked: HashSet::new(), settled: HashSet::new() },
-            Cmd::Transition { key, .. } | Cmd::Advance { key, .. } | Cmd::Assign { key, .. } => Ev::Changed { key, change: Change::Card, what: String::new(), result: Err(error) },
+            Cmd::Advance { key, column, .. } => {
+                eprintln!("jbb: avanço de {key} até {column} parou: {error}");
+                Ev::Changed { key, change: Change::Card, what: String::new(), result: Err(error) }
+            }
+            Cmd::Transition { key, .. } | Cmd::Assign { key, .. } => Ev::Changed { key, change: Change::Card, what: String::new(), result: Err(error) },
             Cmd::Comment { key, .. } => Ev::Changed { key, change: Change::Comment(None), what: String::new(), result: Err(error) },
             Cmd::Remote { seq, .. } => Ev::Remote { seq, cards: Err(error) },
             Cmd::Jql { seq, .. } => Ev::Jql { seq, cards: Err(error) },
@@ -1162,6 +1166,33 @@ impl Engine {
         // The issue the key named when the person chose (else when first read): every read and
         // move goes to it by id, whatever key it has meanwhile.
         let mut at = if was.is_empty() { key.to_owned() } else { was.to_owned() };
+        // A column of no status the card's workflows use (deleted from Jira, or only another
+        // project's) never takes it: nothing moves toward it. Each read checks it's still in
+        // that project (moved, its workflow is another).
+        let (_, first_id, project) = client.place_of(&at).map_err(|e| log("ler o card", &e, "não lido"))?;
+        // By id from here on: the one chosen, if known; else the one the key names now.
+        if !is_issue_id(&first_id) || (!was.is_empty() && first_id != was) {
+            return Err(format!("{key}: o Jira não confirmou que é o card escolhido; nada foi movido"));
+        }
+        at = first_id;
+        let live = client.project_statuses(&project).map_err(|e| log("ler os status do projeto", &e, "não lido"))?;
+        if live.is_empty() {
+            return Err(format!("{key}: o Jira não disse quais status {project} usa; nada foi movido"));
+        }
+        if !board.columns[target].takes(&live) {
+            return Err(format!("{key}: nenhum status da coluna {column} existe no workflow de {project}; nada foi movido"));
+        }
+        // Read by id: another one in its place (or none said) isn't the card chosen.
+        let status_of = |at: &str, last: &str| -> Result<(Status, String), String> {
+            let (status, id, now) = client.place_of(at).map_err(|e| log("ler o status", &e, last))?;
+            if id != at {
+                return Err(format!("{key} não é mais o card que você escolheu; parei em {last}"));
+            }
+            if now != project {
+                return Err(format!("{key} foi para o projeto {now} durante o avanço; parei em {last}"));
+            }
+            Ok((status, id))
+        };
         let mut expected: Option<Status> = None;
         let mut steps = 0;
         let mut last = String::from("não lido");
@@ -1186,10 +1217,7 @@ impl Engine {
             if steps > 0 {
                 same_board(&last)?;
             }
-            let (status, read_id) = client.status_of(&at).map_err(|e| log("ler o status", &e, &last))?;
-            if !read_id.is_empty() {
-                at.clone_from(&read_id);
-            }
+            let (status, read_id) = status_of(&at, &last)?;
             walk.issue = read_id;
             walk.seen = Some(status.clone());
             last.clone_from(&status.name); // `last` names what `seen` holds, always
@@ -1242,7 +1270,7 @@ impl Engine {
                         return Err(ended(last));
                     }
                     same_board(last)?;
-                    let (now, _) = client.status_of(&at).map_err(|e| log("ler o status", &e, last))?;
+                    let (now, _) = status_of(&at, last)?;
                     walk.seen = Some(now.clone());
                     last.clone_from(&now.name);
                     if self.generation() != id {
@@ -1980,11 +2008,20 @@ impl Engine {
                 let cached = lock(&self.boards).get(&(id, project.clone())).filter(|(at, _)| at.elapsed() < FRESH).map(|(_, b)| b.clone());
                 let boards = match cached {
                     Some(b) => b,
-                    None => self.discover(client, id, project),
+                    None => self.discover(client, id, project.clone()),
                 };
                 // Boards that map where the card is; the person picks one by name.
-                let boards = boards.into_iter().filter(|b| b.column_of(&status).is_some()).collect();
-                self.emit_in(id, Ev::Columns { key, req, status, boards, epoch });
+                let boards: Vec<Board> = boards.into_iter().filter(|b| b.column_of(&status).is_some()).collect();
+                // What the project's workflows use: a column of none of it can't take the card.
+                let statuses = if boards.is_empty() {
+                    Vec::new()
+                } else {
+                    client.project_statuses(&project).unwrap_or_else(|e| {
+                        eprintln!("jbb: status de {project}: {e}");
+                        Vec::new()
+                    })
+                };
+                self.emit_in(id, Ev::Columns { key, req, status, boards, statuses, epoch });
             }
             Cmd::ProjectBoards { project } => {
                 let epoch = self.boards_epoch.load(Ordering::SeqCst);
@@ -2080,6 +2117,9 @@ impl Engine {
                     self.ask_fields(id, client, &key, if issue.is_empty() { &key } else { &issue }, at, t, refusal, visited.into_iter().collect());
                 }
                 self.emit_in(id, Ev::Walked { key: key.clone(), status: seen, issue });
+                if let Err(e) = &result {
+                    eprintln!("jbb: avanço de {key} até {column} parou: {e}");
+                }
                 let what = match &result {
                     Ok(0) => format!("{key} já está em {column}"),
                     Ok(n) => format!("{key} → {column} ({n} {})", if *n == 1 { "passo" } else { "passos" }),
@@ -2311,6 +2351,77 @@ mod tests {
             ("resolution".into(), true, true, Input::Text),
             ("team".into(), false, false, Input::Unsupported),
         ]);
+    }
+
+    /// Issue `id` of project `project` in status `status`, as Jira answers it.
+    fn issue_json(id: &str, status: &str, project: &str) -> (u16, serde_json::Value) {
+        (200, serde_json::json!({ "id": id, "fields": { "status": { "id": status, "name": format!("S{status}"), "statusCategory": { "key": "new" } }, "project": { "key": project } } }))
+    }
+
+    /// A walk of ACC-1 (issue `was`; empty: the one the key names) from status 1 to `column` of
+    /// board 7 ("A" holds status 1, "B" 2, "Morta" 99), against a Jira whose project ACC uses the
+    /// statuses `live` answers, ACC-1 is `by_key` and issue 1001 `by_id`, in turn. The walk's end
+    /// and the requests.
+    fn walked(was: &str, column: &str, live: (u16, serde_json::Value), by_key: Vec<(u16, serde_json::Value)>, by_id: Vec<(u16, serde_json::Value)>) -> (Result<usize, String>, Vec<(String, String)>) {
+        use serde_json::json;
+        let to_b = json!({ "transitions": [{ "id": "11", "name": "ir", "to": { "id": "2", "name": "S2", "statusCategory": { "key": "indeterminate" } } }] });
+        let config = json!({ "name": "ACC", "filter": { "id": "10" }, "columnConfig": { "columns": [
+            { "name": "A", "statuses": [{ "id": "1" }] }, { "name": "B", "statuses": [{ "id": "2" }] }, { "name": "Morta", "statuses": [{ "id": "99" }] },
+        ] } });
+        let (client, jira) = jbb_core::test_support::FakeJira::start(vec![
+            ("GET", "/rest/agile/1.0/board/7/configuration".to_owned(), vec![(200, config)]),
+            ("GET", "/rest/api/3/project/ACC/statuses".to_owned(), vec![live]),
+            ("GET", "/rest/api/3/issue/1001/transitions".to_owned(), vec![(200, to_b)]),
+            ("POST", "/rest/api/3/issue/1001/transitions".to_owned(), vec![(204, serde_json::Value::Null)]),
+            ("GET", "/rest/api/3/issue/ACC-1?".to_owned(), by_key),
+            ("GET", "/rest/api/3/issue/1001?".to_owned(), by_id),
+        ]);
+        let shown = client.board(7).expect("the board");
+        let e = Engine::idle();
+        e.begin_session(Config::default(), true);
+        let result = e.advance(e.generation(), &client, "ACC-1", &shown, column, ("1", was), None, &mut Walk::default());
+        (result, jira.requests())
+    }
+
+    #[test]
+    fn a_walk_goes_only_to_a_column_the_card_s_workflows_use_and_only_with_that_card() {
+        use serde_json::json;
+        let used = |ids: &[&str]| (200, json!([{ "statuses": ids.iter().map(|id| json!({ "id": id, "name": id, "statusCategory": { "key": "new" } })).collect::<Vec<_>>() }]));
+        let at = |status: &str| issue_json("1001", status, "ACC");
+        let wrote = |requests: &[(String, String)]| requests.iter().any(|(m, _)| m != "GET");
+        let (result, requests) = walked("1001", "B", used(&["1", "2"]), Vec::new(), vec![at("1"), at("1"), at("1"), at("2")]);
+        assert_eq!(result, Ok(1), "{requests:?}");
+        assert!(wrote(&requests));
+        // Its status deleted from Jira, the project's workflows not read, or read empty: nothing
+        // is written.
+        for live in [used(&["1", "2"]), (500, serde_json::Value::Null), used(&[])] {
+            let (result, requests) = walked("1001", "Morta", live, Vec::new(), vec![at("1")]);
+            assert!(result.is_err());
+            assert!(!wrote(&requests), "{requests:?}");
+        }
+        // Moved to another project on the way: it stops before the move.
+        let (result, requests) = walked("1001", "B", used(&["1", "2"]), Vec::new(), vec![at("1"), at("1"), issue_json("1001", "1", "OPS")]);
+        assert!(result.as_ref().is_err_and(|e| e.contains("projeto OPS")), "{result:?}");
+        assert!(!wrote(&requests), "{requests:?}");
+        // From the key alone: the issue it named first, by id, even once the key names another.
+        let (result, requests) = walked("", "B", used(&["1", "2"]), vec![at("1"), issue_json("2002", "1", "ACC")], vec![at("1"), at("1"), at("2")]);
+        assert_eq!(result, Ok(1), "{requests:?}");
+        assert_eq!(requests.iter().filter(|(_, p)| p.starts_with("/rest/api/3/issue/ACC-1")).count(), 1, "{requests:?}");
+        // Jira not saying which issue (or a key for it), another one by that id, or another one
+        // right before the move: nothing is written.
+        let (first, later) = ("não confirmou que é o card escolhido", "não é mais o card que você escolheu");
+        for (was, by_key, by_id, why) in [
+            ("", vec![issue_json("", "1", "ACC")], vec![at("1")], first),
+            ("", vec![issue_json("ACC-1", "1", "ACC")], vec![at("1")], first),
+            ("", vec![at("1")], vec![issue_json("2002", "1", "ACC")], later),
+            ("1001", Vec::new(), vec![issue_json("2002", "1", "ACC")], first),
+            ("1001", Vec::new(), vec![at("1"), at("1"), issue_json("", "1", "ACC")], later),
+            ("1001", Vec::new(), vec![at("1"), at("1"), issue_json("2002", "1", "ACC")], later),
+        ] {
+            let (result, requests) = walked(was, "B", used(&["1", "2"]), by_key, by_id);
+            assert!(result.as_ref().is_err_and(|e| e.contains(why)), "{was:?}: {result:?}");
+            assert!(!wrote(&requests), "{requests:?}");
+        }
     }
 
     #[test]
