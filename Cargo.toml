@@ -4,7 +4,7 @@ members = ["crates/jbb-core", "crates/jbb-app", "crates/jbb-mcp"]
 
 [workspace.package]
 edition = "2024"
-version = "0.8.4"
+version = "0.8.5"
 license = "MIT"
 
 [workspace.dependencies]
