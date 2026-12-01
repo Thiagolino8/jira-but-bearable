@@ -1,7 +1,8 @@
-//! What floats above the panes: the palette (find anything), the shortcut sheet and the toast.
+//! What floats above the panes: the palette (find anything), the shortcut sheet, the deletion
+//! dialog and the toast.
 
 use rune::{El, Key, KeyEvent, ScrollSpec, Tx, col, el, icon, row, text};
-use rune_kit::{Keybind, Loader, ScrollBar, TextInput};
+use rune_kit::{Button, ButtonVariant, ControlSize, Keybind, Loader, ScrollBar, TextInput};
 
 use super::pending;
 
@@ -246,7 +247,9 @@ const SHORTCUTS: &[(&[&str], &str)] = &[
     (&["shift", "y"], "Copiar link"),
     (&["b"], "Copiar a branch sugerida"),
     (&["o"], "Abrir no Jira"),
-    (&["a"], "Mudar responsável"),
+    (&["a"], "Mudar responsável (buscar pessoa)"),
+    (&["F2"], "Editar título"),
+    (&["shift", "e"], "Editar descrição"),
     (&["x"], "Marcar o card e ir ao próximo"),
     (&["shift", "x"], "Marcar ou desmarcar todos"),
     (&[COMMAND, "clique"], "Marcar o card"),
@@ -305,6 +308,40 @@ pub fn help(s: &App, l: &Look, layer: &mut Vec<El>) {
         .on_close(|s: &mut App| s.help = false)
         // Side by side where there's room, one under the other (scrolling) where there isn't.
         .child(col().key("help-scroll").w_full().shrink().min_h(0.0).scroll(rune::ScrollSpec { stick_bottom: false }).child(row().key("help-rows").w_full().px(20.0).pb(18.0).gap(40.0).flex_wrap().child(rows("all", SHORTCUTS)).child(board)))
+        .build(k, layer);
+}
+
+/// Confirms a card's deletion: what goes with it, and that it can't be undone.
+pub fn delete(s: &App, l: &Look, layer: &mut Vec<El>) {
+    let Some(d) = s.deleting.as_ref() else { return };
+    let k = &l.k;
+    let mut body = col().key("delete-body").w_full().px(20.0).pb(18.0).gap(12.0);
+    let subtasks = s.delete_subtasks();
+    if !subtasks.is_empty() {
+        let what = if subtasks.len() == 1 { "a subtarefa" } else { "as subtarefas" };
+        body = body.child(text(format!("O Jira só exclui o card sem subtarefas. Exclua antes {what} {}.", subtasks.join(", "))).font(k.ty.ui).color(k.c.text_base).wrap().w_full());
+    }
+    if let Some(p) = &d.problem {
+        body = body.child(text(p.clone()).font(k.ty.ui).color(k.c.danger.fg).wrap().w_full().key("delete-problem"));
+    }
+    let cancel = Button::new("Cancelar").variant(ButtonVariant::Ghost).control_size(ControlSize::Regular).disabled(d.sent).on_press(|s: &mut App| s.cancel_delete()).build(k).key("delete-cancel");
+    let go = Button::new(if d.sent { "Excluindo…" } else { "Excluir" })
+        .variant(ButtonVariant::Danger)
+        .control_size(ControlSize::Regular)
+        .disabled(d.sent)
+        .on_press(|s: &mut App| s.confirm_delete())
+        .build(k)
+        .key("delete-confirm");
+    body = body.child(row().w_full().gap(8.0).child(el().grow(1.0)).child(cancel).child(go));
+    rune_kit::Dialog::new("delete", format!("Excluir {}?", d.key))
+        .description(format!("“{}” sai do Jira para todos. Não dá para desfazer.", d.summary))
+        .open(true)
+        .fit()
+        .width(480.0)
+        .close_label("Cancelar")
+        .close_disabled(d.sent)
+        .on_close(|s: &mut App| s.cancel_delete())
+        .child(body)
         .build(k, layer);
 }
 

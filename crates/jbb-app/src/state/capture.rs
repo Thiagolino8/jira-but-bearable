@@ -278,7 +278,7 @@ impl App {
         let Some(c) = self.capture.as_mut().filter(|c| c.fields.as_ref().is_some_and(|(a, _)| *a == at)) else { return };
         for f in fields.iter().flatten() {
             match f.input {
-                Input::Text | Input::LongText | Input::Parent | Input::Date => {
+                Input::Text | Input::LongText | Input::Parent | Input::Date | Input::DateTime | Input::Number | Input::Labels => {
                     c.texts.entry(f.id.clone()).or_insert_with(|| TextEdit::new(""));
                 }
                 _ => {}

@@ -71,6 +71,7 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         tx.wake_at(at); // refresh the open card's development data
     }
     s.capture_tick(tx);
+    s.edit_tick(tx);
     s.recheck_status_menu();
     // Said with any toast announced in this frame (Rune keeps one announcement per frame).
     let notice = s.take_unconfirmed_notice();
@@ -117,6 +118,17 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         if let Some(e) = d.problem.clone() {
             tx.announce(e, rune::LiveRegion::Assertive);
         }
+    } else if let Some(e) = s.editing.as_mut().filter(|e| !e.sent && (!e.said || e.heard.is_some())) {
+        // Why the editor's change didn't go, or that Escape again drops it; else the choice a
+        // search put under the keys.
+        if !e.said {
+            e.said = true;
+            if let Some(why) = e.problem.clone() {
+                tx.announce(why, rune::LiveRegion::Assertive);
+            }
+        } else if let Some(heard) = e.heard.take() {
+            tx.announce(heard, rune::LiveRegion::Polite);
+        }
     } else if let Some(c) = s.capture.as_mut().filter(|c| c.open && !c.said) {
         // The form's problem, once nothing else is said this frame (the last one said wins); one
         // that came with the form closed is said when it opens again.
@@ -133,7 +145,7 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
 pub const KEYS_DROPPED_FOR: f64 = 0.25;
 
 /// Where letters are text, not shortcuts (the sign-in form returns before any shortcut).
-const TEXT_FIELDS: [&str; 2] = ["palette-input", "composer"];
+const TEXT_FIELDS: [&str; 3] = ["palette-input", "composer", crate::ui::EDIT_INPUT];
 
 const SHORTCUT_HOLD_SECONDS: f64 = 1.0;
 
@@ -270,6 +282,17 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return true;
     }
+    // A deletion being confirmed: Escape keeps the card; the dialog's buttons take the rest, no
+    // shortcut acts behind it.
+    if s.deleting.is_some() {
+        if ev.key == Key::Escape {
+            if !tx.key_repeat() {
+                s.cancel_delete();
+            }
+            return true;
+        }
+        return false;
+    }
     if ev.key == Key::Escape {
         // A select of the form open: just it closes.
         if let Some(c) = s.capture.as_mut().filter(|c| c.open) {
@@ -279,6 +302,14 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
         if s.menu.take().is_some() || std::mem::take(&mut s.help) {
+            return true;
+        }
+        // An editor whose field lost the focus closes too (long text that changed asks first).
+        // Held, it doesn't count again: dropping takes two presses.
+        if s.editing.as_ref().is_some_and(|e| !e.sent) {
+            if !tx.key_repeat() {
+                s.escape_edit(tx);
+            }
             return true;
         }
         // A theme being made closes first, then the screen.
@@ -333,6 +364,11 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.on_board() && !s.board_covered.get() && on_board_key(s, ev, tx) {
         return true;
     }
+    // F2 renames, as files are.
+    if ev.key == Key::Function(2) && s.selected.is_some() {
+        s.edit(state::TITLE, state::Place::Head, tx);
+        return true;
+    }
     let text = match &ev.key {
         Key::Down => "j",
         Key::Up => "k",
@@ -362,7 +398,8 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         "Y" if s.bulk_on() => s.bulk_copy(true, tx),
         "o" if s.bulk_on() => s.bulk_open(tx),
         "s" => s.open_menu(Menu::Status),
-        "a" if s.selected.is_some() => s.menu = Some(Menu::Assignee),
+        "a" if s.selected.is_some() => s.edit(state::ASSIGNEE, state::Place::Head, tx),
+        "E" if s.selected.is_some() => s.edit(state::DESCRIPTION, state::Place::Head, tx),
         "f" => s.menu = Some(Menu::Filter),
         "v" => s.toggle_board(tx),
         // A write: only a fresh press (a key held as a menu closed repeats into here).
@@ -432,7 +469,8 @@ fn on_board_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         "w" => s.cycle_lanes(),
         "d" => s.toggle_compact(),
         "s" => s.board_menu(Menu::Status),
-        "a" if s.selected.is_some() => s.board_menu(Menu::Assignee),
+        "a" if s.selected.is_some() => s.edit(state::ASSIGNEE, state::Place::Head, tx),
+        "E" if s.selected.is_some() => s.edit(state::DESCRIPTION, state::Place::Head, tx),
         "c" if s.selected.is_some() => {
             s.board_detail = true;
             s.composer.focused = true;

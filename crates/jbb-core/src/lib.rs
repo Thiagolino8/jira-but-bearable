@@ -6,6 +6,7 @@ pub mod board;
 pub mod capture;
 pub mod config;
 pub mod corrections;
+pub mod edit;
 pub mod github;
 pub mod inbox;
 pub mod ipc;

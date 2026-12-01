@@ -275,7 +275,7 @@ impl App {
         if !cached {
             self.lists.entry(VIEW.into()).or_default().loading = false;
         }
-        let d = match data {
+        let mut d = match data {
             Ok(d) => d,
             Err(e) => {
                 if self.in_inbox() {
@@ -285,6 +285,7 @@ impl App {
                 return;
             }
         };
+        d.rows.retain(|r| !self.is_deleted(&r.card));
         let cards: Vec<Card> = d.rows.iter().map(|r| r.card.clone()).collect();
         let _ = self.take_newer(Ok(cards), if cached { Source::Cache } else { Source::Jira });
         let now = (self.clock)();
@@ -306,6 +307,16 @@ impl App {
     /// list: the cards of each band in order.
     pub(super) fn inbox_recompute(&mut self) {
         self.inbox_rescore(true);
+    }
+
+    /// Takes the issues deleted here out of the inbox.
+    pub(super) fn inbox_forget(&mut self) {
+        let had = self.inbox.rows.len();
+        let rows = std::mem::take(&mut self.inbox.rows);
+        self.inbox.rows = rows.into_iter().filter(|r| !self.is_deleted(&r.card)).collect();
+        if self.inbox.rows.len() != had {
+            self.inbox_rescore(false);
+        }
     }
 
     /// [`App::inbox_recompute`]; `keep_selected` false: the selected row goes where it belongs at

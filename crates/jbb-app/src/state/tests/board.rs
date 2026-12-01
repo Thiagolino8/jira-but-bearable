@@ -47,7 +47,7 @@ fn the_board_picker_loads_a_board_outside_the_list_project() {
     rt.pointer_up(x, y);
     rt.frame(TICK);
     assert!(rt.state.engine.waits(|c| matches!(c, engine::Cmd::BoardCatalog)));
-    rt.state.engine.emit(Ev::BoardCatalog(Ok(vec![jbb_core::board::BoardSummary { id: outside.id, name: outside.name.clone() }])));
+    rt.state.engine.emit(Ev::BoardCatalog(Ok(vec![jbb_core::board::BoardSummary { id: outside.id, name: outside.name.clone(), kind: String::new() }])));
     rt.frame(TICK);
 
     let (x, y) = rt.find("board-pick-42").expect("the board from the site catalog");

@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 use crate::board::{Board, BoardSummary, Column};
 use crate::inbox::{Gathered, StatusChange};
 use crate::model::{Attachment, Card, Category, Comment, Detail, Filter, IssueType, Link, ParentRef, Side, Status, Transition, User, looks_like_key};
-use crate::{Config, adf, capture, time};
+use crate::{Config, adf, capture, edit, time};
 
 mod development;
 pub use development::{DevelopmentItem, DevelopmentItems, DevelopmentKind, DevelopmentSummary};
@@ -1059,7 +1059,7 @@ impl Client {
         }
         let v = self.get("/rest/agile/1.0/board", &query)?;
         let page = v["values"].as_array().map_or(&[][..], Vec::as_slice);
-        let boards = page.iter().filter_map(|b| Some(BoardSummary { id: b["id"].as_u64()?, name: s(&b["name"]) })).collect();
+        let boards = page.iter().filter_map(|b| Some(BoardSummary { id: b["id"].as_u64()?, name: s(&b["name"]), kind: s(&b["type"]) })).collect();
         let next = start + page.len() as u64;
         let (next, trusted) = match (v["isLast"].as_bool(), v["total"].as_u64()) {
             (Some(true), _) => (None, true),
@@ -1164,10 +1164,112 @@ impl Client {
         self.send("PUT", &format!("/rest/api/3/issue/{}", issue_or_id(key)?), &json!({ "fields": fields })).map(drop)
     }
 
+    /// The issue id of card `key` and the fields the person may change in it, with what they hold
+    /// (see [`edit::editables`]), and whether the sprints to choose from couldn't be read.
+    pub fn editables(&self, key: &str, ids: &FieldIds) -> Result<(String, Vec<edit::Editable>, bool)> {
+        let v = self.get(&format!("/rest/api/3/issue/{}", issue_or_id(key)?), &[("expand", "editmeta"), ("fields", edit::READ)])?;
+        let id = v["id"].as_str().ok_or_else(|| Error::Parse("card sem id".into()))?.to_owned();
+        let sprint = ids.sprint.as_deref().is_some_and(|f| v["editmeta"]["fields"].get(f).is_some());
+        let project = s(&v["fields"]["project"]["key"]);
+        // Out of reach (the boards' API down, say): the rest of the form still comes, the sprint
+        // only Jira edits until read again.
+        let sprints = (sprint && !project.is_empty()).then(|| self.open_sprints(&project));
+        let missed = sprints.as_ref().is_some_and(Result::is_err);
+        let sprints = sprints.and_then(Result::ok);
+        Ok((id, edit::editables(&v, ids, sprints.as_deref()), missed))
+    }
+
+    /// The active and future sprints `(id, name)` of `project`'s boards, to put a card in one.
+    /// Kanban boards are skipped, and a team-managed one Jira says doesn't support sprints. Any
+    /// other failure, or boards or sprints not all listed, is an error: the list would look whole.
+    fn open_sprints(&self, project: &str) -> Result<Vec<(String, String)>> {
+        let (boards, complete) = self.board_summaries(Some(project), &|| true)?;
+        if !complete {
+            return Err(Error::Parse("A lista de boards veio incompleta.".into()));
+        }
+        let mut out: Vec<(String, String)> = Vec::new();
+        for b in boards.iter().filter(|b| b.kind != "kanban") {
+            let (board, simple) = (b.id, b.kind == "simple");
+            let mut start = 0u64;
+            loop {
+                let at = start.to_string();
+                let query = [("state", "active,future"), ("startAt", at.as_str()), ("maxResults", "50")];
+                let v = match self.get(&format!("/rest/agile/1.0/board/{board}/sprint"), &query) {
+                    Ok(v) => v,
+                    Err(Error::Http(400, message)) if simple && start == 0 && message.to_lowercase().contains("not support sprints") => break,
+                    Err(e) => return Err(e),
+                };
+                let page = v["values"].as_array().map_or(&[][..], Vec::as_slice);
+                if page.is_empty() && v["isLast"].as_bool() == Some(false) {
+                    return Err(Error::Parse("A lista de sprints veio incompleta.".into()));
+                }
+                for x in page {
+                    let Some(id) = x["id"].as_u64().map(|n| n.to_string()).filter(|id| !out.iter().any(|(o, _)| o == id)) else { continue };
+                    out.push((id, s(&x["name"])));
+                }
+                start += page.len() as u64;
+                if page.is_empty() || v["isLast"].as_bool() != Some(false) {
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Sets `field` of card `key` (its key or issue id) to `to`, only if it still holds `then`
+    /// (see [`edit::unchanged`]): someone's change since is never written over. Long text holding
+    /// what Markdown can't carry back is never replaced.
+    pub fn set_field(&self, key: &str, field: &capture::Field, then: &Value, to: &Value) -> Result<()> {
+        let issue = issue_or_id(key)?;
+        let now = self.get(&format!("/rest/api/3/issue/{issue}"), &[("fields", &field.id)])?;
+        // Not in the answer: whether it changed can't be told (an explicit null is empty).
+        let now = now["fields"].get(&field.id).ok_or_else(|| Error::Invalid(format!("Não deu para conferir {} no Jira antes de salvar; tente de novo.", field.name)))?;
+        if !edit::unchanged(now, then) {
+            return Err(Error::Invalid(format!("{} mudou no Jira enquanto você editava; confira o valor novo e edite de novo.", field.name)));
+        }
+        if field.input == capture::Input::LongText
+            && let Some(kind) = adf::lossy(now)
+        {
+            return Err(Error::Invalid(format!("{} tem conteúdo que o Markdown não preserva ({kind}); edite no Jira.", field.name)));
+        }
+        match field.id.as_str() {
+            // Its own endpoint: assigning takes the assign permission, not the edit one.
+            "assignee" => self.assign(issue, to["accountId"].as_str()),
+            // Taking the parent away is an operation, not a value (Jira's edit API).
+            "parent" if to.is_null() => self.send("PUT", &format!("/rest/api/3/issue/{issue}"), &json!({ "update": { "parent": [{ "set": { "none": true } }] } })).map(drop),
+            _ => {
+                let mut fields = Map::new();
+                fields.insert(field.id.clone(), to.clone());
+                self.set_fields(issue, &fields)
+            }
+        }
+    }
+
+    /// People matching `query`: those who can be assigned card `key` when `assignable`, else
+    /// anyone with an account (apps and bots left out).
+    pub fn people(&self, key: &str, query: &str, assignable: bool) -> Result<Vec<User>> {
+        if assignable {
+            return self.assignable(key, query);
+        }
+        let v = self.get("/rest/api/3/user/search", &[("query", query), ("maxResults", "20")])?;
+        Ok(v.as_array().into_iter().flatten().filter(|u| u["accountType"].as_str().is_none_or(|t| t == "atlassian")).filter_map(user).collect())
+    }
+
     /// `key`: the issue's key or id.
     pub fn add_comment(&self, key: &str, markdown: &str) -> Result<Comment> {
         let v = self.send("POST", &format!("/rest/api/3/issue/{}/comment", issue_or_id(key)?), &json!({ "body": adf::from_markdown(markdown) }))?;
         Ok(comment(&v))
+    }
+
+    /// Deletes issue `id` (its id, not a key another issue could take) for good, never its
+    /// subtasks: Jira refuses one that has any (they go first, each on its own).
+    pub fn delete_issue(&self, id: &str) -> Result<()> {
+        if !crate::model::is_issue_id(id) {
+            return Err(Error::Invalid(format!("“{id}” não é o id de um card.")));
+        }
+        self.live()?;
+        let req = self.agent.delete(format!("{}/rest/api/3/issue/{id}", self.base)).query("deleteSubtasks", "false").header("Authorization", &self.auth).header("Accept", "application/json");
+        self.answer(req.call()).map(drop)
     }
 
     /// `None` unassigns.
@@ -1526,12 +1628,34 @@ mod tests {
     }
 
     #[test]
+    fn open_sprints_skip_boards_without_them_and_fail_on_any_other_refusal() {
+        let boards = json_response(json!({ "isLast": true, "values": [{ "id": 1, "type": "kanban" }, { "id": 2, "type": "simple" }, { "id": 3, "type": "scrum" }] }));
+        let unsupported = response("400 Bad Request", "Content-Type: application/json\r\n", r#"{"errorMessages":["The board does not support sprints"]}"#);
+        let refused = response("400 Bad Request", "Content-Type: application/json\r\n", "{}");
+        let (client, server) = Server::start([boards.clone(), unsupported.clone(), json_response(json!({ "isLast": true, "values": [{ "id": 8, "name": "S8" }] }))]);
+        assert_eq!(client.open_sprints("PAG").unwrap(), [("8".to_owned(), "S8".to_owned())]);
+        assert_eq!(server.finish().len(), 3, "the kanban board isn't asked");
+        let (client, _server) = Server::start([boards.clone(), refused.clone()]);
+        assert!(client.open_sprints("PAG").is_err(), "any other 400 isn't 'no sprints'");
+        let (client, _server) = Server::start([boards, json_response(json!({ "isLast": true, "values": [] })), unsupported]);
+        assert!(client.open_sprints("PAG").is_err(), "a scrum board has sprints");
+    }
+
+    #[test]
+    fn a_card_is_deleted_by_id_alone_never_with_its_subtasks() {
+        let (client, server) = Server::start([response("204 No Content", "", "")]);
+        client.delete_issue("10").unwrap();
+        assert!(client.delete_issue("A-1").is_err(), "a key could name another issue by now");
+        assert_eq!(server.finish(), [request("DELETE", "/rest/api/3/issue/10?deleteSubtasks=false", Value::Null)]);
+    }
+
+    #[test]
     fn board_catalog_reads_every_page_without_a_project_or_config_requests() {
         let (client, server) = Server::start([
             json_response(json!({ "isLast": false, "values": [{ "id": 7, "name": "Zulu" }] })),
             json_response(json!({ "isLast": true, "values": [{ "id": 9, "name": "Alpha" }, { "id": 7, "name": "Zulu" }] })),
         ]);
-        assert_eq!(client.board_catalog(&|| true).unwrap(), [BoardSummary { id: 9, name: "Alpha".into() }, BoardSummary { id: 7, name: "Zulu".into() }]);
+        assert_eq!(client.board_catalog(&|| true).unwrap(), [BoardSummary { id: 9, name: "Alpha".into(), kind: String::new() }, BoardSummary { id: 7, name: "Zulu".into(), kind: String::new() }]);
         assert_eq!(server.finish(), [
             request("GET", "/rest/agile/1.0/board?startAt=0&maxResults=50", Value::Null),
             request("GET", "/rest/agile/1.0/board?startAt=1&maxResults=50", Value::Null),

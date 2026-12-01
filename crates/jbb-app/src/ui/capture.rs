@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use jbb_core::capture::{self, Field, Input};
 use rune::{El, KeyEvent, TextEdit, Tx, col, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, ScrollBar, Select, SelectAppearance, Loader, TextArea, TextInput};
+use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Dialog, ScrollBar, Select, SelectAppearance, Loader, TextArea, TextInput};
 
 use crate::state::{App, Capture};
 use crate::theme::Look;
@@ -252,10 +252,12 @@ pub(super) fn input(form: &Shown, slots: Slots, f: &Field, l: &Look, layer: &mut
     let k = &l.k;
     let key = format!("{}-{}", slots.prefix, f.id);
     let input = match &f.input {
-        Input::Text | Input::Date | Input::Number | Input::Parent => {
+        Input::Text | Input::Date | Input::DateTime | Input::Number | Input::Parent | Input::Labels => {
             let placeholder = match f.input {
                 Input::Date => "AAAA-MM-DD",
+                Input::DateTime => "AAAA-MM-DD HH:MM",
                 Input::Parent => "ABC-123",
+                Input::Labels => "rótulos separados por espaço",
                 _ => "",
             };
             text_input(form, slots, f, placeholder).build(k).key(key).required(f.needed())
@@ -277,7 +279,7 @@ pub(super) fn input(form: &Shown, slots: Slots, f: &Field, l: &Look, layer: &mut
                 .key(key)
                 .required(f.needed())
         }
-        Input::Choice(options) => {
+        Input::Choice(options) | Input::Cascade(options) | Input::Sprint(options) => {
             let names: Vec<&str> = (!f.needed()).then_some(NONE).into_iter().chain(options.iter().map(|(_, n)| n.as_str())).collect();
             let current = form.picks.get(&f.id).and_then(|v| options.iter().find(|(id, _)| id == v)).map(|(_, n)| n.as_str());
             let (id, options) = (f.id.clone(), options.clone());
@@ -287,7 +289,7 @@ pub(super) fn input(form: &Shown, slots: Slots, f: &Field, l: &Look, layer: &mut
             })
         }
         // Jira's default when it has one; nobody only when Jira takes nobody (see `capture::values_of`).
-        Input::User => {
+        Input::User | Input::Users => {
             let names: Vec<&str> = [(f.default, slots.default), (true, ME), (!f.required, NOBODY)].into_iter().filter_map(|(on, n)| on.then_some(n)).collect();
             let current = match form.picks.get(&f.id).map(String::as_str).unwrap_or_default() {
                 capture::ME => Some(ME),
@@ -305,6 +307,30 @@ pub(super) fn input(form: &Shown, slots: Slots, f: &Field, l: &Look, layer: &mut
                 };
                 (slots.picks)(s).insert(id.clone(), v.to_owned());
             })
+        }
+        // Each option on or off; the picks hold their ids, joined by commas.
+        Input::Multi(options) => {
+            let picked: Vec<&str> = form.picks.get(&f.id).map(String::as_str).unwrap_or_default().split(',').filter(|v| !v.is_empty()).collect();
+            let boxes = options.iter().map(|(value, name)| {
+                let (id, value, el_key) = (f.id.clone(), value.clone(), format!("{key}-{value}"));
+                Checkbox::new(picked.contains(&value.as_str()))
+                    .label(name.clone())
+                    .disabled(form.disabled)
+                    .on_toggle(move |s: &mut App| {
+                        let picks = (slots.picks)(s).entry(id.clone()).or_default();
+                        let mut on: Vec<String> = picks.split(',').filter(|v| !v.is_empty()).map(str::to_owned).collect();
+                        match on.iter().position(|v| *v == value) {
+                            Some(i) => {
+                                on.remove(i);
+                            }
+                            None => on.push(value.clone()),
+                        }
+                        *picks = on.join(",");
+                    })
+                    .build(k)
+                    .key(el_key)
+            });
+            col().w_full().gap(4.0).role("group").label(f.name.clone()).children(boxes)
         }
         // Only a required one shows, and it blocks the form (see `capture::blocker`).
         Input::Unsupported => rune::el(),

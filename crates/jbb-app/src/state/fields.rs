@@ -84,7 +84,7 @@ impl FieldsForm {
     /// An editor for each field that takes text; typing goes to the first at once.
     fn typing_ready(&mut self) {
         for n in &self.fields {
-            if matches!(n.field.input, Input::Text | Input::LongText | Input::Parent | Input::Date | Input::Number) {
+            if matches!(n.field.input, Input::Text | Input::LongText | Input::Parent | Input::Date | Input::DateTime | Input::Number | Input::Labels) {
                 self.texts.entry(n.field.id.clone()).or_insert_with(|| TextEdit::new(""));
             }
         }

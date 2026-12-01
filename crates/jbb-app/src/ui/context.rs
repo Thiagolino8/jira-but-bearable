@@ -5,7 +5,7 @@ use jbb_core::inbox::TriageState;
 use rune::{Cx, El, Tx};
 use rune_kit::{Menu, MenuItem};
 
-use crate::state::{App, Menu as Open, Target, ViewKind};
+use crate::state::{ASSIGNEE, App, DESCRIPTION, Menu as Open, Place, TITLE, Target, ViewKind};
 use crate::theme::Look;
 
 /// An item that closes the menu, then does `f` (which may open another menu in its place).
@@ -77,7 +77,9 @@ fn card(s: &App, key: &str, id: &str, mut menu: Menu) -> Menu {
     let open = move |s: &mut App, m: Open| if board { s.board_menu(m) } else { s.open_menu(m) };
     menu = menu
         .item(card_act(&hold, "status", "Mudar status…", move |s, _| open(s, Open::Status)).shortcut("S"))
-        .item(card_act(&hold, "assignee", "Mudar responsável…", move |s, _| open(s, Open::Assignee)).shortcut("A"));
+        .item(card_act(&hold, "assignee", "Mudar responsável…", |s, tx| s.edit(ASSIGNEE, Place::Head, tx)).shortcut("A"))
+        .item(card_act(&hold, "edit-title", "Editar título", |s, tx| s.edit(TITLE, Place::Head, tx)).shortcut("F2"))
+        .item(card_act(&hold, "edit-description", "Editar descrição", |s, tx| s.edit(DESCRIPTION, Place::Head, tx)).shortcut("Shift E"));
     let mine = s.card(key).and_then(|c| c.assignee.as_ref()).zip(s.me.as_ref()).is_some_and(|(a, me)| a.account_id == me.account_id);
     if s.me.is_some() && !mine {
         menu = menu.item(card_act(&hold, "take", "Pegar para mim", |s, _| s.take_it()).shortcut("I"));
@@ -122,10 +124,11 @@ fn card(s: &App, key: &str, id: &str, mut menu: Menu) -> Menu {
         .item(card_act(&hold, "copy-branch", "Copiar branch", |s, tx| s.copy_branch(tx)).shortcut("B"))
         .item(card_act(&hold, "web", "Abrir no Jira", |s, tx| s.open_in_browser(tx)).shortcut("O"));
     if s.cfg.is_some() {
-        let (key, id) = hold;
+        let (key, id) = hold.clone();
         menu = menu.item(act("t3", "Abrir no T3 Code", move |s, _| s.open_in_t3(&key, &id)).disabled(s.t3_launching));
     }
-    menu
+    let k = key.to_owned();
+    menu.separator().item(card_act(&hold, "delete", "Excluir card…", move |s, _| s.ask_delete(&k)))
 }
 
 /// One of the marked cards: the actions that take them all, as the list's bar has them.

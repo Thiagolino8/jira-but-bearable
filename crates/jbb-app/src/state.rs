@@ -21,6 +21,8 @@ mod appearance;
 mod board;
 mod bulk;
 mod capture;
+mod delete;
+mod edit;
 mod fields;
 mod inbox;
 #[cfg(test)]
@@ -29,6 +31,8 @@ pub use appearance::{Draft, Role, ThemesScreen};
 pub use board::{BOARD_PAD, BoardCatalog, Dragging, Move, MoveChoice};
 pub use bulk::{Bulk, cards};
 pub use capture::Capture;
+pub use delete::Deleting;
+pub use edit::{ASSIGNEE, DESCRIPTION, Editables, Editing, Place, TITLE, typed};
 pub use fields::{FieldsForm, on_move};
 pub use inbox::{Inbox, VIEW as INBOX};
 
@@ -275,6 +279,9 @@ pub enum Source {
 enum Field {
     Status(Status),
     Assignee(Option<User>),
+    /// Any other field, by id (see `state::edit`): the value sent, and what it shows. The row
+    /// shows it too where it has the field (title, priority, labels).
+    Other { id: String, to: serde_json::Value, text: String },
 }
 
 impl Field {
@@ -282,6 +289,15 @@ impl Field {
         match self {
             Field::Status(s) => c.status = s.clone(),
             Field::Assignee(u) => c.assignee = u.clone(),
+            Field::Other { id, to, text } => match id.as_str() {
+                "summary" => c.summary.clone_from(text),
+                "priority" => {
+                    c.priority = (!text.is_empty()).then(|| text.clone());
+                    c.priority_id = to["id"].as_str().unwrap_or_default().to_owned();
+                }
+                "labels" => c.labels = to.as_array().into_iter().flatten().filter_map(|l| l.as_str().map(str::to_owned)).collect(),
+                _ => {}
+            },
         }
     }
 }
@@ -313,6 +329,15 @@ impl Pending {
         c
     }
 
+    /// What the topmost change of field `id` in this chain shows (see `Field::Other`).
+    fn text_of(&self, id: &str) -> Option<&str> {
+        match &self.field {
+            Field::Other { id: other, text, .. } if other == id => Some(text),
+            Field::Assignee(to) if id == ASSIGNEE => Some(to.as_ref().map_or("", |u| u.name.as_str())),
+            _ => self.prior.as_ref().and_then(|p| p.text_of(id)),
+        }
+    }
+
     /// This chain without its status changes.
     fn without_status(mut self: Box<Self>) -> Option<Box<Self>> {
         let prior = self.prior.take().and_then(|p| p.without_status());
@@ -338,7 +363,7 @@ impl Pending {
     /// `checking`: whether a refetch able to settle the change numbered so is on its way (one
     /// Jira took confirms with it; with none, nothing shows it's on its way: the next refresh
     /// reads it).
-    fn sync(&self, sets: fn(&Field) -> bool, checking: &dyn Fn(u64) -> bool) -> Option<Sync> {
+    fn sync(&self, sets: &dyn Fn(&Field) -> bool, checking: &dyn Fn(u64) -> bool) -> Option<Sync> {
         if !sets(&self.field) {
             self.prior.as_ref().and_then(|p| p.sync(sets, checking))
         } else if !self.confirmed {
@@ -522,6 +547,21 @@ pub struct App {
     development_req: u64,
     /// The quick capture's draft, kept while the form is closed.
     pub capture: Option<Capture>,
+    /// The editor open on a field of a card (see `edit`).
+    pub editing: Option<Editing>,
+    /// The dialog confirming a card's deletion (see `delete`).
+    pub deleting: Option<Deleting>,
+    /// Issues deleted here, by id, with the keys the window knew them by: a reading from before
+    /// that answers late doesn't bring them back (see `is_deleted`).
+    deleted: HashMap<String, Vec<String>>,
+    /// The card's empty fields show too.
+    pub empty_fields: bool,
+    /// The fields the open card lets the person change, by key.
+    pub editables: HashMap<String, Editables>,
+    editables_seq: u64,
+    people_seq: u64,
+    /// The card open, and since when: its fields are read once it has stayed a moment.
+    edit_rest: Option<(String, f64)>,
     /// The fields Jira asked for to take a transition, being filled.
     pub fields_form: Option<FieldsForm>,
     /// Other cards' forms, shown once that one closes.
@@ -765,6 +805,14 @@ impl App {
             development_asked: HashSet::new(),
             development_req: 0,
             capture: None,
+            editing: None,
+            deleting: None,
+            deleted: HashMap::new(),
+            empty_fields: false,
+            editables: HashMap::new(),
+            editables_seq: 0,
+            people_seq: 0,
+            edit_rest: None,
             fields_form: None,
             fields_waiting: VecDeque::new(),
             held_capture: None,
@@ -1487,13 +1535,13 @@ impl App {
         let status = if self.advancing.contains(key) || self.move_reading(key) {
             Some(Sync::Saving)
         } else {
-            pending.and_then(|p| p.sync(|f| matches!(f, Field::Status(_)), &checking)).or_else(|| self.walk_unsettled.get(key).filter(|id| checking(**id)).map(|_| Sync::Confirming))
+            pending.and_then(|p| p.sync(&|f| matches!(f, Field::Status(_)), &checking)).or_else(|| self.walk_unsettled.get(key).filter(|id| checking(**id)).map(|_| Sync::Confirming))
         };
         // One taken once a move lands isn't on its way until then.
         let assignee = if self.taking.contains(key) {
             Some(Sync::Saving)
         } else {
-            pending.and_then(|p| p.sync(|f| matches!(f, Field::Assignee(_)), &checking))
+            pending.and_then(|p| p.sync(&|f| matches!(f, Field::Assignee(_)), &checking))
         };
         CardSync { status, assignee }
     }
@@ -2254,7 +2302,13 @@ impl App {
 
     pub fn act(&mut self, a: Action, tx: &mut Tx) {
         match a {
-            Action::Refresh => self.refresh(),
+            Action::Refresh => {
+                self.refresh();
+                // The open card's fields too (sprints that couldn't be read, say).
+                if let Some(key) = self.selected.clone() {
+                    self.editables_stale(&key);
+                }
+            }
             Action::UseSystemTheme => self.set_invert(false),
             Action::InvertSystemTheme => self.set_invert(true),
             Action::Themes => self.open_themes(),
@@ -2633,7 +2687,9 @@ impl App {
     /// Settles a list's answer: the cards to show, and those every other place must now show.
     fn settle_all(&mut self, cards: Result<Vec<Card>, String>, from: Source) -> (Result<Vec<Card>, String>, Vec<usize>) {
         let mut fresh = Vec::new();
-        let cards = cards.map(|cards| {
+        let cards = cards.map(|mut cards| {
+            // Read before they were deleted here, answered after.
+            cards.retain(|c| !self.is_deleted(c));
             let stable = self.stable_keys(&cards);
             cards
                 .into_iter()
@@ -2686,6 +2742,12 @@ impl App {
     /// Forgets everything that belonged to the signed-in account.
     fn reset_account(&mut self) {
         self.bulk = Bulk::default();
+        // An editor and the fields read belong to the account's cards.
+        self.editing = None;
+        self.deleting = None; // the issue's id is another site's, or another account's
+        self.deleted.clear();
+        self.editables.clear();
+        self.edit_rest = None;
         self.me = None;
         self.booted = false;
         self.lists.clear();
@@ -3036,7 +3098,14 @@ impl App {
                     self.detail_answered(&key, need);
                 }
                 match detail {
-                    Ok(d) => {
+                    // Read before it was deleted here, answered after.
+                    Ok(d) if self.is_deleted(&d.card) => {}
+                    Ok(mut d) => {
+                        // A copy from before a child of it was deleted here: Jira's word on its
+                        // children (a reading from Jira has them by id already).
+                        if self.forget_children(&mut d) && cached {
+                            self.send_detail(key.clone(), d.card.id.clone(), Need::Refetch(0));
+                        }
                         let selected = self.selected.as_ref() == Some(&key);
                         let first = selected && !self.details.contains_key(&key);
                         // Answers arrive out of order (cache, prefetch, a click); older ones are dropped.
@@ -3228,6 +3297,7 @@ impl App {
                 // order. The rest is what the disk has now, in its order, in place of what an
                 // earlier reading put here (a later one may have found more).
                 let mut read = Vec::new();
+                let cards: Vec<Card> = cards.into_iter().filter(|c| !self.is_deleted(c)).collect();
                 for c in cards {
                     let (c, advanced) = self.settle(c, None, Source::Cache, false);
                     if advanced {
@@ -3262,6 +3332,9 @@ impl App {
                 self.warn_lost(text, false);
             }
             Ev::FiltersLoaded { account, saved } => self.filters_loaded(account, saved),
+            Ev::Editables { key, req, result, points, missed } => self.on_editables(&key, req, result, points, missed),
+            Ev::People { seq, result } => self.on_people(seq, result),
+            Ev::Deleted { key, issue, result } => self.on_deleted(&key, &issue, result),
             Ev::Changed { key, change, what, result } => {
                 // A walk ("Avançar até") made no change shown here: its result leaves alone any
                 // earlier one still pending, which the refetch below settles.
@@ -3347,16 +3420,19 @@ impl App {
                         (Err(_), Some(_)) => {
                             // Didn't happen: back to the confirmed change it was made on top of, if one
                             // is still settling; else the card as Jira has it (as it was, or newer).
+                            // A key read meanwhile as another issue shows that one, none of ours on it.
                             if let Some(p) = self.pending.remove(&key) {
-                                match p.prior {
-                                    Some(mut prior) => {
+                                let other = self.known.get(&key).filter(|k| !k.same_issue(&p.before)).cloned();
+                                match (other, p.prior) {
+                                    (Some(k), _) => self.put_card(&k),
+                                    (None, Some(mut prior)) => {
                                         if let Some(k) = self.known.get(&key) {
                                             prior.shown = prior.over(k);
                                         }
                                         self.put_card(&prior.shown);
                                         self.pending.insert(key.clone(), *prior);
                                     }
-                                    None => {
+                                    (None, None) => {
                                         let c = self.known.get(&key).filter(|k| k.updated_ms >= p.before.updated_ms).cloned().unwrap_or(p.before);
                                         self.put_card(&c);
                                     }
@@ -3369,8 +3445,17 @@ impl App {
                 // A change sent with others (see `bulk`): one toast for all, the list read again
                 // once the last answers.
                 let batch = if change == Change::Card && !walked { self.batch_answered(&key, &result) } else { None };
-                // A refusal for want of fields shows in their form instead.
+                // An edit's issue is read again by its id, as it went.
+                if change == Change::Card && !walked && by_id.is_none() {
+                    by_id = self.edit_issue(&key);
+                }
+                // A refusal for want of fields shows in their form instead; an edit's, in its
+                // editor. Its fields, changed, are read again.
                 let in_form = change == Change::Card && self.fields_answered(&key, result.as_ref().err().map(String::as_str), result.is_ok() || walk_id.is_some());
+                let in_form = (change == Change::Card && !walked && self.edit_answered(&key, &result)) || in_form;
+                if change == Change::Card && result.is_ok() {
+                    self.editables_stale(&key);
+                }
                 match (batch, result) {
                     (Some(_), _) => {}
                     (None, Err(_)) if in_form => {}
@@ -3400,7 +3485,8 @@ impl App {
                     self.refresh();
                 }
             }
-            Ev::Local { seq, cards } => {
+            Ev::Local { seq, mut cards } => {
+                cards.retain(|c| !self.is_deleted(c));
                 // The cache may hold newer versions than the window (another window wrote them).
                 let _ = self.take_newer(Ok(cards.clone()), Source::Cache);
                 let Some(p) = self.palette.as_mut().filter(|p| p.seq == seq) else { return };
