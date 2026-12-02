@@ -271,7 +271,7 @@ pub struct Choice {
 
 /// The values `d` takes in `cards`, most common first, plus any chosen value no card has now (so
 /// it can still be unchecked). Labels that would read the same get told apart.
-pub fn choices(cards: &[Card], d: Dim, f: &Filters) -> Vec<Choice> {
+pub fn choices<'a>(cards: impl IntoIterator<Item = &'a Card>, d: Dim, f: &Filters) -> Vec<Choice> {
     let chosen = f.0.get(&d);
     let mut by: BTreeMap<Key<&str>, Choice> = BTreeMap::new();
     let mut add = |key, label: Option<&str>, c: &Card| {

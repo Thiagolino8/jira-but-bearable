@@ -357,6 +357,8 @@ fn build_row(s: &App, i: usize, l: &Look) -> El {
             let me = s.me.as_ref().map(|u| u.account_id.as_str());
             let (why, tall) = reasons(s, card);
             let sync = s.card_sync(&card.key);
+            let displayed = s.display_card(card);
+            let card = displayed.as_ref();
             memo(&card.key, (card, selected, marked, l.stamp, me, &why, tall, sync), || card_row(card, selected, marked, me, &why, tall, sync, l))
         }
         None => el(),

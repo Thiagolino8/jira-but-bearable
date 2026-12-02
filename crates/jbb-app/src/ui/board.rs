@@ -47,7 +47,7 @@ pub fn pane(s: &App, l: &Look, cx: &Cx<App>, layer: &mut Vec<El>) -> El {
         let [gx, gy] = s.drag_grab.get().unwrap_or([g.at[0] - g.dx - x, g.at[1] - g.dy - y]);
         s.drag_grab.set(Some([gx, gy]));
         layer.push(
-            face(c, true, s.card_sync(&c.key), s.kanban.compact, false, l)
+            face(&s.display_card(c), true, s.card_sync(&c.key), s.kanban.compact, false, l)
                 .key("board-carried")
                 .absolute(g.at[0] - gx, g.at[1] - gy)
                 .w(w)
@@ -523,8 +523,8 @@ fn card_el(s: &App, c: &Card, col_id: &str, unsure: bool, l: &Look) -> El {
     let compact = s.kanban.compact;
     match s.dragging.as_ref().filter(|g| g.key == c.key) {
         // Where it was picked up from, faded: the card itself goes with the pointer (see `pane`).
-        Some(g) if g.lifted => card(c, col_id, selected, sync, compact, false, l).opacity(0.35).cursor(rune::Cursor::Grabbing),
-        _ => memo(format!("bcard-{}", c.key), (c, col_id, selected, sync, compact, unsure, l.stamp), || card(c, col_id, selected, sync, compact, unsure, l)),
+        Some(g) if g.lifted => card(s, c, col_id, selected, sync, false, l).opacity(0.35).cursor(rune::Cursor::Grabbing),
+        _ => memo(format!("bcard-{}", c.key), (c, s.display_status(c), col_id, selected, sync, compact, unsure, l.stamp), || card(s, c, col_id, selected, sync, unsure, l)),
     }
 }
 
@@ -574,14 +574,15 @@ fn face(c: &Card, selected: bool, sync: CardSync, compact: bool, unsure: bool, l
 }
 
 /// A card on the board.
-fn card(c: &Card, col_id: &str, selected: bool, sync: CardSync, compact: bool, unsure: bool, l: &Look) -> El {
+fn card(s: &App, c: &Card, col_id: &str, selected: bool, sync: CardSync, unsure: bool, l: &Look) -> El {
     let k = &l.k;
     let key = c.key.clone();
     let drag_key = c.key.clone();
     let target = Target::Card { key: c.key.clone(), id: c.id.clone() };
     let held = (c.id.clone(), c.status.id.clone());
     let from = col_id.to_owned();
-    face(c, selected, sync, compact, unsure, l)
+    let displayed = s.display_card(c);
+    face(&displayed, selected, sync, s.kanban.compact, unsure, l)
         .key(format!("bcard-{}", c.key))
         .matched(format!("bcard-{}", c.key))
         .hover_fill(k.c.hover)
@@ -592,8 +593,8 @@ fn card(c: &Card, col_id: &str, selected: bool, sync: CardSync, compact: bool, u
         .role("option")
         .checked(selected)
         .label(match pending::sync_said(sync) {
-            Some(sync) => format!("{} {}, {}, {sync}", c.key, c.summary, c.status.name),
-            None => format!("{} {}, {}", c.key, c.summary, c.status.name),
+            Some(sync) => format!("{} {}, {}, {sync}", c.key, c.summary, displayed.status.name),
+            None => format!("{} {}, {}", c.key, c.summary, displayed.status.name),
         })
         .transition(Transition::offset(0.0, 8.0).combined(Transition::opacity()))
         .on_press_tx(move |s: &mut App, tx| s.open_board_detail(&key, tx))

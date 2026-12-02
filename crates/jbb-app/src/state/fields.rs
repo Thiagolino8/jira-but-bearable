@@ -2,11 +2,12 @@
 //! them, and the transition taken again with them. One form shows at a time; refusals of other
 //! cards (a bulk move) wait their turn.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use jbb_core::board::Board;
 use jbb_core::capture::{self, Field, Input};
-use jbb_core::model::{Card, Transition};
+use jbb_core::model::{Card, Status, Transition};
 use rune::TextEdit;
 
 use super::App;
@@ -50,6 +51,14 @@ pub struct FieldsForm {
 }
 
 impl FieldsForm {
+    /// The form can still move this issue from the status Jira refused.
+    pub(super) fn previews(&self, card: &Card) -> bool {
+        self.key == card.key && !self.was.status.is_empty()
+            && (card.id.is_empty() || self.was.issue == card.id)
+            && (self.was.status == card.status.id || (self.walk.is_some() && (self.sent || self.refusal_due)))
+            && self.blocker().is_none() && self.shown().next().is_some()
+    }
+
     pub fn fields(&self) -> impl Iterator<Item = &Field> {
         self.fields.iter().map(|n| &n.field)
     }
@@ -97,6 +106,21 @@ impl FieldsForm {
 }
 
 impl App {
+    /// A direct move keeps its destination on screen while its form is open or waiting.
+    /// Commands and reconciliation still use the card as Jira last reported it.
+    pub fn display_status<'a>(&'a self, card: &'a Card) -> &'a Status {
+        self.fields_form.iter().chain(&self.fields_waiting).find(|f| f.walk.is_none() && f.previews(card)).map_or(&card.status, |f| &f.transition.to)
+    }
+
+    pub fn display_card<'a>(&self, card: &'a Card) -> Cow<'a, Card> {
+        let status = self.display_status(card);
+        if status == &card.status {
+            Cow::Borrowed(card)
+        } else {
+            Cow::Owned(Card { status: status.clone(), ..card.clone() })
+        }
+    }
+
     pub fn fields_open(&self) -> bool {
         self.fields_form.as_ref().is_some_and(|f| !f.sent)
     }
@@ -110,6 +134,8 @@ impl App {
     /// A form shows (again): over any menu opened meanwhile, which closes, and one still waiting
     /// to reopen doesn't.
     fn fields_shown(&mut self) {
+        self.filter_choices[crate::filters::Dim::Status as usize].take();
+        self.rebuild_filtered_rows();
         if self.fields_open() {
             self.menu = None;
             self.reopen_menu = false;
