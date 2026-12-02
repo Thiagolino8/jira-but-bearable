@@ -198,12 +198,14 @@ fn item_row(s: &App, item: &PaletteItem, i: usize, selected: bool, l: &Look) -> 
             .child(lead(icon(&theme::FUNNEL, 15.0).color(l.accent)))
             .child(text("Rodar JQL").font(k.ty.ui).color(k.c.text_muted))
             .child(text(jql.clone()).font(l.mono(12.0)).color(k.c.text_strong).truncate().shrink().min_w(0.0)),
-        PaletteItem::Card(c) | PaletteItem::Previous(c) => base
-            .child(lead(theme::status_mark(l, c.status.category, 14.0)))
-            .child(text(c.key.clone()).font(l.mono(11.5)).color(k.c.text_muted).w(84.0).truncate())
-            .child(text(c.summary.clone()).font(k.ty.ui).color(k.c.text_base).truncate().shrink().min_w(0.0).grow(1.0))
-            .child(text(c.status.name.clone()).font(k.ty.small).color(l.category(c.status.category)).truncate().max_w(120.0))
-            .children(c.assignee.as_ref().map(|u| theme::avatar(l, &u.account_id, &u.name, 18.0))),
+        PaletteItem::Card(c) | PaletteItem::Previous(c) => {
+            let status = s.display_status(c);
+            base.child(lead(theme::status_mark(l, status.category, 14.0)))
+                .child(text(c.key.clone()).font(l.mono(11.5)).color(k.c.text_muted).w(84.0).truncate())
+                .child(text(c.summary.clone()).font(k.ty.ui).color(k.c.text_base).truncate().shrink().min_w(0.0).grow(1.0))
+                .child(text(status.name.clone()).font(k.ty.small).color(l.category(status.category)).truncate().max_w(120.0))
+                .children(c.assignee.as_ref().map(|u| theme::avatar(l, &u.account_id, &u.name, 18.0)))
+        }
         PaletteItem::View(id) => {
             let v = s.view(id);
             base.child(lead(icon(&theme::INBOX, 15.0).color(k.c.icon_muted)))

@@ -284,7 +284,7 @@ fn status_id(s: &Status) -> &str {
 }
 
 /// `cards[i]` for each `i` of `shown` (the list's rows, filtered and in order), in columns and lanes.
-pub fn layout(cards: &[Card], shown: &[usize], input: &Input<'_>) -> Layout {
+pub fn layout<'a>(cards: &'a [Card], shown: &[usize], input: &Input<'_>, status: impl Fn(&'a Card) -> &'a Status) -> Layout {
     let mut hidden = 0;
     let visible: Vec<usize> = shown
         .iter()
@@ -292,19 +292,20 @@ pub fn layout(cards: &[Card], shown: &[usize], input: &Input<'_>) -> Layout {
         .filter(|&i| cards.get(i).is_some())
         .filter(|&i| {
             let c = &cards[i];
-            let old = c.status.category == Category::Done && input.done_since.is_some_and(|t| c.updated() < t) && !input.moving.contains_key(&c.key);
+            let old = status(c).category == Category::Done && input.done_since.is_some_and(|t| c.updated() < t) && !input.moving.contains_key(&c.key);
             hidden += usize::from(old);
             !old
         })
         .collect();
     let board = input.board.filter(|_| input.prefs.columns == Columns::Board);
+    let visible_statuses = visible.iter().map(|&i| status(&cards[i]));
     let mut cols = match (input.prefs.columns, board) {
         (Columns::Category, _) => [Category::ToDo, Category::InProgress, Category::Done].into_iter().map(category_col).collect(),
-        (_, Some(b)) => board_cols(b, cards, &visible),
-        _ => status_cols(cards, &visible, input.board, input.statuses),
+        (_, Some(b)) => board_cols(b, visible_statuses),
+        _ => status_cols(visible_statuses, input.board, input.statuses),
     };
     // Where each card goes: a move on its way first, then its status (on the board's project).
-    let place = |c: &Card, cols: &[Col]| -> Option<usize> {
+    let place = |c: &'a Card, cols: &[Col]| -> Option<usize> {
         if let Some(to) = input.moving.get(&c.key)
             && let Some(i) = cols.iter().position(|x| x.id == *to)
         {
@@ -316,7 +317,7 @@ pub fn layout(cards: &[Card], shown: &[usize], input: &Input<'_>) -> Layout {
                 return None;
             }
         }
-        cols.iter().position(|x| x.holds(&c.status))
+        cols.iter().position(|x| x.holds(status(c)))
     };
     let places: Vec<Option<usize>> = visible.iter().map(|&i| place(&cards[i], &cols)).collect();
     let off = cols.len();
@@ -332,7 +333,7 @@ pub fn layout(cards: &[Card], shown: &[usize], input: &Input<'_>) -> Layout {
 }
 
 /// The board's columns that map a status (the others can never hold a card).
-fn board_cols(b: &Board, cards: &[Card], visible: &[usize]) -> Vec<Col> {
+fn board_cols<'a>(b: &Board, statuses: impl Iterator<Item = &'a Status> + Clone) -> Vec<Col> {
     let mapped: Vec<_> = b.columns.iter().filter(|c| !c.statuses.is_empty()).collect();
     let last = mapped.len().saturating_sub(1);
     mapped
@@ -340,11 +341,16 @@ fn board_cols(b: &Board, cards: &[Card], visible: &[usize]) -> Vec<Col> {
         .enumerate()
         .map(|(n, c)| {
             // The category of a card in it, else a guess from where it sits.
-            let seen = visible.iter().map(|&i| &cards[i].status).find(|s| c.statuses.iter().any(|id| id == status_id(s))).map(|s| s.category);
+            let seen = statuses.clone().find(|s| c.statuses.iter().any(|id| id == status_id(s))).map(|s| s.category);
             let guess = if n == 0 { Category::ToDo } else if n == last { Category::Done } else { Category::InProgress };
-            Col { id: format!("b{}-{}", b.id, c.name), title: c.name.clone(), category: seen.unwrap_or(guess), statuses: c.statuses.clone(), any_of_category: false, max: c.max, count: 0 }
+            Col { id: board_col_id(b.id, &c.name), title: c.name.clone(), category: seen.unwrap_or(guess), statuses: c.statuses.clone(), any_of_category: false, max: c.max, count: 0 }
         })
         .collect()
+}
+
+/// The layout id of a Jira board's named column.
+pub fn board_col_id(board: u64, column: &str) -> String {
+    format!("b{board}-{column}")
 }
 
 /// A column taking any status of category `c`.
@@ -356,10 +362,10 @@ fn category_col(c: Category) -> Col {
 /// one is known), by category, then in the board's order, then by name. A category with no
 /// status known still gets a column, of any of its statuses, so a card can always be started or
 /// finished.
-fn status_cols(cards: &[Card], visible: &[usize], board: Option<&Board>, known: &[Status]) -> Vec<Col> {
+fn status_cols<'a>(visible: impl Iterator<Item = &'a Status>, board: Option<&Board>, known: &'a [Status]) -> Vec<Col> {
     let mut seen: Vec<&Status> = Vec::new();
     let others = known.iter().filter(|s| board.is_none_or(|b| b.shows(&s.id)));
-    for s in visible.iter().map(|&i| &cards[i].status).chain(others) {
+    for s in visible.chain(others) {
         if !seen.iter().any(|x| status_id(x) == status_id(s)) {
             seen.push(s);
         }
@@ -529,6 +535,10 @@ mod tests {
 
     fn titles(l: &Layout) -> Vec<&str> {
         l.cols.iter().map(|c| c.title.as_str()).collect()
+    }
+
+    fn layout(cards: &[Card], shown: &[usize], input: &Input<'_>) -> Layout {
+        super::layout(cards, shown, input, |c| &c.status)
     }
 
     #[test]

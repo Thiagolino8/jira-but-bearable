@@ -1101,13 +1101,13 @@ impl App {
         } else {
             let cards = self.cards();
             let f = self.filter();
-            let shown = |c: &Card| f.is_none_or(|f| f.matches(c));
+            let shown = |c: &Card| f.is_none_or(|f| f.matches(&self.display_card(c)));
             let mut rows = Vec::with_capacity(cards.len() + 3);
             let mut filtered = Vec::with_capacity(cards.len());
             if self.grouped() {
                 for cat in [Category::InProgress, Category::ToDo, Category::Done] {
                     let start = filtered.len();
-                    filtered.extend(cards.iter().enumerate().filter(|(_, c)| c.status.category == cat && shown(c)).map(|(i, _)| i));
+                    filtered.extend(cards.iter().enumerate().filter(|(_, c)| self.display_status(c).category == cat && shown(c)).map(|(i, _)| i));
                     let indices = &filtered[start..];
                     if indices.is_empty() {
                         continue;
@@ -1135,7 +1135,14 @@ impl App {
 
     pub fn filter_choices(&self, dim: Dim) -> &[Choice] {
         self.filter_choices[dim as usize].get_or_init(|| {
-            crate::filters::choices(self.cards(), dim, self.filter().unwrap_or(&Filters::default()))
+            let empty = Filters::default();
+            let filter = self.filter().unwrap_or(&empty);
+            if dim == Dim::Status && self.fields_form.is_some() {
+                let displayed: Vec<_> = self.cards().iter().map(|c| self.display_card(c)).collect();
+                crate::filters::choices(displayed.iter().map(|c| c.as_ref()), dim, filter)
+            } else {
+                crate::filters::choices(self.cards(), dim, filter)
+            }
         })
     }
 
