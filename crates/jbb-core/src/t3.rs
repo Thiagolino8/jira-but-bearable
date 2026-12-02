@@ -1,6 +1,8 @@
 //! Start a thread through the local T3 CLI, which authenticates to its MCP server.
 
-use std::io::ErrorKind;
+use std::ffi::OsStr;
+use std::io::{self, ErrorKind};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
@@ -9,19 +11,33 @@ use serde::Deserialize;
 use crate::{Config, Detail, issue_text, process, time};
 
 pub fn start(project: &str, key: &str) -> Result<Child, String> {
-    let cli = std::env::var_os("T3CODE_CLI_PATH").filter(|p| !p.is_empty()).unwrap_or_else(|| "t3".into());
-    Command::new(cli)
-        .args(["thread", "start", "--json", "--title", &format!("Corrigir {key}"), "--", project, "-"])
-        .env_remove("JIRA_API_TOKEN")
-        .env("NO_COLOR", "1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| match e.kind() {
-            ErrorKind::NotFound => "O CLI t3 não foi encontrado. Instale-o e deixe-o no PATH.".to_owned(),
-            _ => format!("Não deu para rodar o CLI t3: {e}"),
-        })
+    let configured = std::env::var_os("T3CODE_CLI_PATH").filter(|p| !p.is_empty());
+    let home = std::env::var_os("T3CODE_HOME").filter(|p| !p.is_empty()).map(PathBuf::from).or_else(|| dirs::home_dir().map(|p| p.join(".t3")));
+    let desktop_cli = home.map(|p| p.join("bin").join(if cfg!(windows) { "t3.cmd" } else { "t3" }));
+    let cli = configured.as_deref().unwrap_or(OsStr::new("t3"));
+    let fallback = if configured.is_none() { desktop_cli.as_deref() } else { None };
+    start_cli(cli, fallback, project, key).map_err(|e| match e.kind() {
+        ErrorKind::NotFound if configured.is_some() => format!("O CLI indicado por T3CODE_CLI_PATH não foi encontrado: {}", cli.to_string_lossy()),
+        ErrorKind::NotFound => "O CLI t3 não foi encontrado. Abra o T3 Code Desktop ou instale t3 no PATH.".to_owned(),
+        _ => format!("Não deu para rodar o CLI t3: {e}"),
+    })
+}
+
+fn start_cli(cli: &OsStr, fallback: Option<&Path>, project: &str, key: &str) -> io::Result<Child> {
+    let spawn = |program: &OsStr| {
+        Command::new(program)
+            .args(["thread", "start", "--json", "--title", &format!("Corrigir {key}"), "--", project, "-"])
+            .env_remove("JIRA_API_TOKEN")
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+    };
+    match (spawn(cli), fallback) {
+        (Err(e), Some(path)) if e.kind() == ErrorKind::NotFound => spawn(path.as_os_str()),
+        (result, _) => result,
+    }
 }
 
 #[derive(Deserialize)]
@@ -61,6 +77,27 @@ pub fn finish(child: Child, cfg: &Config, detail: &Detail) -> Result<(), String>
 mod tests {
     use super::*;
     use crate::test_support::{card, detail, issue_type};
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn uses_the_desktop_launcher_only_when_the_primary_cli_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let primary = dir.path().join("t3");
+        let desktop = dir.path().join("desktop cli");
+        std::fs::write(&desktop, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
+        std::fs::set_permissions(&desktop, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let launch = || start_cli(primary.as_os_str(), Some(&desktop), "/meu projeto", "PROD-12");
+        let output = launch().unwrap().wait_with_output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"thread\nstart\n--json\n--title\nCorrigir PROD-12\n--\n/meu projeto\n-\n");
+
+        std::fs::write(&primary, "#!/bin/sh\nexit 17\n").unwrap();
+        std::fs::set_permissions(&primary, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(launch().unwrap_err().kind(), ErrorKind::PermissionDenied);
+        std::fs::set_permissions(&primary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(launch().unwrap().wait().unwrap().code(), Some(17));
+    }
 
     #[test]
     fn sends_the_epic_and_children_in_full_over_stdin() {

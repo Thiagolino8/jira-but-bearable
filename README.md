@@ -132,7 +132,9 @@ Se o app já estiver aberto, a chave vai para a janela existente por um socket U
 
 ## Abrir um card ou épico no T3 Code
 
-Instale o CLI `t3`, deixe-o no `PATH` e mantenha o T3 Code aberto na mesma máquina. No `settings.toml` da sua conta Jira, adicione `t3_project` antes das seções entre colchetes. A ação **Abrir no T3 Code** mostra o caminho do arquivo se a opção estiver vazia.
+Mantenha o T3 Code aberto na mesma máquina. O app procura o CLI `t3` no `PATH` e, se ele estiver ausente, usa o launcher do T3 Code Desktop. Para indicar outro executável, defina `T3CODE_CLI_PATH`.
+
+No `settings.toml` da sua conta Jira, adicione `t3_project` antes das seções entre colchetes. A ação **Abrir no T3 Code** mostra o caminho do arquivo se a opção estiver vazia. Se precisar criar a pasta da conta e o arquivo, dê acesso apenas ao seu usuário. Para começar as threads fora de um repositório específico, use o ID do projeto **No project** do seu T3 Code.
 
 ```toml
 t3_project = "/caminho/para/um/projeto/cadastrado/no/t3"
