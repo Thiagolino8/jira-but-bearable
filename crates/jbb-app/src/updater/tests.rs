@@ -177,3 +177,34 @@ fn update_button_defers_to_the_normal_close_guard_without_dropping_drafts() {
     // Starting the restart does not close the process: shell::poll must still settle writes.
     assert!(!RESTART.load(Ordering::Relaxed));
 }
+
+#[test]
+fn installer_failure_does_not_close_the_window_and_success_still_protects_drafts() {
+    let mut app = crate::state::App::new(crate::engine::Engine::idle());
+    let result = |s: &mut crate::state::App, status| {
+        let (sender, receiver) = mpsc::channel();
+        sender.send(status).unwrap();
+        s.updater.receiver = Some(receiver);
+        s.updater.status = Status::Installing;
+        crate::shell::poll(s, 0.0, &mut rune::Tx::default());
+    };
+    result(&mut app, Status::InstallFailed("A autorização foi cancelada.".into()));
+    assert!(!app.restarting && !app.closing);
+    assert!(matches!(app.updater.status, Status::InstallFailed(_)));
+    app.composer = rune::TextEdit::new("comentário digitado durante a instalação");
+    result(&mut app, Status::Installed);
+    assert!(!app.restarting && !app.closing);
+    assert_eq!(app.updater.status, Status::Installed);
+    app.composer = rune::TextEdit::new("");
+    app.restart_for_update(&mut rune::Tx::default());
+    assert!(app.closing && app.restarting);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn changed_package_is_rejected_after_authorization() {
+    let status = std::process::Command::new("/bin/sh")
+        .args(["-c", include_str!("install-system.sh"), "jbb-update", "deb", &"0".repeat(64)])
+        .stdin(std::process::Stdio::null()).status().unwrap();
+    assert_eq!(status.code(), Some(65));
+}

@@ -103,11 +103,24 @@ Os builds release verificam novas versões ao abrir e a cada hora. O download oc
 
 O pacote fica no cache do usuário e seu SHA-256 é conferido após o download e antes da instalação. O download usa a tag da versão encontrada, mesmo que outro release seja publicado enquanto isso. Downloads incompletos não são instalados. A verificação usa apenas o GitHub público, sem credenciais do Jira.
 
-- **Linux:** atualiza AppImages e os dois binários portáteis no local original. Instalações `.deb` e `.rpm` usam APT, DNF ou Zypper via `pkexec`, que pode pedir a senha do administrador. É necessário ter Polkit e um agente de autenticação na sessão gráfica.
+- **Linux:** atualiza AppImages e os dois binários portáteis no local original. Instalações `.deb` e `.rpm` usam APT, DNF ou Zypper via `pkexec`, que pode pedir a senha do administrador. A janela permanece aberta durante a autorização e reinicia quando o gerenciador termina. Se você cancelar, use **Tentar instalar** na mesma janela. É necessário ter Polkit e um agente de autenticação na sessão gráfica.
 - **macOS:** substitui o bundle `.app` inteiro, preservando a assinatura ad-hoc do release, ou atualiza os binários portáteis. A pasta de instalação precisa permitir escrita pelo usuário.
 - **Windows:** instalações registradas usam o instalador NSIS ou MSI, executado por um processo auxiliar depois de o app encerrar. Instalações portáteis atualizam `jbb.exe` e `jbb-mcp.exe`. Se um processo MCP impedir a troca do executável, encerre-o e tente novamente.
 
 O botão de reinício aguarda as gravações locais e pede que você conclua ou descarte rascunhos e termine os envios ao Jira. Uma instalação que falha não é repetida automaticamente a cada abertura; o app mostra o erro e permite tentar novamente pelo botão. Builds de desenvolvimento não consultam releases nem se substituem. Defina `JBB_DISABLE_UPDATES=1` para desativar a atualização em um build release.
+
+### Recuperar a atualização da versão 0.10.0
+
+Se **Atualizar e reiniciar** fechar o app 0.10.0 sem reabri-lo, abra o app novamente pelo menu para concluir a instalação. Se a versão continuar antiga ou aparecer um erro, feche o app e baixe o mesmo formato que já usa em [Releases](https://github.com/Thiagolino8/jira-but-bearable/releases/latest).
+
+- **Debian e Ubuntu (.deb)** — na pasta do download, execute `sudo apt install ./jira-but-bearable_0.10.1_linux_x86_64.deb`.
+- **Distribuições com RPM** — execute `sudo dnf install ./jira-but-bearable_0.10.1_linux_x86_64.rpm` ou, no openSUSE, `sudo zypper install --allow-unsigned-rpm ./jira-but-bearable_0.10.1_linux_x86_64.rpm`.
+- **AppImage** — substitua o AppImage no local original e conceda permissão de execução ao novo arquivo.
+- **Windows** — execute o instalador do mesmo tipo usado anteriormente (`.exe` ou `.msi`).
+- **macOS** — abra o `.dmg` e substitua o aplicativo na pasta Aplicativos.
+- **Binários portáteis** — encerre também o servidor MCP, se estiver em uso. Extraia o arquivo compactado e substitua `jbb` e `jbb-mcp` no local original (no Windows, ambos têm extensão `.exe`).
+
+Depois de substituir ou instalar o pacote, abra o app normalmente.
 
 Não é necessário um serviço adicional de atualização: os pacotes e o `SHA256SUMS.txt` já publicados pelo workflow `Release` são usados diretamente. Versões anteriores à introdução deste recurso precisam ser atualizadas manualmente uma vez.
 

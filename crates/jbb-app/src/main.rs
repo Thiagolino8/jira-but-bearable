@@ -108,11 +108,19 @@ fn main() {
     };
     // Closing waits for filters still being written, so the last change isn't lost (see `poll`).
     // The toolbar is the titlebar: the window's buttons sit in its band, not in a bar above it.
+    rune::fast_exit(updater::after_window);
     rune::App::new(spec)
         .titlebar(rune::Titlebar::new(rune_kit::shell::TOOLBAR_HEIGHT))
         .on_modifiers(shell::on_modifiers)
-        .on_frame_drawn(|rt| rt.state.frame_drawn())
+        .on_frame_drawn(|rt| {
+            rt.state.frame_drawn();
+            if !rt.state.updater.first_frame.replace(true) { rt.state.engine.wake(); }
+        })
         .on_close_request(|s: &mut App, tx| {
+            if matches!(s.updater.status, updater::Status::Installing) {
+                s.toast("Aguarde o término da instalação para fechar.".into(), false);
+                return rune::CloseResponse::Defer;
+            }
             s.now = tx.clock(); // no poll may have run for a while: a warning gets its full time
             match shell::may_close(s) {
                 Some(true) => rune::CloseResponse::Close,
@@ -126,7 +134,6 @@ fn main() {
             }
         })
         .run();
-    updater::after_window();
 }
 
 #[cfg(test)]

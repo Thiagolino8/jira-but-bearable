@@ -19,6 +19,7 @@ pub(super) enum Format {
     Msi,
 }
 
+#[derive(Clone)]
 pub(super) struct Installation {
     pub target: PathBuf,
     pub format: Format,
@@ -27,8 +28,11 @@ pub(super) struct Installation {
 
 impl Installation {
     pub fn detect() -> Result<Self> {
-        let exe = std::env::current_exe()?;
-        Self::at(exe)
+        // dpkg pode substituir o executável em uso. Guarde o destino antes dessa troca.
+        static CURRENT: std::sync::OnceLock<Installation> = std::sync::OnceLock::new();
+        if let Some(installation) = CURRENT.get() { return Ok(installation.clone()) }
+        let installation = Self::at(std::env::current_exe()?)?;
+        Ok(CURRENT.get_or_init(|| installation).clone())
     }
 
     #[cfg(target_os = "linux")]
@@ -108,6 +112,8 @@ foreach ($key in $keys) {
         Err("Atualização indisponível neste sistema.".into())
     }
 
+    pub fn system_package(&self) -> bool { matches!(self.format, Format::Deb | Format::Rpm) }
+
     pub fn asset(&self, version: &Version) -> String {
         let extension = match self.format {
             Format::Binaries if self.platform == "windows_x64" => ".zip",
@@ -134,22 +140,42 @@ foreach ($key in $keys) {
         if retry {
             command.env("JBB_UPDATE_RETRY", "1");
         }
+        #[cfg(target_os = "linux")]
+        if retry {
+            // Já dentro do gancho de saída: preserva o PID e o escopo do desktop.
+            use std::os::unix::process::CommandExt;
+            return Err(command.exec().into());
+        }
         command.spawn()?;
         Ok(())
+    }
+
+    pub fn install_system(&self, package: &Path, sha256: &str) -> Result<()> {
+        let format = match self.format {
+            Format::Deb => "deb",
+            Format::Rpm => "rpm",
+            _ => return Err("Formato de pacote inesperado.".into()),
+        };
+        // O autorizador recebe o arquivo já aberto. Depois da autorização, a cópia
+        // conferida fica acessível só ao administrador até o gerenciador terminar.
+        let status = Command::new("pkexec")
+            .args(["/bin/sh", "-c", include_str!("install-system.sh"), "jbb-update", format, sha256])
+            .stdin(fs::File::open(package)?)
+            .status()?;
+        match status.code() {
+            Some(0) => Ok(()),
+            Some(126) => Err("A autorização foi cancelada. Tente novamente quando quiser instalar.".into()),
+            Some(127) => Err("O sistema não autorizou a instalação. Verifique o agente de autenticação da sessão.".into()),
+            Some(65) => Err("O SHA-256 do pacote não confere. Verifique a atualização novamente.".into()),
+            _ => Err(format!("O gerenciador de pacotes não concluiu a instalação ({status}).").into()),
+        }
     }
 
     pub fn install(&self, package: &Path) -> Result<()> {
         match self.format {
             Format::Binaries => self.binaries(package),
             Format::AppImage => replace_file(package, &self.target),
-            Format::Deb => run(Command::new("pkexec").args(["apt-get", "install", "-y"]).arg(package)),
-            Format::Rpm => {
-                if Command::new("dnf").arg("--version").output().is_ok_and(|o| o.status.success()) {
-                    run(Command::new("pkexec").args(["dnf", "install", "-y"]).arg(package))
-                } else {
-                    run(Command::new("pkexec").args(["zypper", "--non-interactive", "install", "--allow-unsigned-rpm"]).arg(package))
-                }
-            }
+            Format::Deb | Format::Rpm => Err("A instalação deste pacote precisa da confirmação na janela.".into()),
             Format::MacApp => self.mac_app(package),
             Format::Nsis => {
                 let destination = format!("/D={}", self.target.parent().ok_or("Sem diretório de instalação")?.display());

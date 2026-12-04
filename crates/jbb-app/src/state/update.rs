@@ -9,8 +9,17 @@ impl super::App {
             self.toast("Conclua ou descarte as edições e aguarde os envios ao Jira antes de reiniciar para atualizar.".into(), true);
             return;
         }
-        if !matches!(self.updater.status, Status::Ready(_)) {
-            return;
+        match &self.updater.status {
+            Status::Ready(_) if crate::updater::system_installation() => {
+                self.updater.install();
+                return;
+            }
+            Status::InstallFailed(_) | Status::Pending(_) => {
+                self.updater.install();
+                return;
+            }
+            Status::Ready(_) | Status::Installed => {}
+            _ => return,
         }
         self.restarting = true;
         self.closing = true;
