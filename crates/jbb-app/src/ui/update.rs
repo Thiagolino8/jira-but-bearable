@@ -12,6 +12,9 @@ pub(super) fn button(s: &App, l: &Look) -> Option<El> {
         Status::Ready(version) => {
             ("Atualizar e reiniciar".into(), format!("Versão {version} pronta. Também será instalada na próxima abertura do app."), s.closing)
         }
+        Status::Pending(_) | Status::Installing => ("Instalando…".into(), "Aguarde a instalação e confirme a autorização do sistema se solicitada.".into(), true),
+        Status::InstallFailed(error) => ("Tentar instalar".into(), error.clone(), false),
+        Status::Installed => ("Reiniciar agora".into(), "Abrir a versão instalada".into(), s.closing),
         Status::Failed(error) => ("Tentar atualização".into(), format!("Não foi possível verificar ou baixar a atualização: {error}"), false),
     };
     Some(
@@ -20,7 +23,7 @@ pub(super) fn button(s: &App, l: &Look) -> Option<El> {
             .help(help)
             .disabled(disabled)
             .on_press_tx(|s: &mut App, tx| {
-                if matches!(s.updater.status, Status::Ready(_)) {
+                if matches!(s.updater.status, Status::Ready(_) | Status::InstallFailed(_) | Status::Installed) {
                     s.restart_for_update(tx);
                 } else {
                     s.updater.check();

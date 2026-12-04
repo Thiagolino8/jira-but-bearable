@@ -65,7 +65,26 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     let mut changed = poll_shortcut_hints(s, now, tx);
     // Engine events can still request an instant commit in this poll.
     changed |= s.absorb(tx);
-    changed |= s.updater.poll(now, tx);
+    use crate::updater::Status;
+    let update_changed = s.updater.poll(now, tx);
+    changed |= update_changed;
+    if let Status::Pending(version) = &s.updater.status
+        && s.updater.first_frame.get()
+    {
+        // A autorização de um download de outra sessão só começa com a janela visível.
+        if s.update_has_work() {
+            s.updater.status = Status::Ready(version.clone());
+        } else {
+            s.updater.install();
+        }
+        changed = true;
+    } else if update_changed {
+        match &s.updater.status {
+            Status::Installed => s.restart_for_update(tx),
+            Status::InstallFailed(error) => s.toast(error.clone(), true),
+            _ => {}
+        }
+    }
     changed |= s.mark_drawn_read();
     changed |= s.inbox_tick(tx);
     if let Some(at) = s.development_tick() {

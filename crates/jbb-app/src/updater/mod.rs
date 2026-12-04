@@ -4,6 +4,7 @@ mod install;
 #[cfg(test)]
 mod tests;
 
+use std::cell::Cell;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -34,6 +35,11 @@ pub enum Status {
     Checking,
     Downloading,
     Ready(String),
+    /// Um pacote do sistema já aguardava instalação ao abrir esta janela.
+    Pending(String),
+    Installing,
+    InstallFailed(String),
+    Installed,
     Failed(String),
 }
 
@@ -43,33 +49,45 @@ pub struct Updater {
     receiver: Option<mpsc::Receiver<Status>>,
     waker: Option<rune::Waker>,
     next_check: f64,
+    pub first_frame: Cell<bool>,
 }
 
 impl Updater {
     pub fn start(&mut self, waker: rune::Waker) {
         if enabled() {
             self.waker = Some(waker);
-            self.check();
+            self.check_release(true);
         }
     }
 
     pub fn check(&mut self) {
-        if self.receiver.is_some() || self.waker.is_none() {
+        self.check_release(false);
+    }
+
+    fn check_release(&mut self, startup: bool) {
+        self.work(Status::Checking, move |emit| check(emit, startup));
+    }
+
+    pub fn install(&mut self) {
+        self.work(Status::Installing, |_| {
+            Ok(install_pending().unwrap_or_else(|error| Status::InstallFailed(error.to_string())))
+        });
+    }
+
+    fn work(&mut self, status: Status, job: impl FnOnce(&dyn Fn(Status)) -> Result<Status> + Send + 'static) {
+        let Some(waker) = self.waker.clone() else { return };
+        if self.receiver.is_some() {
             return;
         }
         let (sender, receiver) = mpsc::channel();
-        let waker = self.waker.clone().expect("enabled updater");
-        self.status = Status::Checking;
+        self.status = status;
         self.receiver = Some(receiver);
         let job = std::thread::Builder::new().name("jbb-update".into()).spawn(move || {
             let emit = |status| {
                 let _ = sender.send(status);
                 waker();
             };
-            match check(&emit) {
-                Ok(status) => emit(status),
-                Err(error) => emit(Status::Failed(error.to_string())),
-            }
+            emit(job(&emit).unwrap_or_else(|error| Status::Failed(error.to_string())));
         });
         if let Err(error) = job {
             self.receiver = None;
@@ -85,7 +103,7 @@ impl Updater {
                 changed = true;
             }
         }
-        if changed && !matches!(self.status, Status::Checking | Status::Downloading) {
+        if changed && !matches!(self.status, Status::Checking | Status::Downloading | Status::Installing) {
             self.receiver = None;
             self.next_check = now + INTERVAL;
         }
@@ -203,11 +221,21 @@ fn verify(path: &Path, expected: &str) -> Result<()> {
     Ok(())
 }
 
-fn check(emit: &impl Fn(Status)) -> Result<Status> {
+fn check(emit: &dyn Fn(Status), startup: bool) -> Result<Status> {
     let installation = Installation::detect()?;
     let cache = Cache::open(&installation)?;
     match cache.ready(&installation) {
-        Ok(Some(package)) => return Ok(Status::Ready(package.version)),
+        Ok(Some(package)) => {
+            if installation.system_package() {
+                match fs::read_to_string(cache.dir.join("failed")) {
+                    Ok(error) => return Ok(Status::InstallFailed(error)),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+                if startup { return Ok(Status::Pending(package.version)) }
+            }
+            return Ok(Status::Ready(package.version));
+        }
         Ok(None) => {}
         Err(_) => {
             // Interrupted/corrupt cache: download again, never install it.
@@ -242,6 +270,27 @@ fn check(emit: &impl Fn(Status)) -> Result<Status> {
     Ok(Status::Ready(package.version))
 }
 
+pub fn system_installation() -> bool {
+    Installation::detect().is_ok_and(|i| i.system_package())
+}
+
+fn install_pending() -> Result<Status> {
+    let installation = Installation::detect()?;
+    let cache = Cache::open(&installation)?;
+    let package = cache.ready(&installation)?.ok_or("O pacote saiu do cache. Verifique novamente.")?;
+    if !installation.system_package() { return Err("Formato de pacote inesperado.".into()) }
+    // Em caso de interrupção, a próxima abertura aguarda uma tentativa explícita.
+    let failed = cache.dir.join("failed");
+    fs::write(&failed, "A instalação anterior foi interrompida.")?;
+    if let Err(error) = installation.install_system(&cache.dir.join(&package.name), &package.sha256) {
+        fs::write(failed, error.to_string())?;
+        return Err(error);
+    }
+    // A nova versão também descarta um marcador obsoleto ao iniciar.
+    let _ = cache.clear(&package);
+    Ok(Status::Installed)
+}
+
 /// Returns true if a new process was launched. A failed installation leaves this version
 /// usable and records the error for the UI. It is retried only after an explicit button click.
 pub fn startup() -> bool {
@@ -250,6 +299,7 @@ pub fn startup() -> bool {
     }
     let result = (|| -> Result<bool> {
         let installation = Installation::detect()?;
+        if installation.system_package() { return Ok(false) }
         let cache = Cache::open(&installation)?;
         if cache.dir.join("failed").exists() && std::env::var_os("JBB_UPDATE_RETRY").is_none() {
             return Ok(false);
@@ -286,6 +336,7 @@ pub fn previous_error() -> Option<String> {
         return None;
     }
     let installation = Installation::detect().ok()?;
+    if installation.system_package() { return None }
     let cache = Cache::open(&installation).ok()?;
     let mut text = String::new();
     File::open(cache.dir.join("failed")).ok()?.take(8192).read_to_string(&mut text).ok()?;
