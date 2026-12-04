@@ -17,10 +17,20 @@ rune-kit = { workspace = true, features = ["markdown"] }
 rune-theme-opencode.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+flate2 = "1"
+fs2 = "0.4"
+semver = "1"
+sha2 = "0.10"
+tar = "0.4"
+tempfile = "3"
+ureq = "3"
+
+[target.'cfg(windows)'.dependencies]
+self-replace = "1"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 jbb-core = { workspace = true, features = ["test-support"] }
-tempfile = "3"
 
 # Installers and packages (`cargo packager --release`, run from the workspace root). The
 # window's app id, `jira-but-bearable`, ties the window to the desktop entry on Linux.

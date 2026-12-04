@@ -97,6 +97,20 @@ Os pacotes não têm assinatura de desenvolvedor. Se o SmartScreen exibir um avi
 
 Para publicar uma versão, suba a versão em `Cargo.toml` e envie a tag correspondente (`git tag v0.2.0 && git push origin v0.2.0`). O workflow `Release` falha se a tag não bater com a versão.
 
+### Atualizações dentro do app
+
+Os builds release verificam novas versões ao abrir e a cada hora. O download ocorre em segundo plano; quando termina, o botão **Atualizar e reiniciar** aparece na barra superior, inclusive antes de entrar no Jira. Você pode continuar trabalhando e deixar a instalação para a próxima abertura. Clicar no número da versão verifica novamente; uma falha de rede oferece uma nova tentativa.
+
+O pacote fica no cache do usuário e seu SHA-256 é conferido após o download e antes da instalação. O download usa a tag da versão encontrada, mesmo que outro release seja publicado enquanto isso. Downloads incompletos não são instalados. A verificação usa apenas o GitHub público, sem credenciais do Jira.
+
+- **Linux:** atualiza AppImages e os dois binários portáteis no local original. Instalações `.deb` e `.rpm` usam APT, DNF ou Zypper via `pkexec`, que pode pedir a senha do administrador. É necessário ter Polkit e um agente de autenticação na sessão gráfica.
+- **macOS:** substitui o bundle `.app` inteiro, preservando a assinatura ad-hoc do release, ou atualiza os binários portáteis. A pasta de instalação precisa permitir escrita pelo usuário.
+- **Windows:** instalações registradas usam o instalador NSIS ou MSI, executado por um processo auxiliar depois de o app encerrar. Instalações portáteis atualizam `jbb.exe` e `jbb-mcp.exe`. Se um processo MCP impedir a troca do executável, encerre-o e tente novamente.
+
+O botão de reinício aguarda as gravações locais e pede que você conclua ou descarte rascunhos e termine os envios ao Jira. Uma instalação que falha não é repetida automaticamente a cada abertura; o app mostra o erro e permite tentar novamente pelo botão. Builds de desenvolvimento não consultam releases nem se substituem. Defina `JBB_DISABLE_UPDATES=1` para desativar a atualização em um build release.
+
+Não é necessário um serviço adicional de atualização: os pacotes e o `SHA256SUMS.txt` já publicados pelo workflow `Release` são usados diretamente. Versões anteriores à introdução deste recurso precisam ser atualizadas manualmente uma vez.
+
 ## Compilar
 
 Requisitos: Rust 1.99.1, instalado automaticamente pelo `rust-toolchain.toml` via rustup. No Linux também são necessários os headers de Wayland/X11:
@@ -201,4 +215,4 @@ Builds de debug renderizam cenas com dados fictícios sem precisar de conta no J
 cargo run -p jbb-app -- --snap /tmp/demo.png --scene demo --size 1320x840 --theme dark
 ```
 
-Cenas disponíveis: `demo`, `light`, `palette`, `menu`, `bulk`, `help`, `themes`, `theme-draft` e `signin`.
+Cenas disponíveis: `demo`, `light`, `palette`, `menu`, `bulk`, `help`, `themes`, `theme-draft`, `signin` e `update` (atualização pronta para instalar).

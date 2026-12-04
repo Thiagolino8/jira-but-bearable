@@ -25,6 +25,7 @@ mod delete;
 mod edit;
 mod fields;
 mod inbox;
+mod update;
 #[cfg(test)]
 mod tests;
 pub use appearance::{Draft, Role, ThemesScreen};
@@ -688,6 +689,8 @@ pub struct App {
     /// The window was asked to close while filters were still being written or a sign-out was
     /// still forgetting the credentials: it closes once they're done (see `shell::poll`).
     pub closing: bool,
+    pub updater: crate::updater::Updater,
+    pub restarting: bool,
     /// Sign-outs whose credentials aren't forgotten yet (see `Ev::SignedOut`).
     pub signing_out: usize,
     pub pending_open: Option<String>,
@@ -873,6 +876,8 @@ impl App {
             filters_ready: false,
             filters_account: 0,
             closing: false,
+            updater: crate::updater::Updater::default(),
+            restarting: false,
             signing_out: 0,
             pending_open: None,
             booted: false,

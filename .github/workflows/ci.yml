@@ -82,3 +82,5 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build
         run: cargo build --workspace --release --locked
+      - name: Testar atualização no sistema nativo
+        run: cargo test -p jbb-app --release --locked updater::tests

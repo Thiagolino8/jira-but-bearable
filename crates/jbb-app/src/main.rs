@@ -17,6 +17,7 @@ mod state;
 mod testing;
 mod theme;
 mod ui;
+mod updater;
 
 use jbb_core::model::looks_like_key;
 use jbb_core::ipc;
@@ -48,6 +49,10 @@ fn init() -> App {
 }
 
 fn setup(s: &mut App, waker: Waker) {
+    if let Some(error) = updater::previous_error() {
+        s.toast(error, true);
+    }
+    s.updater.start(waker.clone());
     s.engine.set_waker(waker);
     let engine = s.engine.clone();
     // Lets `jbb KEY` and the MCP server open cards here. Fails only when another window listens.
@@ -58,10 +63,16 @@ fn setup(s: &mut App, waker: Waker) {
 }
 
 fn main() {
+    if updater::helper() {
+        return;
+    }
     // A second `jbb KEY` hands the key to the window that's already open and leaves.
     if let Some(key) = key_arg()
         && ipc::send(&ipc::Message::Open(key)).is_ok()
     {
+        return;
+    }
+    if updater::startup() {
         return;
     }
     // The desktop matches the window to `jira-but-bearable.desktop` by this id: without it, GNOME
@@ -86,6 +97,7 @@ fn main() {
             ("signin", shell::scene_signin),
             ("themes", shell::scene_themes),
             ("theme-draft", shell::scene_theme_draft),
+            ("update", shell::scene_update),
         ],
         fonts: rune_theme_opencode::FONTS,
         families: rune_theme_opencode::FAMILIES,
@@ -114,6 +126,7 @@ fn main() {
             }
         })
         .run();
+    updater::after_window();
 }
 
 #[cfg(test)]

@@ -12,6 +12,7 @@ mod overlays;
 pub(crate) mod pending;
 mod signin;
 mod themes;
+mod update;
 
 use rune::{Cx, El, col, row, text};
 use rune_kit::shell::{PaneMotion, Sidebar, SidebarHeader, SidebarRow, SidebarToggle, SplitView, TOOLBAR_HEIGHT, Toolbar};
@@ -53,7 +54,11 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     // The app draws the titlebar (`main`): the window's buttons over it take the theme's ink.
     cx.caption_color(k.c.text_base);
     // Without the toolbar, a band of its height at the top moves the window.
-    let framed = |content: El| col().key("framed").w_full().h_full().fill(k.c.bg_base).child(rune::el().key("drag-band").w_full().h(TOOLBAR_HEIGHT).window_drag()).child(content.grow(1.0));
+    let framed = |content: El| col().key("framed").w_full().h_full().fill(k.c.bg_base)
+        .child(row().key("drag-band").w_full().h(TOOLBAR_HEIGHT).window_drag().center_y()
+            .child(rune::el().grow(1.0)).children(update::button(s, l))
+            .child(rune::el().w(cx.chrome_insets().trailing + 12.0)))
+        .child(content.grow(1.0));
     if let Some(form) = &s.signin {
         // Toasts too: a filters write of the account just left can still fail, and say so.
         let mut layer = Vec::new();
@@ -138,7 +143,11 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         .child(Keybind::new(&[COMMAND, "K"]).build(k));
     // The window's own buttons (minimize, maximize, close) over the toolbar's band: kept clear of.
     let insets = cx.chrome_insets();
-    let toolbar = Toolbar::new().trailing(search).trailing(rune::el().key("window-controls").w(insets.trailing));
+    let mut toolbar = Toolbar::new().trailing(search);
+    if let Some(update) = update::button(s, l) {
+        toolbar = toolbar.trailing(update);
+    }
+    let toolbar = toolbar.trailing(rune::el().key("window-controls").w(insets.trailing));
     let body = SplitView::new(main)
         .sidebar(&s.sidebar, |s: &mut App| &mut s.sidebar, sidebar(s, l))
         .toolbar(toolbar)
