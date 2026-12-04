@@ -65,6 +65,7 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     let mut changed = poll_shortcut_hints(s, now, tx);
     // Engine events can still request an instant commit in this poll.
     changed |= s.absorb(tx);
+    changed |= s.updater.poll(now, tx);
     changed |= s.mark_drawn_read();
     changed |= s.inbox_tick(tx);
     if let Some(at) = s.development_tick() {
@@ -80,11 +81,25 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     if open && s.menu.is_none() {
         s.keys_dropped_until = now + KEYS_DROPPED_FOR;
     }
+    if s.restarting && s.update_has_work() {
+        s.restarting = false;
+        s.closing = false;
+        s.toast("O reinício foi adiado porque há edições ou envios pendentes.".into(), true);
+        changed = true;
+    }
     if s.closing {
         match may_close(s) {
             None => {}
-            Some(true) => tx.close_window(),
-            Some(false) => changed = true,
+            Some(true) => {
+                if s.restarting {
+                    crate::updater::commit_restart();
+                }
+                tx.close_window();
+            }
+            Some(false) => {
+                s.restarting = false;
+                changed = true;
+            }
         }
     }
     s.palette_tick(now, tx);
@@ -632,6 +647,11 @@ pub fn scene_signin(s: &mut App) {
     s.cfg = None;
     s.me = None;
     s.signin = Some(state::SignIn::new(None));
+}
+
+pub fn scene_update(s: &mut App) {
+    scene_demo(s);
+    s.updater.status = crate::updater::Status::Ready("0.10.0".into());
 }
 
 #[cfg(test)]
