@@ -600,7 +600,15 @@ impl App {
     }
 
     pub fn board_layout(&self) -> Layout {
-        let moving: HashMap<String, String> = self.moving.iter().map(|(k, m)| (k.clone(), m.col.id.clone())).collect();
+        let mut moving: HashMap<String, String> = self.moving.iter().map(|(k, m)| (k.clone(), m.col.id.clone())).collect();
+        let cards = self.cards();
+        for form in self.fields_form.iter().chain(&self.fields_waiting) {
+            if let Some(walk) = &form.walk
+                && cards.iter().any(|c| form.previews(c))
+            {
+                moving.entry(form.key.clone()).or_insert_with(|| kanban::board_col_id(walk.board.id, &walk.column));
+            }
+        }
         let project = self.main_project();
         let membership_project = self.membership_project(project.clone());
         let board = self.list_board();
@@ -615,8 +623,7 @@ impl App {
             me: self.me.as_ref().map(|u| u.account_id.as_str()),
             moving: &moving,
         };
-        let cards = self.cards();
-        let mut lay = kanban::layout(cards, &self.filtered_card_indices, &input);
+        let mut lay = kanban::layout(cards, &self.filtered_card_indices, &input, |c| self.display_status(c));
         // Placed by the filter's last answer (or a guess), asked again: may change column.
         if lay.board.is_some()
             && let Some(asks) = predicate.and_then(|p| self.members_asked.get(&p))

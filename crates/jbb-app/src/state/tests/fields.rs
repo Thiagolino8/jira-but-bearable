@@ -24,6 +24,13 @@ fn was(card: &Card) -> Was {
     Was { issue: card.id.clone(), status: card.status.id.clone() }
 }
 
+fn column_of(rt: &Runtime<App>, key: &str) -> String {
+    let layout = rt.state.board_layout();
+    let i = rt.state.cards().iter().position(|c| c.key == key).expect("card in the list");
+    let (column, _) = layout.find(i).expect("card on the board");
+    layout.cols[column].title.clone()
+}
+
 /// [`TOP`] moved to "Concluído" and refused for want of [`needed`]. The card as it was.
 fn refused(rt: &mut Runtime<App>) -> Card {
     let card = shown(rt, TOP);
@@ -41,7 +48,8 @@ fn a_move_refused_for_want_of_fields_asks_for_them_and_goes_again_with_them() {
     let f = rt.state.fields_form.as_ref().expect("the form");
     assert_eq!(f.problem.as_deref(), Some(REFUSED), "Jira's refusal shows in the form");
     assert_ne!(notice(&rt), said(REFUSED, true), "not in a toast too");
-    assert_eq!(shown(&rt, TOP).status, card.status, "the card stays where Jira has it");
+    assert_eq!(shown(&rt, TOP).status, card.status, "Jira still has the card at the start");
+    assert_eq!(column_of(&rt, TOP), done().to.name);
     // Typing goes to the first field at once.
     typed(&mut rt, "3");
     rt.state.fields_form.as_mut().expect("the form").picks.insert("resolution".into(), "1".into());
@@ -53,6 +61,69 @@ fn a_move_refused_for_want_of_fields_asks_for_them_and_goes_again_with_them() {
     assert_eq!(shown(&rt, TOP).status.name, "Concluído", "shown moved meanwhile");
     deliver(&mut rt, changed(TOP, Ok(())));
     assert!(rt.state.fields_form.is_none(), "done with once Jira takes it");
+    assert_eq!(column_of(&rt, TOP), done().to.name);
+}
+
+#[test]
+fn refreshing_preserves_the_destination_until_the_move_is_cancelled_or_fails() {
+    let mut rt = demo();
+    let done_count = |rt: &Runtime<App>| rt.state.filter_choices(crate::filters::Dim::Status).iter().find(|c| c.key == crate::filters::Key::Id(done().to.id)).map_or(0, |c| c.count);
+    let before = done_count(&rt);
+    let card = refused(&mut rt);
+    let mut fresh = detail(&rt, TOP);
+    fresh.card.summary = "Título atualizado".into();
+    fresh.card.updated_ms += 1;
+    deliver(&mut rt, from_jira(fresh));
+    assert_eq!(column_of(&rt, TOP), done().to.name);
+    assert_eq!(done_count(&rt), before + 1);
+    escape(&mut rt, false);
+    assert_eq!(column_of(&rt, TOP), card.status.name);
+    assert_eq!(done_count(&rt), before);
+    assert_eq!(shown(&rt, TOP).summary, "Título atualizado");
+
+    refused(&mut rt);
+    let f = rt.state.fields_form.as_mut().unwrap();
+    f.texts.get_mut("customfield_10016").unwrap().text = "3".into();
+    f.picks.insert("resolution".into(), "1".into());
+    rt.state.submit_fields();
+    assert_eq!(column_of(&rt, TOP), done().to.name);
+    deliver(&mut rt, changed(TOP, Err("O Jira está indisponível.")));
+    assert!(rt.state.fields_form.is_none());
+    assert_eq!(column_of(&rt, TOP), card.status.name);
+}
+
+#[test]
+fn dragging_a_queued_card_checks_its_real_status() {
+    let mut rt = runtime(crate::shell::scene_board);
+    refused(&mut rt);
+    let key = "PAG-1224";
+    let card = shown(&rt, key);
+    let doing = Transition { id: "21".into(), name: "Começar".into(), to: Status { id: "Em desenvolvimento".into(), name: "Em desenvolvimento".into(), category: Category::InProgress } };
+    assert!(rt.state.transition_of(key, &doing, Some(&card)));
+    deliver(&mut rt, Ev::Fields { key: key.into(), was: was(&card), transition: doing, fields: needed(), saved: Vec::new(), visited: Vec::new() });
+    deliver(&mut rt, changed(key, Err(REFUSED)));
+    let f = rt.state.fields_form.as_mut().unwrap();
+    f.texts.get_mut("customfield_10016").unwrap().text = "3".into();
+    f.picks.insert("resolution".into(), "1".into());
+    press(&mut rt, Key::Enter, ctrl());
+    advance(&mut rt, 1.0);
+    assert!(!rt.state.fields_open());
+    assert!(rt.find("fields-cancel").is_none());
+    assert_eq!(column_of(&rt, key), "Em desenvolvimento");
+
+    let (x, y) = rt.find(&format!("bcard-{key}")).unwrap();
+    let (to_x, to_y) = rt.find("kcol-b7-Em revisão").unwrap();
+    rt.pointer_down(x, y);
+    rt.frame(0.2);
+    rt.pointer_move(x + 20.0, y + 4.0);
+    rt.frame(0.25);
+    assert!(rt.state.dragging.as_ref().is_some_and(|g| g.key == key && g.lifted), "{:?}", rt.state.dragging);
+    rt.pointer_move(to_x, to_y);
+    rt.frame(0.3);
+    assert_eq!(rt.state.dragging.as_ref().and_then(|g| g.over.as_deref()), Some("b7-Em revisão"));
+    rt.pointer_up(to_x, to_y);
+    rt.frame(0.35);
+    assert_eq!(column_of(&rt, key), "Em revisão", "{:?}", notice(&rt));
 }
 
 #[test]
@@ -71,6 +142,7 @@ fn asked_again_the_form_comes_back_with_what_was_filled_and_every_field_named() 
     assert!(!f.sent && f.texts["customfield_10016"].text == "5" && f.picks["resolution"] == "1");
     assert_eq!(f.fields().map(|f| f.id.as_str()).collect::<Vec<_>>(), ["resolution", "customfield_10016"]);
     assert_eq!(f.problem.as_deref(), Some("O Jira respondeu 400. customfield_10016: valor inválido."));
+    assert_eq!(column_of(&rt, TOP), done().to.name);
 }
 
 #[test]
@@ -192,6 +264,7 @@ fn a_form_waiting_goes_once_the_card_moves_by_another_change() {
     deliver(&mut rt, Ev::Fields { key: "PAG-9".into(), was: Was { issue: "9".into(), status: "1".into() }, transition: done(), fields: needed(), saved: Vec::new(), visited: Vec::new() });
     let card = refused(&mut rt);
     assert_eq!(rt.state.fields_waiting.front().map(|f| f.key.as_str()), Some(TOP));
+    assert_eq!(column_of(&rt, TOP), done().to.name);
     // Another change that leaves the status (its assignee's) keeps it.
     deliver(&mut rt, changed(TOP, Ok(())));
     assert_eq!(rt.state.fields_waiting.len(), 1, "still from where it was");
@@ -310,6 +383,40 @@ fn walk_refused(rt: &mut Runtime<App>) -> Card {
     f.texts.get_mut("customfield_10016").expect("points").text = "3".into();
     f.picks.insert("resolution".into(), "1".into());
     card
+}
+
+#[test]
+fn a_board_walk_keeps_the_drop_column_until_cancelled_at_the_last_completed_step() {
+    let mut rt = runtime(crate::shell::scene_board);
+    let key = "PAG-1224";
+    let card = shown(&rt, key);
+    let layout = rt.state.board_layout();
+    let to = layout.cols.iter().position(|c| c.title == "Concluído").unwrap();
+    rt.state.move_to(key, &layout, to, &mut Tx::default());
+    let step = |name: &str| Transition { id: name.into(), name: name.into(), to: Status { id: name.into(), name: name.into(), category: Category::InProgress } };
+    let doing = step("Em desenvolvimento");
+    let review = step("Em revisão");
+    let req = rt.state.status_req(key).unwrap();
+    deliver(&mut rt, Ev::Transitions { key: key.into(), req, list: Ok(vec![doing.clone()]) });
+    assert!(rt.state.advancing.contains(key));
+    assert_eq!(column_of(&rt, key), "Concluído");
+
+    let at = Was { issue: card.id.clone(), status: doing.to.id.clone() };
+    let ask = || Ev::Fields { key: key.into(), was: at.clone(), transition: review.clone(), fields: needed(), saved: Vec::new(), visited: vec![card.status.id.clone(), doing.to.id.clone()] };
+    deliver(&mut rt, ask());
+    deliver(&mut rt, Ev::Walked { key: key.into(), status: Some(doing.to.clone()), issue: card.id.clone() });
+    deliver(&mut rt, changed(key, Err(REFUSED)));
+    assert_eq!(column_of(&rt, key), "Concluído");
+    let f = rt.state.fields_form.as_mut().unwrap();
+    f.texts.get_mut("customfield_10016").unwrap().text = "3".into();
+    f.picks.insert("resolution".into(), "1".into());
+    rt.state.submit_fields();
+    assert!(rt.state.advancing.contains(key));
+    assert_eq!(column_of(&rt, key), "Concluído");
+    deliver(&mut rt, ask());
+    deliver(&mut rt, changed(key, Err(REFUSED)));
+    escape(&mut rt, false);
+    assert_eq!(column_of(&rt, key), doing.to.name);
 }
 
 #[test]

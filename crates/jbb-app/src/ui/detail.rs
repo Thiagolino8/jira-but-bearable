@@ -201,6 +201,7 @@ fn head(s: &App, c: &Card, d: Option<&Detail>, l: &Look, layer: &mut Vec<El>) ->
     // settling shows on its own chip: a loader in the chevron's place, the accent while it's on
     // its way, faint once Jira took it and the card is being read again.
     let sync = s.card_sync(&c.key);
+    let status = s.display_status(c);
     let status_trigger = syncing_chip(l, chip(l, "status-chip"), sync.status)
         .focusable(true)
         .focus_ring(2.0, 1.0, k.c.border_focus)
@@ -208,12 +209,12 @@ fn head(s: &App, c: &Card, d: Option<&Detail>, l: &Look, layer: &mut Vec<El>) ->
         .hover_fill(k.c.hover)
         .role("button")
         .label(match sync.status {
-            Some(st) => format!("Status: {}, {}. Mudar (S)", c.status.name, pending::sync_word(st)),
-            None => format!("Status: {}. Mudar (S)", c.status.name),
+            Some(st) => format!("Status: {}, {}. Mudar (S)", status.name, pending::sync_word(st)),
+            None => format!("Status: {}. Mudar (S)", status.name),
         })
         .on_press(|s: &mut App| s.open_menu(Open::Status))
-        .child(theme::status_mark(l, c.status.category, 13.0))
-        .child(text(c.status.name.clone()).font(k.ty.small_medium).color(k.c.text_base))
+        .child(theme::status_mark(l, status.category, 13.0))
+        .child(text(status.name.clone()).font(k.ty.small_medium).color(k.c.text_base))
         .child(chevron(l, sync.status));
     let status_open = s.menu == Some(Open::Status);
     let mut status_menu = Menu::new("status-menu").trigger(status_trigger).open(status_open).on_close(|s: &mut App| s.menu = None).label("Mover para");
@@ -632,7 +633,7 @@ fn reading(s: &App, d: &Detail, l: &Rc<Look>, layer: &mut Vec<El>) -> El {
         // Each child as the window shows it now (a newer reading, a change of ours), if the window's
         // card under its key is still that child.
         let children: Vec<&Card> = d.children.iter().map(|x| s.card(&x.key).filter(|c| c.same_issue(x)).unwrap_or(x)).collect();
-        let done = children.iter().filter(|x| x.status.category == Category::Done).count();
+        let done = children.iter().filter(|x| s.display_status(x).category == Category::Done).count();
         let total = children.len();
         let mut body = col().w_full().gap(8.0);
         if total > 0 {
@@ -645,7 +646,8 @@ fn reading(s: &App, d: &Detail, l: &Rc<Look>, layer: &mut Vec<El>) -> El {
         }
         let epic = c.kind.kind() == Kind::Epic;
         let rows = children.into_iter().zip(&d.children).map(|(x, original)| {
-            let link = mini((&x.key, &x.id), &x.summary, (x.status.category, Some(&x.status.name)), None, x.assignee.as_ref(), l);
+            let status = s.display_status(x);
+            let link = mini((&x.key, &x.id), &x.summary, (status.category, Some(&status.name)), None, x.assignee.as_ref(), l);
             if epic {
                 let (key, issue) = (x.key.clone(), original.id.clone());
                 let link = link.on_secondary_press(move |s: &mut App, _, _| s.open_child_actions(&key, &issue));
