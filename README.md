@@ -161,13 +161,15 @@ Se o app já estiver aberto, a chave vai para a janela existente por um socket U
 
 Mantenha o T3 Code aberto na mesma máquina. O app procura o CLI `t3` no `PATH` e, se ele estiver ausente, usa o launcher do T3 Code Desktop. Para indicar outro executável, defina `T3CODE_CLI_PATH`.
 
-No `settings.toml` da sua conta Jira, adicione `t3_project` antes das seções entre colchetes. A ação **Abrir no T3 Code** mostra o caminho do arquivo se a opção estiver vazia. Se precisar criar a pasta da conta e o arquivo, dê acesso apenas ao seu usuário. Para começar as threads fora de um repositório específico, use o ID do projeto **No project** do seu T3 Code.
+No detalhe do item ou no menu de contexto da lista e do quadro, **Abrir no T3 Code** cria a thread `Corrigir CHAVE` no projeto **No project** do T3 Code (a pasta `scratch` em `T3CODE_HOME`, por padrão `~/.t3`). O T3 Code só cria esse projeto quando você abre uma conversa sem projeto. Se ele ainda não existir, faça isso uma vez.
+
+Para usar outro projeto, adicione `t3_project` ao `settings.toml` da sua conta Jira, antes das seções entre colchetes. Use o caminho absoluto ou o ID de um projeto cadastrado no T3 Code. Se precisar criar a pasta da conta e o arquivo, dê acesso apenas ao seu usuário.
 
 ```toml
 t3_project = "/caminho/para/um/projeto/cadastrado/no/t3"
 ```
 
-Use o caminho absoluto ou o ID de um projeto cadastrado no T3 Code. No detalhe do item ou no menu de contexto da lista e do quadro, **Abrir no T3 Code** cria a thread `Corrigir CHAVE` nesse projeto. A mensagem inicial pede ao agente que identifique os projetos relevantes e faça a correção. Ela leva o link, a descrição atual, os campos, os filhos e os vínculos do item.
+A mensagem inicial pede ao agente que identifique os projetos relevantes e faça a correção. Ela leva o link, a descrição atual, os campos, os filhos e os vínculos do item.
 
 ## MCP
 
