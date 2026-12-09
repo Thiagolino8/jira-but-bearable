@@ -39,7 +39,7 @@ pub fn view(s: &App, l: &Look, room: f32, layer: &mut Vec<El>) {
         .on_pick(|s: &mut App, i, _| s.set_pr_tab(PrTab::ALL[i]))
         .build(k)
         .key("pr-tabs");
-    let bar = row().key("pr-bar").w_full().px(20.0).pb(12.0).gap(12.0).center_y().child(tabs).child(el().grow(1.0)).child(on_github(&p.url, k));
+    let bar = row().key("pr-bar").w_full().px(20.0).pb(12.0).gap(12.0).center_y().child(tabs).child(el().grow(1.0)).child(on_github(&p.url, l));
     let body = match p.tab {
         PrTab::Overview => scrolled("pr-overview", reading(p, l, |v| overview(v, l))),
         PrTab::Checks => scrolled("pr-checks", reading(p, l, |v| checks(v, l))),
@@ -57,16 +57,17 @@ pub fn view(s: &App, l: &Look, room: f32, layer: &mut Vec<El>) {
         .build(k, layer);
 }
 
-fn on_github(url: &str, k: &rune_kit::Kit) -> El {
+/// A chip like the card's, at the tabs' height beside them.
+fn on_github(url: &str, l: &Look) -> El {
+    let k = &l.k;
     let url = url.to_owned();
-    Button::new("Abrir no GitHub")
-        .variant(ButtonVariant::Neutral)
-        .control_size(ControlSize::Small)
+    detail::chip_action(l, "pr-github", true)
+        .h(28.0)
         .on_press_tx(move |_: &mut App, tx| {
             let _ = tx.open_url(&url);
         })
-        .build(k)
-        .key("pr-github")
+        .child(icon(&theme::EXTERNAL, 13.0).color(k.c.icon_faint))
+        .child(text("Abrir no GitHub").font(k.ty.small_medium).color(k.c.text_base))
 }
 
 fn scrolled(key: &str, content: El) -> El {
@@ -105,9 +106,9 @@ fn state_color(v: &PrView, l: &Look) -> Color {
     }
 }
 
+/// The card's own chip, so the PR's facts look like the card's.
 fn chip(l: &Look, key: &str, words: impl Into<String>, color: Color) -> El {
-    let k = &l.k;
-    row().key(key.to_owned()).h(22.0).px(8.0).center_y().radius(k.radius.md).border(1.0, k.c.border_weak).child(text(words.into()).font(k.ty.small_medium).color(color))
+    detail::chip(l, key).child(text(words.into()).font(l.k.ty.small_medium).color(color))
 }
 
 fn heading(l: &Look, words: &str) -> El {
@@ -128,7 +129,7 @@ fn overview(v: &PrView, l: &Look) -> El {
         .children(v.review_label().map(|r| chip(l, "pr-review", r, k.c.text_base)))
         .child(chip(l, "pr-size", format!("+{} −{}", v.additions, v.deletions), k.c.text_base))
         .child(chip(l, "pr-files", files, k.c.text_base))
-        .children(v.labels.iter().enumerate().map(|(i, label)| chip(l, &format!("pr-label-{i}"), label.name.clone(), k.c.text_muted)));
+        .children(v.labels.iter().enumerate().map(|(i, label)| detail::label_pill(l, &format!("pr-label-{i}"), label.name.clone())));
     let who = v.author.as_ref().map_or_else(|| "Aberto".to_owned(), |a| format!("Aberto por {}", a.login));
     let dates = [
         Some(who),

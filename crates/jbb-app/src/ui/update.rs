@@ -1,9 +1,9 @@
 //! Available before sign-in as well as in the main window.
 use crate::{state::App, theme::Look, updater::Status};
-use rune::El;
-use rune_kit::{Button, ControlSize};
+use rune::{El, text};
 
 pub(super) fn button(s: &App, l: &Look) -> Option<El> {
+    let busy = matches!(s.updater.status, Status::Checking | Status::Downloading | Status::Pending(_) | Status::Installing);
     let (label, help, disabled) = match &s.updater.status {
         Status::Disabled => return None,
         Status::Idle => (format!("v{}", env!("CARGO_PKG_VERSION")), "Verificar atualizações".into(), false),
@@ -17,19 +17,19 @@ pub(super) fn button(s: &App, l: &Look) -> Option<El> {
         Status::Installed => ("Reiniciar agora".into(), "Abrir a versão instalada".into(), s.closing),
         Status::Failed(error) => ("Tentar atualização".into(), format!("Não foi possível verificar ou baixar a atualização: {error}"), false),
     };
-    Some(
-        Button::new(label)
-            .control_size(ControlSize::Small)
-            .help(help)
-            .disabled(disabled)
-            .on_press_tx(|s: &mut App, tx| {
-                if matches!(s.updater.status, Status::Ready(_) | Status::InstallFailed(_) | Status::Installed) {
-                    s.restart_for_update(tx);
-                } else {
-                    s.updater.check();
-                }
-            })
-            .build(&l.k)
-            .key("app-update"),
-    )
+    // A chip like the card's, at the search's height beside it in the toolbar.
+    let k = &l.k;
+    let chip = super::detail::chip_action(l, "app-update", !disabled).h(28.0).help(help);
+    let chip = if disabled {
+        chip.busy(busy)
+    } else {
+        chip.on_press_tx(|s: &mut App, tx| {
+            if matches!(s.updater.status, Status::Ready(_) | Status::InstallFailed(_) | Status::Installed) {
+                s.restart_for_update(tx);
+            } else {
+                s.updater.check();
+            }
+        })
+    };
+    Some(chip.child(text(label).font(k.ty.small_medium).color(if disabled { k.c.text_muted } else { k.c.text_base })))
 }
