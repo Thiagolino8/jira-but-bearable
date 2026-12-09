@@ -470,6 +470,11 @@ glyph!(
     r#"<path d="M9 3H13V7M13 3L7.5 8.5M11 9.5V12.5C11 12.8 10.8 13 10.5 13H3.5C3.2 13 3 12.8 3 12.5V5.5C3 5.2 3.2 5 3.5 5H6.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#
 );
 glyph!(
+    TERMINAL,
+    "jbb-terminal",
+    r#"<rect x="2.2" y="3" width="11.6" height="10" rx="1.6" stroke="currentColor" stroke-width="1.2" fill="none"/><path d="M4.8 6.4L6.8 8L4.8 9.6M8.2 10H11" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#
+);
+glyph!(
     COPY,
     "jbb-copy",
     r#"<rect x="5.5" y="5.5" width="7.5" height="7.5" rx="1.6" stroke="currentColor" stroke-width="1.3" fill="none"/><path d="M10.5 3.6V3.5C10.5 3 10.1 2.8 9.6 2.8H4.2C3.4 2.8 2.8 3.4 2.8 4.2V9.6C2.8 10.1 3.1 10.5 3.6 10.5" stroke="currentColor" stroke-width="1.3" fill="none"/>"#

@@ -159,15 +159,22 @@ fn head(s: &App, c: &Card, d: Option<&Detail>, l: &Look, layer: &mut Vec<El>) ->
         .build(k)
         .key("edit-title");
     let web = IconButton::new(&theme::EXTERNAL).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Small).help("Abrir no Jira (O)").on_press_tx(|s: &mut App, tx: &mut Tx| s.open_in_browser(tx)).build(k).key("open-web");
+    // An action among the properties: drawn as one of their chips, a loader in its icon's place
+    // while the thread opens.
     let t3 = s.cfg.is_some().then(|| {
+        let chip = chip(l, "open-t3").role("button").busy(s.t3_launching).disabled(s.t3_launching);
+        if s.t3_launching {
+            return chip.child(menu_loader(l, "open-t3-loader")).child(text("Abrindo no T3 Code…").font(k.ty.small_medium).color(k.c.text_muted));
+        }
         let (key, id) = (c.key.clone(), c.id.clone());
-        Button::new(if s.t3_launching { "Abrindo no T3 Code…" } else { "Abrir no T3 Code" })
-            .variant(ButtonVariant::Ghost)
-            .control_size(ControlSize::Small)
-            .disabled(s.t3_launching)
+        chip.focusable(true)
+            .press_on_return()
+            .focus_ring(2.0, 1.0, k.c.border_focus)
+            .cursor(rune::Cursor::Pointer)
+            .hover_fill(k.c.hover)
             .on_press(move |s: &mut App| s.open_in_t3(&key, &id))
-            .build(k)
-            .key("open-t3")
+            .child(icon(&theme::TERMINAL, 13.0).color(k.c.icon_faint))
+            .child(text("Abrir no T3 Code").font(k.ty.small_medium).color(k.c.text_base))
     });
     // Shown from what's here while Jira is read again for what's changed since.
     let rereading = (d.is_some() && s.rereading(&c.key)).then(|| pending::note(l, "detail-rereading", "atualizando"));
