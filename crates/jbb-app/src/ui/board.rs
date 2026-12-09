@@ -16,6 +16,9 @@ const FOLDED_W: f32 = 48.0;
 const GAP: f32 = 12.0;
 /// People shown as quick filters over the board, at most.
 const FACES: usize = 8;
+/// A face's avatar, across, and the room around it for the ring of a face picked.
+const FACE: f32 = 26.0;
+const FACE_PAD: f32 = 2.0;
 
 pub fn pane(s: &App, l: &Look, cx: &Cx<App>, layer: &mut Vec<El>) -> El {
     let k = &l.k;
@@ -33,7 +36,7 @@ pub fn pane(s: &App, l: &Look, cx: &Cx<App>, layer: &mut Vec<El>) -> El {
     // The list, or the board's columns, read again: what's shown stays, faded.
     let loading = s.list().is_some_and(|x| x.loading) || s.boards_reading();
     let body = if first {
-        pending::board(l, COL_W, GAP, BOARD_PAD).clip_fade(0.0, 0.0, 48.0, 64.0)
+        skeleton(s, &lay, l)
     } else if lay.cols.is_empty() || unread || (s.cards().is_empty() && lay.board.is_none()) {
         empty(s, l)
     } else {
@@ -95,9 +98,15 @@ fn header(s: &App, lay: &Layout, l: &Look, layer: &mut Vec<El>) -> El {
     let total = s.cards().len();
     let pending = s.board_columns_pending();
     let shown: usize = lay.cols.iter().map(|c| c.count).sum();
-    // No columns yet to count the cards in: the list's.
-    let count = if shown == total || pending { total.to_string() } else { format!("{shown} de {total}") };
     let list = s.list();
+    // Not read yet: how many isn't known, not zero. No columns yet to count the cards in: the
+    // list's.
+    let count = if list.is_none_or(list::first_reading) {
+        pending::bone(l, 9.0, 0).w(18.0)
+    } else {
+        text(if shown == total || pending { total.to_string() } else { format!("{shown} de {total}") }).font(l.mono(11.0)).color(k.c.text_faint)
+    }
+    .key("board-count");
     let status = match list {
         Some(x) if x.loading => pending::note(l, "board-status", if list::first_reading(x) { "carregando" } else { "atualizando" }),
         Some(x) if x.error.is_some() => text("Falhou ao atualizar").font(k.ty.small).color(k.c.danger.fg).key("board-status"),
@@ -109,7 +118,7 @@ fn header(s: &App, lay: &Layout, l: &Look, layer: &mut Vec<El>) -> El {
         .gap(8.0)
         .center_y()
         .child(text(view.map_or(String::new(), |v| v.title.clone())).font(k.ty.body_medium).color(k.c.text_strong).truncate().shrink().min_w(60.0))
-        .child(text(count).font(l.mono(11.0)).color(k.c.text_faint).key("board-count"))
+        .child(count)
         .child(board_picker(s, lay, l, layer))
         .child(el().grow(1.0))
         .child(switch(s, l));
@@ -142,8 +151,10 @@ fn header(s: &App, lay: &Layout, l: &Look, layer: &mut Vec<El>) -> El {
     } else {
         prefs.picked.map(|_| "Colunas indisponíveis")
     };
+    // As tall as the faces, with them or not yet: the columns don't move down when they come.
     let under = row()
         .w_full()
+        .min_h(FACE + 2.0 * FACE_PAD)
         .gap(10.0)
         .center_y()
         .children(super::work_scope(s, l))
@@ -253,13 +264,13 @@ fn faces(s: &App, l: &Look) -> El {
     let faces = choices.iter().take(FACES).cloned().map(|c| {
         let at = at.clone();
         let face = match &c.key {
-            Key::Id(id) if !id.is_empty() => theme::avatar(l, id, &c.label, 26.0),
-            _ => row().size(26.0, 26.0).center().child(theme::nobody(l, 22.0)),
+            Key::Id(id) if !id.is_empty() => theme::avatar(l, id, &c.label, FACE),
+            _ => row().size(FACE, FACE).center().child(theme::nobody(l, 22.0)),
         };
         let label = format!("{}: {} {}", c.label, c.count, if c.count == 1 { "card" } else { "cards" });
         row()
             .key(format!("face-{}", c.label))
-            .padding(2.0)
+            .padding(FACE_PAD)
             .radius(15.0)
             .border(2.0, if c.checked { l.accent } else { l.accent.alpha(0.0) })
             .opacity(if any && !c.checked { 0.45 } else { 1.0 })
@@ -384,7 +395,7 @@ fn board(s: &App, lay: &Layout, l: &Look) -> El {
         // Each column scrolls on its own, the row of them sideways.
         let cols = lay.cols.iter().enumerate().map(|(c, x)| {
             let cards = lay.lanes.first().map_or(&[][..], |ln| ln.cells[c].as_slice());
-            column(s, lay, x, l, |w| if s.folded(x) { w } else { w.child(cell(s, lay, x, cards, l).key(format!("kbody-{}", x.id)).grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k)) }).h_full()
+            column(s, lay, x, false, l, |w| if s.folded(x) { w } else { w.child(cell(s, lay, x, cards, l).key(format!("kbody-{}", x.id)).grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k)) }).h_full()
         });
         return row()
             .key("board-scroll")
@@ -395,7 +406,7 @@ fn board(s: &App, lay: &Layout, l: &Look) -> El {
             .child(row().key("board-cols").h_full().px(BOARD_PAD).pb(16.0).gap(GAP).children(cols));
     }
     // With lanes: the heads, then a band of cells per lane, all scrolling together.
-    let heads = lay.cols.iter().map(|x| column(s, lay, x, l, |w| w));
+    let heads = lay.cols.iter().map(|x| column(s, lay, x, false, l, |w| w));
     let bands = lay.lanes.iter().map(|ln| lane(s, lay, ln, l));
     col()
         .key("board-scroll")
@@ -407,8 +418,31 @@ fn board(s: &App, lay: &Layout, l: &Look) -> El {
         .scroll_bar(k)
 }
 
-/// Column `c`'s frame and head; `body` adds what goes under the head.
-fn column(s: &App, lay: &Layout, c: &Col, l: &Look, body: impl FnOnce(El) -> El) -> El {
+/// The board before its first cards: its own columns, as they'll be, holding the shape of
+/// cards; columns made up while not even they are known.
+fn skeleton(s: &App, lay: &Layout, l: &Look) -> El {
+    if !s.board_columns_known(lay) {
+        return pending::board(l, COL_W, GAP, BOARD_PAD).clip_fade(0.0, 0.0, 48.0, 64.0);
+    }
+    let k = &l.k;
+    let cards = |c: usize, x: &Col| (!s.folded(x)).then(|| pending::board_cards(l, c, true));
+    let body = if s.view_prefs().lanes == Lanes::None {
+        let cols = lay.cols.iter().enumerate().map(|(c, x)| column(s, lay, x, true, l, |w| w.children(cards(c, x))).h_full());
+        row().key("board-scroll").w_full().grow(1.0).min_h(0.0).scroll_x().child(row().h_full().px(BOARD_PAD).pb(16.0).gap(GAP).children(cols))
+    } else {
+        // The heads, then one lane of cells, its title not known yet.
+        let heads = lay.cols.iter().map(|x| column(s, lay, x, true, l, |w| w));
+        let title = row().h(30.0).gap(8.0).center_y().child(pending::dot(l, 20.0, 0)).child(pending::bone(l, 9.0, 0).w(110.0));
+        let cells = lay.cols.iter().enumerate().map(|(c, x)| col().w(if s.folded(x) { FOLDED_W } else { COL_W }).radius(k.radius.lg).fill(k.c.layer_01).min_h(56.0).children(cards(c, x)));
+        let band = col().gap(4.0).child(title).child(row().gap(GAP).children(cells));
+        col().key("board-scroll").w_full().grow(1.0).min_h(0.0).scroll_xy().child(col().px(BOARD_PAD).pb(24.0).gap(10.0).child(row().gap(GAP).children(heads)).child(band))
+    };
+    pending::board_region().child(body.clip_fade(0.0, 0.0, 0.0, 64.0))
+}
+
+/// Column `c`'s frame and head; `body` adds what goes under the head. `reading`: its cards on
+/// their way, their count not known yet.
+fn column(s: &App, lay: &Layout, c: &Col, reading: bool, l: &Look, body: impl FnOnce(El) -> El) -> El {
     let k = &l.k;
     let folded = s.folded(c);
     let over = s.dragging.as_ref().filter(|g| g.lifted && g.over.as_deref() == Some(&c.id) && g.from != c.id).is_some();
@@ -426,7 +460,8 @@ fn column(s: &App, lay: &Layout, c: &Col, l: &Look, body: impl FnOnce(El) -> El)
     let mark = theme::status_mark(l, c.category, 13.0);
     // Jira's limit counts the whole board; the count here is only this list's cards.
     let limit = c.max.map(|m| text(format!("{} · máx {m}", c.count)).font(l.mono(11.0)).color(k.c.text_faint).help(format!("Limite do board no Jira: {m} cards nesta coluna (a contagem é desta lista)")));
-    let count = text(c.count.to_string()).font(l.mono(11.0)).color(k.c.text_faint);
+    let count = if reading { pending::bone(l, 9.0, 0).w(12.0) } else { text(c.count.to_string()).font(l.mono(11.0)).color(k.c.text_faint) };
+    let limit = limit.filter(|_| !reading);
     let fold = IconButton::new(if folded { &theme::CHEVRON_RIGHT } else { &theme::CHEVRON_LEFT })
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Mini)
@@ -459,7 +494,7 @@ fn column(s: &App, lay: &Layout, c: &Col, l: &Look, body: impl FnOnce(El) -> El)
         .border(1.5, line)
         .opacity(if carrying && reach == Some(false) && !over && !walks { 0.6 } else { 1.0 })
         .role("group")
-        .label(format!("{}, {} {}", c.title, c.count, if c.count == 1 { "card" } else { "cards" }))
+        .label(if reading { c.title.clone() } else { format!("{}, {} {}", c.title, c.count, if c.count == 1 { "card" } else { "cards" }) })
         .help(if folded { c.title.clone() } else { String::new() })
         .animate_layout()
         .child(head.key(format!("khead-{}", c.id)).on_secondary_press(move |s: &mut App, at, tx| s.open_context(Target::Column(menu_id.clone()), Some(at), tx)));

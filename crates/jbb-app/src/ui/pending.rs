@@ -149,38 +149,52 @@ pub fn list(l: &Look, grouped: bool, card_h: f32, group_h: f32) -> El {
 /// How many cards each skeleton column holds, and how many lines each card's title takes.
 const COLUMNS: [&[usize]; 4] = [&[2, 1, 2], &[1, 2], &[2, 2, 1, 1], &[1]];
 
-/// The board before its first cards: columns of cards the shape of the board's.
+/// How faint the `c`th column of a board's skeleton is: the further right, the fainter.
+fn fade(c: usize) -> f32 {
+    (1.0 - c as f32 * 0.14).max(0.3)
+}
+
+/// The cards of the `c`th column of a board before its first cards, the shape of the board's;
+/// `fading`: fainter the further right (else the column they're in fades).
+pub fn board_cards(l: &Look, c: usize, fading: bool) -> El {
+    let k = &l.k;
+    let faces = COLUMNS[c % COLUMNS.len()].iter().enumerate().map(|(j, &lines)| {
+        let i = c + j;
+        let mut title = col().w_full().gap(7.0).child(line(l, 10.0, 0.92, i));
+        if lines > 1 {
+            title = title.child(line(l, 10.0, 0.58, i));
+        }
+        col()
+            .key(format!("sk-card-{c}-{j}"))
+            .w_full()
+            .padding(12.0)
+            .gap(12.0)
+            .radius(k.radius.md)
+            .fill(l.paper)
+            .border(1.0, k.c.border_weak)
+            .child(title)
+            .child(row().w_full().gap(6.0).center_y().child(bone(l, 12.0, i).w(12.0)).child(bone(l, 9.0, i).w(52.0)).child(el().grow(1.0)).child(dot(l, 20.0, i)))
+    });
+    col().w_full().px(8.0).pb(8.0).pt(2.0).gap(8.0).opacity(if fading { fade(c) } else { 1.0 }).children(faces)
+}
+
+/// A column head not here yet: its status mark, title and count.
+fn board_head(l: &Look, c: usize) -> El {
+    row().w_full().h(40.0).pl(12.0).pr(12.0).gap(8.0).center_y().child(dot(l, 13.0, c)).child(bone(l, 9.0, c).w(70.0 + 18.0 * (c % 2) as f32)).child(bone(l, 9.0, c).w(12.0))
+}
+
+/// The board before its first cards, its columns not known yet either: columns of cards the
+/// shape of a board's.
 pub fn board(l: &Look, col_w: f32, gap: f32, pad: f32) -> El {
     let k = &l.k;
-    let cols = COLUMNS.iter().enumerate().map(|(c, cards)| {
-        let head = row().w_full().h(40.0).pl(12.0).pr(12.0).gap(8.0).center_y().child(dot(l, 13.0, c)).child(bone(l, 9.0, c).w(70.0 + 18.0 * (c % 2) as f32)).child(bone(l, 9.0, c).w(12.0));
-        let faces = cards.iter().enumerate().map(|(j, &lines)| {
-            let i = c + j;
-            let mut title = col().w_full().gap(7.0).child(line(l, 10.0, 0.92, i));
-            if lines > 1 {
-                title = title.child(line(l, 10.0, 0.58, i));
-            }
-            col()
-                .key(format!("sk-card-{c}-{j}"))
-                .w_full()
-                .padding(12.0)
-                .gap(12.0)
-                .radius(k.radius.md)
-                .fill(l.paper)
-                .border(1.0, k.c.border_weak)
-                .child(title)
-                .child(row().w_full().gap(6.0).center_y().child(bone(l, 12.0, i).w(12.0)).child(bone(l, 9.0, i).w(52.0)).child(el().grow(1.0)).child(dot(l, 20.0, i)))
-        });
-        col()
-            .key(format!("sk-col-{c}"))
-            .w(col_w)
-            .radius(k.radius.lg)
-            .fill(k.c.layer_01)
-            .opacity(1.0 - c as f32 * 0.14)
-            .child(head)
-            .child(col().w_full().px(8.0).pb(8.0).pt(2.0).gap(8.0).children(faces))
-    });
-    region("board-skeleton", "Carregando o quadro").grow(1.0).min_h(0.0).child(row().px(pad).pb(16.0).gap(gap).items_start().children(cols))
+    let cols = (0..COLUMNS.len()).map(|c| col().key(format!("sk-col-{c}")).w(col_w).radius(k.radius.lg).fill(k.c.layer_01).opacity(fade(c)).child(board_head(l, c)).child(board_cards(l, c, false)));
+    board_region().child(row().px(pad).pb(16.0).gap(gap).items_start().children(cols))
+}
+
+/// What holds a board's skeleton: one indeterminate progress indicator, the room under the
+/// header.
+pub fn board_region() -> El {
+    region("board-skeleton", "Carregando o quadro").grow(1.0).min_h(0.0)
 }
 
 // ---------------------------------------------------------------------------------------------
