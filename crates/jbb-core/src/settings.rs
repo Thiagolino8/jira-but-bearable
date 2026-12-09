@@ -43,7 +43,8 @@ pub struct Settings {
     pub api: Api,
     /// Each project's repositories, by project key.
     pub repos: BTreeMap<String, Repo>,
-    /// Project ID or absolute path where a thread started from Jira begins.
+    /// Project ID or absolute path where a thread started from Jira begins. Unset: T3 Code's
+    /// "No project".
     pub t3_project: Option<String>,
 }
 

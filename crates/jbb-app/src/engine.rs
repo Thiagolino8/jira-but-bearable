@@ -1970,14 +1970,16 @@ impl Engine {
                 let result = (|| {
                     let cfg = cfg_of(self, id).ok_or("Sessão encerrada")?;
                     let settings = jbb_core::settings::Settings::load(&cfg)?;
-                    let project = settings.t3_project.as_deref().map(str::trim).filter(|p| !p.is_empty()).ok_or_else(|| {
-                        let path = jbb_core::settings::Settings::path_for(&cfg).map(|p| p.display().to_string()).unwrap_or_else(|_| "settings.toml".into());
-                        format!("Preencha t3_project em {path} com o ID ou caminho absoluto de um projeto do T3 Code.")
-                    })?;
+                    // Unset: T3 Code's "No project"; the agent finds the repositories on its own.
+                    let project = settings.t3_project.as_deref().map(str::trim).filter(|p| !p.is_empty());
                     let fields = self.fields(id, client, store)?;
                     let detail = client.detail(if issue.is_empty() { &key } else { &issue }, &fields, false).map_err(|e| e.to_string())?;
+                    let hint = project.is_none().then(|| {
+                        let path = jbb_core::settings::Settings::path_for(&cfg).map(|p| p.display().to_string()).unwrap_or_else(|_| "settings.toml".into());
+                        format!("Abra uma conversa em No project no T3 Code uma vez ou preencha t3_project em {path} com o ID ou caminho absoluto de um projeto do T3 Code.")
+                    });
                     let child = self.write(id, || jbb_core::t3::start(project, &detail.card.key))?;
-                    jbb_core::t3::finish(child, &cfg, &detail)?;
+                    jbb_core::t3::finish(child, &cfg, &detail, hint.as_deref())?;
                     Ok(detail.card.key)
                 })();
                 self.emit_in(id, Ev::T3Thread(result));

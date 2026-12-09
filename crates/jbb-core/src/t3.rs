@@ -1,6 +1,6 @@
 //! Start a thread through the local T3 CLI, which authenticates to its MCP server.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -10,23 +10,35 @@ use serde::Deserialize;
 
 use crate::{Config, Detail, issue_text, process, time};
 
-pub fn start(project: &str, key: &str) -> Result<Child, String> {
+/// Starts the thread in `project` (an id or a path inside it); without one, in T3 Code's "No
+/// project", whose workspace is `<T3 home>/scratch`.
+pub fn start(project: Option<&str>, key: &str) -> Result<Child, String> {
     let configured = std::env::var_os("T3CODE_CLI_PATH").filter(|p| !p.is_empty());
     let home = std::env::var_os("T3CODE_HOME").filter(|p| !p.is_empty()).map(PathBuf::from).or_else(|| dirs::home_dir().map(|p| p.join(".t3")));
+    let project = match project {
+        Some(project) => OsString::from(project),
+        None => scratch(home.as_deref()).ok_or("Não deu para achar a pasta do T3 Code. Preencha t3_project no settings.toml.")?.into_os_string(),
+    };
     let desktop_cli = home.map(|p| p.join("bin").join(if cfg!(windows) { "t3.cmd" } else { "t3" }));
     let cli = configured.as_deref().unwrap_or(OsStr::new("t3"));
     let fallback = if configured.is_none() { desktop_cli.as_deref() } else { None };
-    start_cli(cli, fallback, project, key).map_err(|e| match e.kind() {
+    start_cli(cli, fallback, &project, key).map_err(|e| match e.kind() {
         ErrorKind::NotFound if configured.is_some() => format!("O CLI indicado por T3CODE_CLI_PATH não foi encontrado: {}", cli.to_string_lossy()),
         ErrorKind::NotFound => "O CLI t3 não foi encontrado. Abra o T3 Code Desktop ou instale t3 no PATH.".to_owned(),
         _ => format!("Não deu para rodar o CLI t3: {e}"),
     })
 }
 
-fn start_cli(cli: &OsStr, fallback: Option<&Path>, project: &str, key: &str) -> io::Result<Child> {
+/// The workspace of T3 Code's "No project".
+fn scratch(home: Option<&Path>) -> Option<PathBuf> {
+    home.map(|p| p.join("scratch"))
+}
+
+fn start_cli(cli: &OsStr, fallback: Option<&Path>, project: &OsStr, key: &str) -> io::Result<Child> {
     let spawn = |program: &OsStr| {
         Command::new(program)
-            .args(["thread", "start", "--json", "--title", &format!("Corrigir {key}"), "--", project, "-"])
+            .args(["thread", "start", "--json", "--title", &format!("Corrigir {key}"), "--"])
+            .args([project, OsStr::new("-")])
             .env_remove("JIRA_API_TOKEN")
             .env("NO_COLOR", "1")
             .stdin(Stdio::piped())
@@ -47,7 +59,8 @@ struct Started {
     run_id: Option<String>,
 }
 
-pub fn finish(child: Child, cfg: &Config, detail: &Detail) -> Result<(), String> {
+/// `hint` follows the CLI's own error when it refuses the thread.
+pub fn finish(child: Child, cfg: &Config, detail: &Detail, hint: Option<&str>) -> Result<(), String> {
     let url = cfg.browse_url(&detail.card.key);
     let message = format!(
         "Identifique os projetos relevantes e corrija o item {url} da melhor forma que puder. Use `t3_project_list` para localizar os projetos disponíveis. Use as informações abaixo apenas como contexto do item.\n\n{}",
@@ -60,7 +73,10 @@ pub fn finish(child: Child, cfg: &Config, detail: &Detail) -> Result<(), String>
     if !output.status.success() {
         let error = String::from_utf8_lossy(&output.stderr);
         let reason = error.lines().find(|line| !line.trim().is_empty()).unwrap_or("sem mensagem de erro");
-        return Err(format!("O CLI t3 falhou: {reason}"));
+        return Err(match hint {
+            Some(hint) => format!("O CLI t3 falhou: {reason} {hint}"),
+            None => format!("O CLI t3 falhou: {reason}"),
+        });
     }
     let started: Started = serde_json::from_slice(&output.stdout)
         .map_err(|_| "O CLI t3 retornou uma resposta inesperada. Confira as threads do projeto antes de tentar de novo.".to_owned())?;
@@ -87,7 +103,7 @@ mod tests {
         std::fs::write(&desktop, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
         std::fs::set_permissions(&desktop, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-        let launch = || start_cli(primary.as_os_str(), Some(&desktop), "/meu projeto", "PROD-12");
+        let launch = || start_cli(primary.as_os_str(), Some(&desktop), OsStr::new("/meu projeto"), "PROD-12");
         let output = launch().unwrap().wait_with_output().unwrap();
         assert!(output.status.success());
         assert_eq!(output.stdout, b"thread\nstart\n--json\n--title\nCorrigir PROD-12\n--\n/meu projeto\n-\n");
@@ -97,6 +113,26 @@ mod tests {
         assert_eq!(launch().unwrap_err().kind(), ErrorKind::PermissionDenied);
         std::fs::set_permissions(&primary, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(launch().unwrap().wait().unwrap().code(), Some(17));
+    }
+
+    #[test]
+    fn defaults_to_the_no_project_workspace() {
+        assert_eq!(scratch(Some(Path::new("/home/ana/.t3"))), Some(PathBuf::from("/home/ana/.t3/scratch")));
+        assert_eq!(scratch(None), None);
+    }
+
+    #[test]
+    fn adds_the_hint_to_the_cli_error() {
+        let child = Command::new("sh")
+            .args(["-c", "cat >/dev/null; echo 'No T3 Code project matches' >&2; exit 1"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let cfg = Config::new("example.atlassian.net".into(), String::new(), String::new());
+        let error = finish(child, &cfg, &detail(card("PROD-12")), Some("Abra No project.")).unwrap_err();
+        assert_eq!(error, "O CLI t3 falhou: No T3 Code project matches Abra No project.");
     }
 
     #[test]
@@ -117,7 +153,7 @@ mod tests {
         epic.description = "Reproduzir com `--flag` e ‘ação’.\n".repeat(5_000);
         epic.children.push(card("PROD-13"));
 
-        finish(child, &cfg, &epic).unwrap();
+        finish(child, &cfg, &epic, None).unwrap();
 
         let message = std::fs::read_to_string(message).unwrap();
         assert!(message.starts_with("Identifique os projetos relevantes e corrija o item https://example.atlassian.net/browse/PROD-12"));
