@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use jbb_core::board::{Board, BoardSummary};
-use jbb_core::model::{Card, Transition};
+use jbb_core::model::{Card, Kind, Status, Transition};
 use rune::{Drag, Phase, Tx};
 
 use super::{App, Field, Menu, Pending};
@@ -32,6 +32,10 @@ const BOARDS_RETRY: f64 = 60.0;
 /// Seconds a whole reading of a project's boards stands before the open board reads them again
 /// (a column added, or remapped, in Jira).
 const BOARDS_FRESH: f64 = 300.0;
+
+/// The most projects whose boards the open epic reads to name its children's columns (see
+/// [`App::column_label`]); those of other projects already known name theirs too.
+const CHILD_PROJECTS: usize = 3;
 
 pub(super) struct MemberAsk {
     version: i64,
@@ -462,6 +466,10 @@ impl App {
     /// From `poll`: the open board's boards read again when due, cards unanswered asked about
     /// again, and a wake for the next of either.
     pub fn boards_tick(&mut self, now: f64, tx: &mut Tx) {
+        self.ask_child_boards();
+        if let Some(at) = self.next_child_boards_ask().filter(|at| *at > now) {
+            tx.wake_at(at);
+        }
         if !self.on_board() {
             return;
         }
@@ -495,6 +503,72 @@ impl App {
             self.cards().iter().filter_map(|c| pending.get(&c.id).map(|ask| ask.started + BOARDS_RETRY))
         });
         boards.chain(retry).min_by(f64::total_cmp)
+    }
+
+    /// How the column of a card of `project` in `status` reads, as the open list's board shows
+    /// columns: the Jira board's column holding the status (that of the board shown, if it's one
+    /// of the project's, else the first of them that maps it), else the status; or the category.
+    pub fn column_label(&self, project: &str, status: &Status) -> String {
+        match self.view_prefs().columns {
+            Columns::Category => status.category.label().to_owned(),
+            Columns::Status => status.name.clone(),
+            Columns::Board => self.board_column(project, &status.id).unwrap_or_else(|| status.name.clone()),
+        }
+    }
+
+    fn board_column(&self, project: &str, status_id: &str) -> Option<String> {
+        let (boards, _) = self.project_boards.get(project)?;
+        let source = BoardSource::Project(project.to_owned());
+        let shown = self.list_board().map(|b| b.id);
+        let board = boards
+            .iter()
+            .map(|b| self.newest_copy(b.id, &source).map_or(b, |(b, ..)| b))
+            .filter(|b| b.shows(status_id))
+            .min_by_key(|b| Some(b.id) != shown)?;
+        Some(board.columns[board.column_of(status_id)?].name.clone())
+    }
+
+    /// The projects whose boards name the columns of the open epic's children, when the board
+    /// shows Jira's columns: theirs, the epic's own first, at most [`CHILD_PROJECTS`].
+    fn child_projects(&self) -> Vec<String> {
+        if self.view_prefs().columns != Columns::Board {
+            return Vec::new();
+        }
+        let Some(d) = self.selected.as_deref().and_then(|k| self.details.get(k)) else { return Vec::new() };
+        let epic = self.card(&d.card.key).unwrap_or(&d.card);
+        if !epic.same_issue(&d.card) || epic.kind.kind() != Kind::Epic {
+            return Vec::new();
+        }
+        let mut projects: Vec<String> = Vec::new();
+        for c in &d.children {
+            if !c.project_key.is_empty() && !projects.contains(&c.project_key) {
+                projects.push(c.project_key.clone());
+            }
+        }
+        // Stable: the others stay in the order their children come.
+        projects.sort_by_key(|p| *p != epic.project_key);
+        projects.truncate(CHILD_PROJECTS);
+        projects
+    }
+
+    /// Reads the boards of the open epic's children's projects never read, or due again.
+    fn ask_child_boards(&mut self) {
+        for project in self.child_projects() {
+            let source = BoardSource::Project(project);
+            let due = match self.boards_asked.get(&source) {
+                None => true,
+                Some(Some(at)) => self.now >= *at,
+                Some(None) => false,
+            };
+            if due {
+                self.read_boards(source);
+            }
+        }
+    }
+
+    /// When the boards of the open epic's children's projects are next read.
+    fn next_child_boards_ask(&self) -> Option<f64> {
+        self.child_projects().into_iter().filter_map(|p| self.boards_asked.get(&BoardSource::Project(p)).copied().flatten()).min_by(f64::total_cmp)
     }
 
     fn read_boards(&mut self, source: BoardSource) {

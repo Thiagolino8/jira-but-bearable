@@ -536,7 +536,7 @@ fn child_actions(s: &App, c: &Card, id: &str, l: &Look, layer: &mut Vec<El>) -> 
         .on_press(move |s: &mut App| s.open_child_actions(&key, &issue))
         .build(k);
     let mut menu = Menu::new(format!("child-actions-{}", c.key)).trigger(trigger).label(label).placement(Placement::BottomEnd);
-    let Some(Open::ChildActions { key, id: issue, status_failed }) = &s.menu else { return menu.build(k, layer) };
+    let Some(Open::ChildActions { key, id: issue, status_failed, moving: false }) = &s.menu else { return menu.build(k, layer) };
     if key != &c.key || issue != id {
         return menu.build(k, layer);
     }
@@ -577,6 +577,52 @@ fn child_actions(s: &App, c: &Card, id: &str, l: &Look, layer: &mut Vec<El>) -> 
         menu = status_items(menu.separator().group_label("Mover para"), s, c, *status_failed, l);
     } else {
         menu = menu.separator().item(MenuItem::new("Abra o card para acessar as opções de edição").disabled(true));
+    }
+    menu.build(k, layer)
+}
+
+/// The column child `c` of the open epic shows, pressed for where it can go from there. Plain
+/// text when the window has no card of it to move (see [`child_actions`]).
+fn child_column(s: &App, c: &Card, id: &str, l: &Look, layer: &mut Vec<El>) -> El {
+    let k = &l.k;
+    let column = s.column_label(&c.project_key, s.display_status(c));
+    let name = text(column.clone()).font(k.ty.small_medium).color(k.c.text_base).truncate().shrink().min_w(0.0);
+    let movable = !id.is_empty() && s.card(&c.key).is_some_and(|card| card.id == id);
+    if !movable {
+        return row()
+            .key(format!("child-column-{}", c.key))
+            .h(26.0)
+            .px(8.0)
+            .center_y()
+            .max_w(180.0)
+            .role("text")
+            .label(format!("Coluna de {}: {column}", c.key))
+            .child(name.color(k.c.text_muted));
+    }
+    let sync = s.card_sync(&c.key).status;
+    let (key, issue) = (c.key.clone(), id.to_owned());
+    let label = match sync {
+        Some(st) => format!("Coluna de {}: {column}, {}. Mudar coluna", c.key, pending::sync_word(st)),
+        None => format!("Coluna de {}: {column}. Mudar coluna", c.key),
+    };
+    let trigger = syncing_chip(l, chip(l, &format!("child-column-{}", c.key)), sync)
+        .max_w(180.0)
+        .focusable(true)
+        .press_on_return()
+        .focus_ring(2.0, 1.0, k.c.border_focus)
+        .cursor(rune::Cursor::Pointer)
+        .hover_fill(k.c.hover)
+        .role("button")
+        .label(label)
+        .on_press(move |s: &mut App| s.open_child_move(&key, &issue))
+        .child(name)
+        .child(chevron(l, sync));
+    let mut menu = Menu::new(format!("child-move-{}", c.key)).trigger(trigger).label(format!("Mover {} para", c.key)).placement(Placement::BottomEnd).min_width(240.0);
+    if let Some(Open::ChildActions { key, id: issue, status_failed, moving: true }) = &s.menu
+        && *key == c.key
+        && issue == id
+    {
+        menu = status_items(menu.open(true).on_close(|s: &mut App| s.menu = None).group_label("Mover para"), s, c, *status_failed, l);
     }
     menu.build(k, layer)
 }
@@ -651,7 +697,14 @@ fn reading(s: &App, d: &Detail, l: &Rc<Look>, layer: &mut Vec<El>) -> El {
             if epic {
                 let (key, issue) = (x.key.clone(), original.id.clone());
                 let link = link.on_secondary_press(move |s: &mut App, _, _| s.open_child_actions(&key, &issue));
-                row().key(format!("epic-child-{}", x.key)).w_full().center_y().gap(4.0).child(link.grow(1.0).shrink().min_w(0.0)).child(child_actions(s, x, &original.id, l, layer))
+                row()
+                    .key(format!("epic-child-{}", x.key))
+                    .w_full()
+                    .center_y()
+                    .gap(4.0)
+                    .child(link.grow(1.0).shrink().min_w(0.0))
+                    .child(child_column(s, x, &original.id, l, layer))
+                    .child(child_actions(s, x, &original.id, l, layer))
             } else {
                 link
             }

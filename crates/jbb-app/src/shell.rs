@@ -521,6 +521,24 @@ pub fn scene_demo(s: &mut App) {
     demo::load(s);
 }
 
+/// An epic open, each child with the column it's in.
+pub fn scene_epic(s: &mut App) {
+    scene_demo(s);
+    demo::load_epic(s);
+}
+
+/// The epic's child in review, its column pressed: where it can go.
+pub fn scene_epic_menu(s: &mut App) {
+    scene_epic(s);
+    let key = "PAG-1209";
+    s.open_child_move(key, &format!("id-{key}"));
+    let to = |id: &str, name: &str, cat| jbb_core::model::Transition { id: id.into(), name: name.into(), to: jbb_core::model::Status { id: name.into(), name: name.into(), category: cat } };
+    use jbb_core::model::Category::*;
+    s.transitions.insert(key.into(), vec![to("11", "Em desenvolvimento", InProgress), to("31", "Concluído", Done)]);
+    let boards = s.project_boards.get("PAG").map(|(b, _)| b.clone()).unwrap_or_default();
+    s.boards.insert(key.into(), boards);
+}
+
 pub fn scene_inbox(s: &mut App) {
     scene_demo(s);
     demo::load_inbox(s);

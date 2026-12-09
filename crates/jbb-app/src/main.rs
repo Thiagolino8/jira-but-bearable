@@ -94,6 +94,8 @@ fn main() {
             ("filter", shell::scene_filter),
             ("board", shell::scene_board),
             ("board-lanes", shell::scene_board_lanes),
+            ("epic", shell::scene_epic),
+            ("epic-menu", shell::scene_epic_menu),
             ("signin", shell::scene_signin),
             ("themes", shell::scene_themes),
             ("theme-draft", shell::scene_theme_draft),
