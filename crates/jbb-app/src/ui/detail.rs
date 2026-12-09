@@ -102,8 +102,25 @@ fn placeholder(l: &Look, title: &str, body: &str) -> El {
         .child(text(body.to_owned()).font(k.ty.small).color(k.c.text_faint).wrap().max_w(360.0))
 }
 
-fn chip(l: &Look, key: &str) -> El {
+/// A property chip: the card's, and anything shown beside it or like it.
+pub(super) fn chip(l: &Look, key: &str) -> El {
     row().key(key.to_owned()).h(26.0).px(8.0).gap(6.0).center_y().radius(l.k.radius.md).border(1.0, l.k.c.border_weak).fill(l.k.c.layer_01)
+}
+
+/// A label: a pill in the accent, the card's and anything else's (a pull request's, say).
+pub(super) fn label_pill(l: &Look, key: &str, words: String) -> El {
+    row().key(key.to_owned()).h(26.0).px(9.0).center_y().radius(13.0).fill(l.tint(0.12)).child(text(words).font(l.k.ty.small_medium).color(l.accent))
+}
+
+/// An action drawn as a [`chip`], for one that sits among chips or chip-like controls. Disabled,
+/// it takes no focus or press.
+pub(super) fn chip_action(l: &Look, key: &str, enabled: bool) -> El {
+    let k = &l.k;
+    let chip = chip(l, key).role("button");
+    if !enabled {
+        return chip.disabled(true);
+    }
+    chip.focusable(true).press_on_return().focus_ring(2.0, 1.0, k.c.border_focus).cursor(rune::Cursor::Pointer).hover_fill(k.c.hover)
 }
 
 /// A property chip whose change of ours is still on its way: drawn in the accent, and with
@@ -162,17 +179,12 @@ fn head(s: &App, c: &Card, d: Option<&Detail>, l: &Look, layer: &mut Vec<El>) ->
     // An action among the properties: drawn as one of their chips, a loader in its icon's place
     // while the thread opens.
     let t3 = s.cfg.is_some().then(|| {
-        let chip = chip(l, "open-t3").role("button").busy(s.t3_launching).disabled(s.t3_launching);
+        let chip = chip_action(l, "open-t3", !s.t3_launching);
         if s.t3_launching {
-            return chip.child(menu_loader(l, "open-t3-loader")).child(text("Abrindo no T3 Code…").font(k.ty.small_medium).color(k.c.text_muted));
+            return chip.busy(true).child(menu_loader(l, "open-t3-loader")).child(text("Abrindo no T3 Code…").font(k.ty.small_medium).color(k.c.text_muted));
         }
         let (key, id) = (c.key.clone(), c.id.clone());
-        chip.focusable(true)
-            .press_on_return()
-            .focus_ring(2.0, 1.0, k.c.border_focus)
-            .cursor(rune::Cursor::Pointer)
-            .hover_fill(k.c.hover)
-            .on_press(move |s: &mut App| s.open_in_t3(&key, &id))
+        chip.on_press(move |s: &mut App| s.open_in_t3(&key, &id))
             .child(icon(&theme::TERMINAL, 13.0).color(k.c.icon_faint))
             .child(text("Abrir no T3 Code").font(k.ty.small_medium).color(k.c.text_base))
     });
@@ -346,7 +358,7 @@ fn head(s: &App, c: &Card, d: Option<&Detail>, l: &Look, layer: &mut Vec<El>) ->
         }
     }
     if !c.labels.is_empty() || open_here("labels") {
-        let labels = c.labels.iter().enumerate().map(|(i, label)| row().key(format!("label-{i}")).h(26.0).px(9.0).center_y().radius(13.0).fill(l.tint(0.12)).child(text(label.clone()).font(k.ty.small_medium).color(l.accent)));
+        let labels = c.labels.iter().enumerate().map(|(i, label)| label_pill(l, &format!("label-{i}"), label.clone()));
         let labels = row().key("labels").gap(6.0).flex_wrap().radius(13.0).children(labels);
         props = props.child(editing_chip("labels", format!("Rótulos: {}", c.labels.join(", ")), labels));
     }
