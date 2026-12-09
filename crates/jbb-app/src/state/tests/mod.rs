@@ -107,6 +107,13 @@ pub fn deliver(rt: &mut Runtime<App>, ev: Ev) {
     rt.frame(TICK);
 }
 
+/// Jira answers the board's ask for the demo project's boards: it has none, so the board shows
+/// by status (till then, the columns are on their way).
+pub fn no_boards(rt: &mut Runtime<App>) {
+    let epoch = rt.state.engine.boards_epoch();
+    deliver(rt, Ev::ProjectBoards { project: "PAG".into(), boards: Ok(Vec::new()), statuses: Vec::new(), epoch, read_at: std::time::Instant::now(), complete: true });
+}
+
 /// Lets `secs` go by on the window's clock, in one frame.
 pub fn advance(rt: &mut Runtime<App>, secs: f64) {
     rt.frame(secs);

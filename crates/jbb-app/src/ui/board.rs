@@ -27,8 +27,9 @@ pub fn pane(s: &App, l: &Look, cx: &Cx<App>, layer: &mut Vec<El>) -> El {
     }
     // A Jira board's columns show empty too, once the list is read.
     let unread = s.list().is_none_or(|x| x.cards.is_empty() && x.fetched_ms == 0);
-    // Nothing read yet: the skeleton of a board stands in.
-    let first = s.list().is_none_or(super::list::first_reading);
+    // Nothing read yet, or the Jira board's columns on their way: the skeleton of a board stands
+    // in (not columns by status, swapped for the board's once they arrive).
+    let first = s.list().is_none_or(super::list::first_reading) || s.board_columns_pending();
     // The list, or the board's columns, read again: what's shown stays, faded.
     let loading = s.list().is_some_and(|x| x.loading) || s.boards_reading();
     let body = if first {
@@ -92,8 +93,10 @@ fn header(s: &App, lay: &Layout, l: &Look, layer: &mut Vec<El>) -> El {
     let k = &l.k;
     let view = s.view(&s.current);
     let total = s.cards().len();
+    let pending = s.board_columns_pending();
     let shown: usize = lay.cols.iter().map(|c| c.count).sum();
-    let count = if shown == total { total.to_string() } else { format!("{shown} de {total}") };
+    // No columns yet to count the cards in: the list's.
+    let count = if shown == total || pending { total.to_string() } else { format!("{shown} de {total}") };
     let list = s.list();
     let status = match list {
         Some(x) if x.loading => pending::note(l, "board-status", if list::first_reading(x) { "carregando" } else { "atualizando" }),
@@ -106,7 +109,7 @@ fn header(s: &App, lay: &Layout, l: &Look, layer: &mut Vec<El>) -> El {
         .gap(8.0)
         .center_y()
         .child(text(view.map_or(String::new(), |v| v.title.clone())).font(k.ty.body_medium).color(k.c.text_strong).truncate().shrink().min_w(60.0))
-        .child(text(count).font(l.mono(11.0)).color(k.c.text_faint))
+        .child(text(count).font(l.mono(11.0)).color(k.c.text_faint).key("board-count"))
         .child(board_picker(s, lay, l, layer))
         .child(el().grow(1.0))
         .child(switch(s, l));
@@ -128,12 +131,16 @@ fn header(s: &App, lay: &Layout, l: &Look, layer: &mut Vec<El>) -> El {
         );
     }
     let prefs = s.view_prefs();
+    // Without the board's columns: on their way, or the board picked unread (shown by status). A
+    // project with no board shows by status, unremarked.
     let board_notice = if prefs.columns != Columns::Board {
         None
     } else if lay.board.is_some() {
         (prefs.picked.is_some() && s.board_filter_unknown()).then_some("Filtro do board indisponível")
+    } else if pending {
+        Some("Carregando colunas…")
     } else {
-        prefs.picked.map(|id| if s.picked_board_loading(id) { "Carregando colunas…" } else { "Colunas indisponíveis" })
+        prefs.picked.map(|_| "Colunas indisponíveis")
     };
     let under = row()
         .w_full()
@@ -143,7 +150,7 @@ fn header(s: &App, lay: &Layout, l: &Look, layer: &mut Vec<El>) -> El {
         .child(who)
         .child(el().grow(1.0))
         .child(status)
-        .children(board_notice.map(|label| text(label).font(k.ty.small).color(k.c.text_muted).truncate().shrink().min_w(0.0)))
+        .children(board_notice.map(|label| text(label).font(k.ty.small).color(k.c.text_muted).truncate().shrink().min_w(0.0).key("board-notice")))
         .child(columns_menu(s, lay, l, layer))
         .child(lanes_menu(s, l, layer))
         .child(auto_menu(s, l, layer))

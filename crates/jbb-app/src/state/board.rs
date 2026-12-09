@@ -243,6 +243,7 @@ impl App {
         self.boards_cached.clear();
         self.board_catalog = BoardCatalog::Idle;
         self.unavailable_picks.clear();
+        self.boards_failed.clear();
     }
 
     /// The project most of the open list's cards are in.
@@ -272,8 +273,24 @@ impl App {
         };
     }
 
-    pub fn picked_board_loading(&self, id: u64) -> bool {
-        self.boards_asked.get(&BoardSource::Picked(id)) == Some(&None)
+    /// Whether the open board's columns wait on the first reading of the Jira board they come
+    /// from (the one picked, else the main project's): nothing to lay them out by yet, and the
+    /// reading on its way. Meanwhile the board shows as loading, not by status: those columns
+    /// would only be swapped for the board's when it arrives. A source that failed, or a picked
+    /// board found gone, shows the fallback columns instead, while it's read again too.
+    pub fn board_columns_pending(&self) -> bool {
+        if !self.on_board() || self.view_prefs().columns != Columns::Board || self.list_board().is_some() {
+            return false;
+        }
+        let source = match self.view_prefs().picked {
+            Some(id) if self.unavailable_picks.contains(&id) => return false,
+            Some(id) => BoardSource::Picked(id),
+            None => match self.main_project() {
+                Some(p) if !self.project_boards.contains_key(&p) => BoardSource::Project(p),
+                _ => return false,
+            },
+        };
+        !self.boards_failed.contains(&source) && self.boards_asked.get(&source) == Some(&None)
     }
 
     /// The Jira board picked for the list, or the project board that shows the most cards.
@@ -599,6 +616,7 @@ impl App {
             // Older than what's here.
             Ok(_) if matches!(&source, BoardSource::Project(project) if self.project_boards.get(project).is_some_and(|(_, e)| *e > epoch)) => {}
             Ok(b) => {
+                self.boards_failed.remove(&source);
                 let missing = match source {
                     BoardSource::Picked(id) if b.is_empty() => {
                         self.unavailable_picks.insert(id);
@@ -668,12 +686,17 @@ impl App {
             }
             Err(e) => {
                 eprintln!("jbb: {e}");
-                self.boards_asked.insert(source, Some(self.now + BOARDS_RETRY));
+                self.boards_asked.insert(source.clone(), Some(self.now + BOARDS_RETRY));
+                self.boards_failed.insert(source);
             }
         }
     }
 
     pub fn board_layout(&self) -> Layout {
+        // No columns yet: nothing to step through, carry a card to or fold.
+        if self.board_columns_pending() {
+            return Layout { lanes: vec![kanban::Lane { id: "all".into(), title: String::new(), who: None, cells: Vec::new() }], ..Layout::default() };
+        }
         let mut moving: HashMap<String, String> = self.moving.iter().map(|(k, m)| (k.clone(), m.col.id.clone())).collect();
         let cards = self.cards();
         for form in self.fields_form.iter().chain(&self.fields_waiting) {

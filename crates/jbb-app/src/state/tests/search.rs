@@ -145,6 +145,7 @@ fn a_refresh_asks_the_search_again_and_keeps_the_selection() {
     advance(&mut rt, 0.25);
     let row = rt.presented(&format!("row-{}", cards[0].key));
     assert!(row.is_some_and(|(_, o)| stale(o)), "list row presentation: {row:?}");
+    no_boards(&mut rt);
     typed(&mut rt, "v");
     advance(&mut rt, 0.25);
     let board_card = rt.presented(&format!("bcard-{}", cards[0].key));
@@ -207,6 +208,7 @@ fn a_new_query_asks_once_even_with_the_search_stale() {
     let row = rt.presented(&format!("row-{}", cards[0].key));
     assert!(row.is_some_and(|(_, o)| (o - 0.55).abs() < 0.01), "list row presentation: {row:?}");
     assert!(rt.find("list-skeleton").is_none());
+    no_boards(&mut rt);
     typed(&mut rt, "v");
     assert!(rt.state.selected.is_none(), "the previous query's board doesn't take the selection");
     advance(&mut rt, 0.25);
