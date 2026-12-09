@@ -25,6 +25,7 @@ mod delete;
 mod edit;
 mod fields;
 mod inbox;
+mod pr;
 mod update;
 #[cfg(test)]
 mod tests;
@@ -36,6 +37,7 @@ pub use delete::Deleting;
 pub use edit::{ASSIGNEE, DESCRIPTION, Editables, Editing, Place, TITLE, typed};
 pub use fields::{FieldsForm, on_move};
 pub use inbox::{Inbox, VIEW as INBOX};
+pub use pr::{PrScreen, PrTab};
 
 /// Details kept in memory; the cache on disk keeps the rest.
 const DETAILS_KEPT: usize = 400;
@@ -659,6 +661,10 @@ pub struct App {
     /// Counts the changes to `themes` made here: a reading asked for before one doesn't undo it.
     themes_seq: u64,
     pub themes_screen: Option<ThemesScreen>,
+    /// The pull request dialog (see `pr`), its diff's files apart.
+    pub pr: Option<PrScreen>,
+    pub pr_diff: rune_kit::diff::DiffState,
+    pr_req: u64,
     /// Light whatever the system says (headless renders).
     pub force_light: bool,
     pub search_seq: u64,
@@ -864,6 +870,9 @@ impl App {
             themes: jbb_core::themes::Catalog::default(),
             themes_seq: 0,
             themes_screen: None,
+            pr: None,
+            pr_diff: rune_kit::diff::DiffState::default(),
+            pr_req: 0,
             force_light: false,
             search_seq: 0,
             jql_seq: 0,
@@ -2804,6 +2813,7 @@ impl App {
         self.boards_read.clear();
         self.reset_board();
         self.development.clear();
+        self.close_pr(); // read for the account's card
         self.development_waiting = None;
         self.development_asked.clear();
         self.capture = None;
@@ -3013,6 +3023,8 @@ impl App {
                     reading.answer = Some(result);
                 }
             }
+            Ev::PullRequest { url, req, result } => self.pr_arrived(&url, req, result),
+            Ev::PullRequestDiff { url, req, result } => self.pr_diff_arrived(&url, req, result),
             Ev::Development { issue, found } => {
                 self.development_waiting.take_if(|id| *id == issue);
                 self.development_asked.remove(&issue);

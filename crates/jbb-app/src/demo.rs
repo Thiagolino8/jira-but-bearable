@@ -211,7 +211,7 @@ fn prs() -> jbb_core::github::Found {
         state: state.into(),
         is_draft: false,
         review_decision: review.map(Into::into),
-        status_check_rollup: check.map(|(status, conclusion)| vec![Check { status: Some(status.into()), conclusion: Some(conclusion.into()).filter(|c: &String| !c.is_empty()), state: None }]),
+        status_check_rollup: check.map(|(status, conclusion)| vec![Check { status: Some(status.into()), conclusion: Some(conclusion.into()).filter(|c: &String| !c.is_empty()), ..Check::default() }]),
         url: format!("https://github.com/org/pagamentos/pull/{number}"),
         head_ref_name: format!("PAG-1214-pr-{number}"),
     };
@@ -331,4 +331,100 @@ pub fn capture(s: &mut App) {
     c.picks.insert("assignee".into(), capture::ME.into());
     c.picks.insert("priority".into(), "3".into());
     c.fields = Some(((project, "10001".into()), Some(Ok(fields))));
+}
+
+/// The demo's patch: what PR 482 changes.
+const PR_PATCH: &str = "diff --git a/src/pix/qr.rs b/src/pix/qr.rs
+index 3f1a2b0..9c4d7e1 100644
+--- a/src/pix/qr.rs
++++ b/src/pix/qr.rs
+@@ -12,14 +12,16 @@ use crate::cobranca::Cobranca;
+ /// O QR code de uma cobrança Pix.
+ pub struct Qr {
+     pub payload: String,
+-    pub expira_em: Duration,
++    /// Quando a cobrança vence: o QR code não vale depois disso.
++    pub vence_em: OffsetDateTime,
+ }
+ 
+ impl Qr {
+     pub fn de(cobranca: &Cobranca) -> Qr {
+-        let expira_em = Duration::from_secs(15 * 60);
+-        Qr { payload: payload(cobranca), expira_em }
++        let vence_em = cobranca.criada_em + cobranca.validade;
++        Qr { payload: payload(cobranca), vence_em }
+     }
++
++    pub fn vencido(&self, agora: OffsetDateTime) -> bool {
++        agora >= self.vence_em
++    }
+ }
+diff --git a/src/checkout/tela.rs b/src/checkout/tela.rs
+index 77ab010..5be2c3f 100644
+--- a/src/checkout/tela.rs
++++ b/src/checkout/tela.rs
+@@ -40,3 +40,3 @@ fn contagem(qr: &Qr, agora: OffsetDateTime) -> String {
+-    let restante = qr.expira_em;
++    let restante = qr.vence_em - agora;
+     format!(\"{:02}:{:02}\", restante.whole_minutes(), restante.whole_seconds() % 60)
+ }
+diff --git a/tests/pix_qr.rs b/tests/pix_qr.rs
+new file mode 100644
+index 0000000..b8e21aa
+--- /dev/null
++++ b/tests/pix_qr.rs
+@@ -0,0 +1,8 @@
++use pagamentos::pix::Qr;
++
++#[test]
++fn o_qr_code_vence_com_a_cobranca() {
++    let cobranca = cobranca_de_teste(30 * 60);
++    let qr = Qr::de(&cobranca);
++    assert!(qr.vencido(cobranca.criada_em + cobranca.validade));
++}
+";
+
+/// The pull request dialog over the demo, on `tab`, PR 482 read.
+pub fn pr(s: &mut App, tab: crate::state::PrTab) {
+    use jbb_core::github::{Check, Label, Login, PrView, Review};
+    let now = (s.clock)() / 1000;
+    let url = "https://github.com/org/pagamentos/pull/482".to_owned();
+    let check = |workflow: &str, name: &str, conclusion: &str, status: &str, took: Option<i64>| Check {
+        status: Some(status.into()),
+        conclusion: Some(conclusion.into()).filter(|c: &String| !c.is_empty()),
+        name: Some(name.into()),
+        workflow_name: Some(workflow.into()),
+        details_url: Some(format!("https://github.com/org/pagamentos/actions/runs/91/job/{}", name.len())),
+        started_at: Some(now - 1800),
+        completed_at: took.map(|t| now - 1800 + t),
+        ..Check::default()
+    };
+    let view = PrView {
+        number: 482,
+        title: "PAG-1214: usa a validade da cobrança no QR code".into(),
+        state: "OPEN".into(),
+        is_draft: false,
+        author: Some(Login { login: "ana-ribeiro".into() }),
+        body: "Corrige **PAG-1214**: o QR code do Pix expirava em 15 minutos fixos, antes da validade da cobrança.\n\n- `Qr` guarda quando a cobrança vence.\n- A contagem do checkout usa esse horário.\n- Teste novo cobre o vencimento.".into(),
+        base_ref_name: "main".into(),
+        head_ref_name: "PAG-1214-pr-482".into(),
+        created_at: Some(now - 2 * 86_400),
+        updated_at: Some(now - 1800),
+        merged_at: None,
+        additions: 17,
+        deletions: 5,
+        changed_files: 3,
+        review_decision: Some("REVIEW_REQUIRED".into()),
+        latest_reviews: vec![Review { author: Some(Login { login: "rafael-okada".into() }), state: "COMMENTED".into() }],
+        labels: vec![Label { name: "pix".into() }, Label { name: "bug".into() }],
+        status_check_rollup: vec![
+            check("CI", "Testes", "SUCCESS", "COMPLETED", Some(252)),
+            check("CI", "Clippy", "SUCCESS", "COMPLETED", Some(71)),
+            check("CI", "Testes de integração", "FAILURE", "COMPLETED", Some(418)),
+            check("CI", "Build", "", "IN_PROGRESS", None),
+        ],
+        url: url.clone(),
+    };
+    s.pr = Some(crate::state::PrScreen { url, repo: "org/pagamentos".into(), number: 482, req: 0, tab, view: Some(Ok(view)), diff: Some(Ok(())) });
+    s.pr_diff.set_files(rune_kit::diff::parse(PR_PATCH));
 }

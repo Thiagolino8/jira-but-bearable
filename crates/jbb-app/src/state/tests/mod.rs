@@ -13,6 +13,7 @@ mod inbox;
 mod nav;
 mod palette;
 mod pending;
+mod pr;
 mod readings;
 mod search;
 mod status_menu;

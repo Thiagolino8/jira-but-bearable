@@ -466,7 +466,7 @@ fn section(l: &Look, key: &str, title: &str, count: Option<usize>) -> El {
 }
 
 /// Markdown is parsed and laid out once per (text, theme); scrolling and re-renders reuse it.
-fn markdown(id: &str, src: &str, l: &Look) -> El {
+pub(super) fn markdown(id: &str, src: &str, l: &Look) -> El {
     memo(format!("md-{id}"), (src, l.stamp), || {
         Markdown::new(src.to_owned())
             .style(MarkdownStyle::from_kit(&l.k).prose_width(MEASURE).link(l.link).muted(l.prose_muted))
@@ -859,7 +859,15 @@ fn development(s: &App, c: &Card, l: &Look) -> Option<El> {
             }
         }
     };
-    let browser = s.cfg.as_ref().map(|cfg| development_link("development-jira", "Abrir card no Jira", cfg.browse_url(&c.key), l).mt(4.0));
+    let browser = s.cfg.as_ref().map(|cfg| {
+        let url = cfg.browse_url(&c.key);
+        development_link("development-jira", "Abrir card no Jira", l)
+            .mt(4.0)
+            .child(icon(&theme::EXTERNAL, 12.0).color(l.accent).a11y_hidden())
+            .on_press_tx(move |_: &mut App, tx| {
+                let _ = tx.open_url(&url);
+            })
+    });
     Some(col().w_full().child(section(l, "sec-development", "Desenvolvimento", None)).child(body).children(browser))
 }
 
@@ -897,14 +905,33 @@ fn development_item(kind: DevelopmentKind, i: usize, item: &DevelopmentItem, l: 
         item.files.map(|n| format!("{n} {}", if n == 1 { "arquivo" } else { "arquivos" })),
     ].into_iter().flatten().collect::<Vec<_>>().join(" · ");
     let title = match &item.url {
-        Some(url) => development_link(&format!("development-{kind:?}-{i}-link"), &item.title, url.clone(), l),
+        // A pull request on GitHub opens here; anything else, in the browser.
+        Some(url) if kind == DevelopmentKind::PullRequest && jbb_core::github::pr_ref(url).is_some() => {
+            let url = url.clone();
+            development_link(&format!("development-{kind:?}-{i}-link"), &item.title, l)
+                .label(format!("{}. Ver pull request", item.title))
+                .on_secondary_press({
+                    let url = url.clone();
+                    move |s: &mut App, at, tx| s.open_context(Target::Pr(url.clone()), Some(at), tx)
+                })
+                .on_press_tx(move |s: &mut App, tx| s.open_pr(&url, tx))
+        }
+        Some(url) => {
+            let url = url.clone();
+            development_link(&format!("development-{kind:?}-{i}-link"), &item.title, l)
+                .child(icon(&theme::EXTERNAL, 12.0).color(l.accent).a11y_hidden())
+                .on_press_tx(move |_: &mut App, tx| {
+                    let _ = tx.open_url(&url);
+                })
+        }
         None => text(item.title.clone()).font(k.ty.small_medium).color(k.c.text_base).wrap(),
     };
     col().key(format!("development-{kind:?}-{i}")).w_full().pb(4.0).child(title)
         .children((!metadata.is_empty()).then(|| text(metadata).font(k.ty.small).color(k.c.text_faint).wrap()))
 }
 
-fn development_link(key: &str, title: &str, url: String, l: &Look) -> El {
+/// A link-like row titled `title`: what a press does is the caller's.
+fn development_link(key: &str, title: &str, l: &Look) -> El {
     let k = &l.k;
     row()
         .key(key.to_owned())
@@ -919,11 +946,7 @@ fn development_link(key: &str, title: &str, url: String, l: &Look) -> El {
         .cursor(rune::Cursor::Pointer)
         .role("link")
         .label(title.to_owned())
-        .on_press_tx(move |_: &mut App, tx| {
-            let _ = tx.open_url(&url);
-        })
         .child(text(title.to_owned()).font(k.ty.small_medium).color(l.accent).wrap().shrink().min_w(0.0))
-        .child(icon(&theme::EXTERNAL, 12.0).color(l.accent).a11y_hidden())
 }
 
 /// Pull requests in the optional GitHub repository, including possible matches.
@@ -984,7 +1007,7 @@ fn prs(s: &App, c: &Card, l: &Look) -> Option<El> {
     Some(col().w_full().child(section(l, "sec-prs", "Pull requests do GitHub", count)).child(body.key("detail-prs").opacity(if stale { pending::STALE } else { 1.0 }).transition(Transition::opacity())))
 }
 
-/// One PR: its state, number and title, its review and its checks; a press opens it.
+/// One PR: its state, number and title, its review and its checks; a press shows it here.
 fn pr_row(pr: &jbb_core::github::Pr, l: &Look) -> El {
     use jbb_core::github::Checks;
     let k = &l.k;
@@ -1022,10 +1045,8 @@ fn pr_row(pr: &jbb_core::github::Pr, l: &Look) -> El {
         .focus_ring(2.0, 1.0, k.c.border_focus)
         .press_on_return()
         .role("link")
-        .label(said)
-        .on_press_tx(move |_: &mut App, tx| {
-            let _ = tx.open_url(&url);
-        })
+        .label(format!("{said}. Ver pull request"))
+        .on_press_tx(move |s: &mut App, tx| s.open_pr(&url, tx))
         .child(text(state).font(k.ty.small_medium).color(state_color))
         .child(text(format!("#{}", pr.number)).font(l.mono(11.0)).color(k.c.text_muted))
         .child(text(pr.title.clone()).font(k.ty.ui).color(k.c.text_base).truncate().shrink().min_w(0.0).grow(1.0))

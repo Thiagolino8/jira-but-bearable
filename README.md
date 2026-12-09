@@ -17,6 +17,7 @@ O repositório tem três crates:
 - Ver as listas do dia a dia: meus cards abertos, sprint atual, livres na sprint, vistos recentemente no Jira, observando, criados por mim, entregues e abertos neste app. Os filtros favoritos do Jira aparecem na barra lateral.
 - Buscar qualquer card com `Ctrl K`. O texto é buscado primeiro no cache local e, quando você para de digitar, no Jira. Uma chave como `PAG-123` abre direto. Texto começando com `:` roda como JQL.
 - Ler descrição e comentários renderizados em Markdown, com filhos, vínculos e anexos. Links para `/browse/CHAVE` abrem dentro do app.
+- Ver no próprio app o pull request ligado ao card, em três abas: visão geral (estado, revisões, tamanho, branches e descrição), checks (falhas primeiro, com duração e link para o log) e arquivos alterados (o diff). Vale para os PRs no `github.com` da seção Desenvolvimento e da seção de PRs do GitHub, lidos pelo GitHub CLI (`gh`) já autenticado. **Abrir no GitHub** leva ao navegador. PRs em outros serviços abrem direto no navegador.
 - Mudar status, pegar para si, trocar responsável e comentar em Markdown. A mudança aparece na hora e o app confirma com o Jira em seguida.
 - Editar o card no lugar: título (`F2`), descrição em Markdown (`Shift E`) e, na seção Campos, qualquer campo que o Jira deixa mudar (prioridade, rótulos, datas, pontos, sprint ativa ou futura, componentes, versões, pai, pessoas e campos próprios). Os chips do cabeçalho também abrem o editor do campo. O responsável (`a`) busca pessoas no Jira enquanto você digita. Antes de gravar, o app confere se o campo mudou no Jira desde que você começou; se mudou, ou se o Jira recusar, o editor volta com o motivo e com o que você escreveu. Texto longo com conteúdo que o Markdown não preserva (menções, imagens, células coloridas) só é editado no Jira.
 - Excluir um card pelo menu de contexto (**Excluir card…**). O app pede confirmação e exclui pelo id do item. Nunca leva subtarefas junto: um card com subtarefas é recusado pelo Jira, e o diálogo diz quais excluir antes.
@@ -230,4 +231,4 @@ Builds de debug renderizam cenas com dados fictícios sem precisar de conta no J
 cargo run -p jbb-app -- --snap /tmp/demo.png --scene demo --size 1320x840 --theme dark
 ```
 
-Cenas disponíveis: `demo`, `epic` (épico aberto com a coluna de cada filho), `epic-menu`, `light`, `palette`, `menu`, `bulk`, `help`, `themes`, `theme-draft`, `signin` e `update` (atualização pronta para instalar).
+Cenas disponíveis: `demo`, `epic` (épico aberto com a coluna de cada filho), `epic-menu`, `light`, `palette`, `menu`, `bulk`, `help`, `pr`, `pr-checks`, `pr-files` (as abas do pull request), `themes`, `theme-draft`, `signin` e `update` (atualização pronta para instalar).
