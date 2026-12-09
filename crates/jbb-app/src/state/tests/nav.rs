@@ -40,6 +40,7 @@ fn status_group_folds_only_its_list_and_keeps_its_board_cards() {
     assert!(!rt.state.visible_keys().iter().any(|k| k == "PAG-1230"));
     assert!(rt.state.rows.contains(&crate::state::Row::Group(Category::ToDo, 3)));
     assert_eq!(rt.state.visible_keys().len(), before.len() - 3);
+    no_boards(&mut rt);
     typed(&mut rt, "v");
     let board_cards = rt.state.board_layout().lanes.iter().map(|l| l.count()).sum::<usize>();
     assert_eq!(board_cards, before.len());
@@ -115,6 +116,7 @@ fn my_work_switches_who_is_included_in_the_list_and_board() {
     assert!(visible(&rt, TOP) && visible(&rt, other) && visible(&rt, unassigned));
     assert_eq!(rt.state.selected.as_deref(), Some(own));
 
+    no_boards(&mut rt);
     typed(&mut rt, "v");
     assert!(rt.state.on_board());
     assert!(rt.find(&format!("bcard-{other}")).is_some());

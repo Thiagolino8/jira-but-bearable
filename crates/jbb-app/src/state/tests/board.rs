@@ -56,17 +56,132 @@ fn the_board_picker_loads_a_board_outside_the_list_project() {
     rt.frame(TICK);
     assert!(rt.state.engine.waits(|c| matches!(c, engine::Cmd::BoardConfig { board: 42 })));
     assert!(rt.state.list_board().is_none(), "no project board is substituted while loading");
+    redraw(&mut rt);
+    assert_loading_columns(&rt);
 
     let epoch = rt.state.engine.boards_epoch();
     rt.state.engine.emit(Ev::BoardConfig { id: outside.id, board: Ok(Some(outside)), epoch, read_at: std::time::Instant::now() });
     rt.frame(TICK);
     assert_eq!(rt.state.board_layout().board, Some((42, "Outro projeto".into())));
+    redraw(&mut rt);
+    assert!(rt.find("board-skeleton").is_none());
+    assert_ne!(text_of(&rt, "board-notice").as_deref(), Some("Carregando colunas…"));
 
     rt.state.open_menu(Menu::BoardColumns);
     rt.invalidate();
     rt.frame(TICK);
     assert!(rt.find("board-cols-Board").is_some());
     assert!(rt.find("board-pick-42").is_none(), "the columns menu only contains column settings");
+}
+
+fn redraw(rt: &mut Runtime<App>) {
+    rt.invalidate();
+    rt.frame(TICK);
+}
+
+/// The text of the element keyed `key`, when drawn.
+fn text_of(rt: &Runtime<App>, key: &str) -> Option<String> {
+    rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key) && !e.exiting).and_then(|e| e.text)
+}
+
+/// The board waits on its Jira board's columns: drawn as loading, with no columns by status
+/// meanwhile, and the list's cards counted.
+fn assert_loading_columns(rt: &Runtime<App>) {
+    assert!(rt.state.board_columns_pending());
+    assert!(rt.state.board_layout().cols.is_empty(), "no columns by status meanwhile");
+    assert!(rt.find("board-skeleton").is_some(), "the board drawn as loading");
+    assert!(rt.find("board-sweep-run").is_none(), "the skeleton says it already");
+    assert_eq!(text_of(rt, "board-notice").as_deref(), Some("Carregando colunas…"));
+    assert_eq!(text_of(rt, "board-count"), Some(rt.state.cards().len().to_string()));
+}
+
+/// The board laid out by status, as it falls back to without its Jira board's columns.
+fn assert_by_status(rt: &Runtime<App>) {
+    assert!(!rt.state.board_columns_pending());
+    let lay = rt.state.board_layout();
+    assert!(lay.board.is_none() && !lay.cols.is_empty() && lay.cols.iter().all(|c| !c.id.starts_with('b')), "{:?}", lay.cols);
+    assert!(rt.find("board-skeleton").is_none());
+}
+
+#[test]
+fn a_picked_board_that_fails_shows_by_status_while_read_again() {
+    let mut rt = board();
+    rt.state.pick_board(42);
+    redraw(&mut rt);
+    assert_loading_columns(&rt);
+
+    let epoch = rt.state.engine.boards_epoch();
+    deliver(&mut rt, Ev::BoardConfig { id: 42, board: Err("Jira fora do ar".into()), epoch, read_at: std::time::Instant::now() });
+    redraw(&mut rt);
+    assert_by_status(&rt);
+    assert_eq!(text_of(&rt, "board-notice").as_deref(), Some("Colunas indisponíveis"));
+
+    // Read again after a while: what's shown stays, and says the same.
+    advance(&mut rt, 61.0);
+    assert_eq!(rt.state.boards_asked.get(&crate::state::board::BoardSource::Picked(42)), Some(&None), "read again");
+    redraw(&mut rt);
+    assert_by_status(&rt);
+    assert_eq!(text_of(&rt, "board-notice").as_deref(), Some("Colunas indisponíveis"));
+}
+
+#[test]
+fn a_picked_board_found_gone_shows_by_status_while_read_again() {
+    let mut rt = board();
+    rt.state.pick_board(42);
+    let epoch = rt.state.engine.boards_epoch();
+    deliver(&mut rt, Ev::BoardConfig { id: 42, board: Ok(None), epoch, read_at: std::time::Instant::now() });
+    redraw(&mut rt);
+    assert_by_status(&rt);
+    assert_eq!(text_of(&rt, "board-notice").as_deref(), Some("Colunas indisponíveis"));
+
+    advance(&mut rt, 61.0);
+    assert_eq!(rt.state.boards_asked.get(&crate::state::board::BoardSource::Picked(42)), Some(&None), "read again");
+    redraw(&mut rt);
+    assert_by_status(&rt);
+    assert_eq!(text_of(&rt, "board-notice").as_deref(), Some("Colunas indisponíveis"));
+}
+
+#[test]
+fn a_project_with_no_board_shows_by_status_while_read_again() {
+    let mut rt = board();
+    rt.state.project_boards.remove("PAG");
+    rt.state.board_copies.clear();
+    no_boards(&mut rt);
+    redraw(&mut rt);
+    assert_by_status(&rt);
+
+    // Read again by the clock: still by status, unremarked.
+    advance(&mut rt, 301.0);
+    assert_eq!(rt.state.boards_asked.get(&crate::state::board::BoardSource::Project("PAG".into())), Some(&None), "read again");
+    redraw(&mut rt);
+    assert_by_status(&rt);
+    assert_eq!(text_of(&rt, "board-notice"), None);
+}
+
+#[test]
+fn the_project_s_boards_on_their_way_show_the_board_loading() {
+    let mut rt = board();
+    let (boards, _) = rt.state.project_boards.remove("PAG").expect("the project's boards");
+    rt.state.board_copies.clear();
+    let source = crate::state::board::BoardSource::Project("PAG".into());
+    assert_eq!(rt.state.boards_asked.get(&source), Some(&None), "asked for when the list came");
+    redraw(&mut rt);
+    assert_loading_columns(&rt);
+
+    let epoch = rt.state.engine.boards_epoch();
+    let answer = |boards| Ev::ProjectBoards { project: "PAG".into(), boards, statuses: Vec::new(), epoch, read_at: std::time::Instant::now(), complete: true };
+    deliver(&mut rt, answer(Err("Jira fora do ar".into())));
+    redraw(&mut rt);
+    assert_by_status(&rt);
+    assert_eq!(text_of(&rt, "board-notice"), None, "a project may have no board: by status, unremarked");
+
+    advance(&mut rt, 61.0);
+    assert_eq!(rt.state.boards_asked.get(&source), Some(&None), "read again");
+    redraw(&mut rt);
+    assert_by_status(&rt);
+
+    deliver(&mut rt, answer(Ok(boards)));
+    assert_eq!(rt.state.board_layout().board, Some((7, "Pagamentos".into())));
 }
 
 #[test]

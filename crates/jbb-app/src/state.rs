@@ -766,6 +766,9 @@ pub struct App {
     boards_cached: HashSet<(board::BoardSource, u64)>,
     pub board_catalog: board::BoardCatalog,
     unavailable_picks: HashSet<u64>,
+    /// Sources whose last reading failed: read again, they keep the fallback columns meanwhile
+    /// (see [`App::board_columns_pending`]).
+    boards_failed: HashSet<board::BoardSource>,
     /// Moves to another column still deciding how to get there, by card.
     pub moving: HashMap<String, Move>,
     /// The request, status and issue (by id) the board last asked a card's transitions for.
@@ -921,6 +924,7 @@ impl App {
             boards_asked: HashMap::new(),
             board_catalog: board::BoardCatalog::default(),
             unavailable_picks: HashSet::new(),
+            boards_failed: HashSet::new(),
             boards_cached: HashSet::new(),
             moving: HashMap::new(),
             move_asks: HashMap::new(),
