@@ -203,7 +203,9 @@ pub const ACTIONS: [Action; 6] = [Action::Refresh, Action::UseSystemTheme, Actio
 pub enum Menu {
     Status,
     Assignee,
-    ChildActions { key: String, id: String, status_failed: bool },
+    /// A child of the open epic: its whole menu ("⋯"), or (`moving`) only where it can go, from
+    /// the column it shows.
+    ChildActions { key: String, id: String, status_failed: bool, moving: bool },
     Filter,
     /// Until when to snooze the selected card of the inbox.
     Snooze,
@@ -1703,10 +1705,27 @@ impl App {
     }
 
     pub fn open_child_actions(&mut self, key: &str, id: &str) {
+        self.open_child(key, id, false);
+    }
+
+    /// The menu of where child `key` of the open epic can go, from the column it shows.
+    pub fn open_child_move(&mut self, key: &str, id: &str) {
+        self.open_child(key, id, true);
+    }
+
+    fn open_child(&mut self, key: &str, id: &str, moving: bool) {
         if self.drops_keys(self.now) || !self.has_epic_child(key, id) {
             return;
         }
-        self.menu = Some(Menu::ChildActions { key: key.to_owned(), id: id.to_owned(), status_failed: false });
+        // The child's other menu open: the same one in the other form, what it read still good.
+        if let Some(Menu::ChildActions { key: open, id: issue, moving: m, .. }) = &mut self.menu
+            && open == key
+            && issue == id
+        {
+            *m = moving;
+            return;
+        }
+        self.menu = Some(Menu::ChildActions { key: key.to_owned(), id: id.to_owned(), status_failed: false, moving });
         if self.status_menu_key() == Some(key) {
             self.request_status_menu(key);
             if self.unconfirmed(key) {

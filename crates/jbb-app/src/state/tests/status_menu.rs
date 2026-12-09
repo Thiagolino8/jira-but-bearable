@@ -234,3 +234,136 @@ fn epic_actions_update_the_child_without_changing_the_selection() {
     assert_eq!(shown(&rt, KEY).assignee, rt.state.me);
     assert_eq!(rt.state.selected.as_deref(), Some(TOP));
 }
+
+/// The epic of the demo open (see `scene_epic`): its children in the columns of board "Pagamentos".
+fn epic() -> Runtime<App> {
+    runtime(crate::shell::scene_epic)
+}
+
+/// What the column of epic child `key` says to a screen reader, and whether it can be pressed.
+fn child_column(rt: &Runtime<App>, key: &str) -> Option<(String, bool)> {
+    let at = format!("child-column-{key}");
+    rt.elements().into_iter().find(|e| !e.exiting && e.key.as_deref() == Some(at.as_str())).map(|e| (e.label.unwrap_or_default(), e.focusable))
+}
+
+fn click(rt: &mut Runtime<App>, element: &str) {
+    let (x, y) = rt.find(element).unwrap_or_else(|| panic!("{element} should be visible"));
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(TICK);
+}
+
+const CHILD: &str = "PAG-1209";
+const EPIC: &str = "PAG-1180";
+
+#[test]
+fn an_epic_shows_the_column_of_each_child() {
+    let rt = epic();
+    assert_eq!(child_column(&rt, CHILD), Some((format!("Coluna de {CHILD}: Code review. Mudar coluna"), true)));
+    assert_eq!(child_column(&rt, "PAG-1187").map(|c| c.0), Some("Coluna de PAG-1187: Pronto. Mudar coluna".into()));
+    // A story's subtasks have no column to change from it.
+    let rt = demo();
+    assert_eq!(child_column(&rt, "PAG-1217"), None);
+    assert!(rt.find("child-move-PAG-1217-trigger").is_none());
+}
+
+#[test]
+fn an_epic_child_column_follows_how_the_board_shows_columns() {
+    let mut rt = epic();
+    rt.update(|s, _| s.set_columns(crate::kanban::Columns::Status));
+    rt.frame(TICK);
+    assert_eq!(child_column(&rt, CHILD).map(|c| c.0), Some(format!("Coluna de {CHILD}: Em revisão. Mudar coluna")));
+    rt.update(|s, _| s.set_columns(crate::kanban::Columns::Category));
+    rt.frame(TICK);
+    assert_eq!(child_column(&rt, CHILD).map(|c| c.0), Some(format!("Coluna de {CHILD}: Em andamento. Mudar coluna")));
+}
+
+#[test]
+fn an_epic_child_moves_from_its_column() {
+    let mut rt = epic();
+    click(&mut rt, &format!("child-move-{CHILD}-trigger"));
+    assert!(matches!(&rt.state.menu, Some(Menu::ChildActions { key, moving: true, .. }) if key == CHILD));
+    let req = rt.state.status_req(CHILD).expect("asked for the child's transitions");
+    let to = Status { id: "Concluído".into(), name: "Concluído".into(), category: Category::Done };
+    deliver(&mut rt, Ev::Transitions { key: CHILD.into(), req, list: Ok(vec![Transition { id: "31".into(), name: "Concluir".into(), to: to.clone() }]) });
+    assert!(rt.find("transition-31").is_some(), "the column's menu offers where it can go");
+    assert!(rt.find(&format!("child-actions-{CHILD}-item0")).is_none(), "and only that: the whole menu stays closed");
+    click(&mut rt, "transition-31");
+    assert_eq!(shown(&rt, CHILD).status, to);
+    assert_eq!(rt.state.selected.as_deref(), Some(EPIC));
+    let (label, _) = child_column(&rt, CHILD).expect("the child's column");
+    assert!(label.starts_with(&format!("Coluna de {CHILD}: Pronto")), "the new column before Jira confirms it: {label}");
+}
+
+#[test]
+fn an_epic_child_switches_between_its_menus() {
+    let mut rt = epic();
+    let id = format!("id-{CHILD}");
+    click(&mut rt, &format!("child-move-{CHILD}-trigger"));
+    let req = rt.state.status_req(CHILD);
+    rt.update(|s, _| s.open_child_actions(CHILD, &id));
+    rt.frame(TICK);
+    assert!(matches!(&rt.state.menu, Some(Menu::ChildActions { key, moving: false, .. }) if key == CHILD));
+    assert_eq!(rt.state.status_req(CHILD), req, "what it asked still stands");
+    assert!(rt.find(&format!("child-actions-{CHILD}-item0")).is_some(), "the whole menu");
+    rt.update(|s, _| s.open_child_move(CHILD, &id));
+    rt.frame(TICK);
+    assert!(matches!(&rt.state.menu, Some(Menu::ChildActions { moving: true, .. })));
+    assert!(rt.find(&format!("child-actions-{CHILD}-item0")).is_none(), "one menu at a time");
+    // By the pointer: the whole menu open, the column pressed.
+    rt.update(|s, _| s.menu = None);
+    rt.frame(TICK);
+    click(&mut rt, &format!("child-actions-{CHILD}-trigger"));
+    assert!(matches!(&rt.state.menu, Some(Menu::ChildActions { moving: false, .. })));
+    click(&mut rt, &format!("child-move-{CHILD}-trigger"));
+    assert!(rt.find(&format!("child-actions-{CHILD}-item0")).is_none(), "the whole menu closed");
+}
+
+#[test]
+fn an_epic_child_with_no_card_to_move_shows_its_column_only() {
+    let mut rt = runtime(|s| {
+        crate::shell::scene_epic(s);
+        // The window's card under the key is another issue than the epic's child.
+        let d = s.details.get_mut(EPIC).expect("the epic");
+        d.children.iter_mut().find(|c| c.key == CHILD).expect("the child").id = "another".into();
+    });
+    rt.frame(TICK);
+    assert_eq!(child_column(&rt, CHILD), Some((format!("Coluna de {CHILD}: Code review"), false)));
+    assert!(rt.find(&format!("child-move-{CHILD}-trigger")).is_none());
+}
+
+#[test]
+fn an_epic_reads_the_boards_of_its_children() {
+    use crate::state::board::BoardSource;
+    let source = BoardSource::Project("PAG".into());
+    let mut rt = runtime(|s| {
+        crate::shell::scene_epic(s);
+        s.project_boards.clear();
+    });
+    assert!(!rt.state.on_board());
+    assert!(rt.state.engine.waits(|c| matches!(c, crate::engine::Cmd::ProjectBoards { project } if project == "PAG")));
+    assert_eq!(rt.state.boards_asked.get(&source), Some(&None), "reading");
+    assert_eq!(child_column(&rt, CHILD).map(|c| c.0), Some(format!("Coluna de {CHILD}: Em revisão. Mudar coluna")), "the status till the board comes");
+    // Failed: read again after a while.
+    let epoch = rt.state.engine.boards_epoch();
+    deliver(&mut rt, Ev::ProjectBoards { project: "PAG".into(), boards: Err("fora do ar".into()), statuses: Vec::new(), epoch, read_at: std::time::Instant::now(), complete: false });
+    let again = rt.state.boards_asked.get(&source).copied().flatten().expect("a retry set");
+    assert!(again > rt.state.now);
+    let wait = again - rt.state.now + TICK;
+    advance(&mut rt, wait);
+    assert_eq!(rt.state.boards_asked.get(&source), Some(&None), "read again");
+    let col = |name: &str, status: &str| Column { name: name.into(), statuses: vec![status.into()], max: None };
+    let board = Board { id: 7, name: "Pagamentos".into(), columns: vec![col("Backlog", "A fazer"), col("Code review", "Em revisão")], ..Default::default() };
+    let epoch = rt.state.engine.boards_epoch();
+    deliver(&mut rt, Ev::ProjectBoards { project: "PAG".into(), boards: Ok(vec![board]), statuses: Vec::new(), epoch, read_at: std::time::Instant::now(), complete: true });
+    assert_eq!(child_column(&rt, CHILD).map(|c| c.0), Some(format!("Coluna de {CHILD}: Code review. Mudar coluna")));
+    // Fresh: nothing asked till it's due.
+    assert!(matches!(rt.state.boards_asked.get(&source), Some(Some(_))));
+    advance(&mut rt, 1.0);
+    assert!(matches!(rt.state.boards_asked.get(&source), Some(Some(_))));
+
+    // Not an epic: no board read for its children.
+    let mut rt = demo();
+    rt.frame(TICK);
+    assert!(rt.state.boards_asked.is_empty());
+}

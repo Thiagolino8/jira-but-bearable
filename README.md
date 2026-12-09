@@ -230,4 +230,4 @@ Builds de debug renderizam cenas com dados fictícios sem precisar de conta no J
 cargo run -p jbb-app -- --snap /tmp/demo.png --scene demo --size 1320x840 --theme dark
 ```
 
-Cenas disponíveis: `demo`, `light`, `palette`, `menu`, `bulk`, `help`, `themes`, `theme-draft`, `signin` e `update` (atualização pronta para instalar).
+Cenas disponíveis: `demo`, `epic` (épico aberto com a coluna de cada filho), `epic-menu`, `light`, `palette`, `menu`, `bulk`, `help`, `themes`, `theme-draft`, `signin` e `update` (atualização pronta para instalar).

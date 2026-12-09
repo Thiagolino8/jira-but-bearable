@@ -221,6 +221,43 @@ fn prs() -> jbb_core::github::Found {
     }
 }
 
+/// The demo's epic open (the scene `epic`): its children each in the column of the board that
+/// shows them, known by Jira ids so they can be moved from it.
+pub fn load_epic(s: &mut App) {
+    let now = (s.clock)() / 1000;
+    for c in s.lists.values_mut().flat_map(|l| l.cards.iter_mut()).chain(s.seen.iter_mut()) {
+        c.id = format!("id-{}", c.key);
+    }
+    // The open card's reading by its id too, as Jira's has it (see `scene_bulk`).
+    if let Some(mut d) = s.details.get(TOP).cloned() {
+        d.card.id = format!("id-{TOP}");
+        s.keep_detail(d, None, crate::state::Source::Jira);
+    }
+    let sprint = s.lists.get("sprint").map(|l| l.cards.clone()).unwrap_or_default();
+    let children: Vec<Card> = sprint.into_iter().filter(|c| c.parent.as_ref().is_some_and(|p| p.key == EPIC.0)).collect();
+    let mut epic = card(now, EPIC.0, EPIC.1, status("Em desenvolvimento", Category::InProgress), "Epic", "High", Some(user("u-ana", "Ana Ribeiro")), None, 6);
+    epic.id = format!("id-{}", EPIC.0);
+    let Some(mut d) = s.details.get(TOP).cloned() else { return };
+    d.card = epic.clone();
+    d.description = "Juntar carrinho, entrega e pagamento em uma só página para reduzir o abandono no checkout.".into();
+    d.full_children = children.len();
+    d.children = children;
+    d.links.clear();
+    d.comments.clear();
+    d.comments_total = 0;
+    let col = |name: &str, statuses: &[&str]| jbb_core::board::Column { name: name.into(), statuses: statuses.iter().map(|s| (*s).to_owned()).collect(), max: None };
+    let board = jbb_core::board::Board {
+        id: 7,
+        name: "Pagamentos".into(),
+        columns: vec![col("Backlog", &["A fazer"]), col("Fazendo", &["Em desenvolvimento"]), col("Code review", &["Em revisão"]), col("Pronto", &["Concluído"])],
+        ..Default::default()
+    };
+    s.project_boards.insert("PAG".into(), (vec![board], 0));
+    s.selected = Some(epic.key.clone());
+    s.seen = vec![epic];
+    s.keep_detail(d, None, crate::state::Source::Jira);
+}
+
 /// The demo's inbox (the scene `inbox`): its cards get Jira ids, which the other scenes' don't.
 pub fn load_inbox(s: &mut App) {
     let list = |id: &str| s.lists.get(id).map(|l| l.cards.clone()).unwrap_or_default();
