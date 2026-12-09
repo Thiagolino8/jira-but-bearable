@@ -52,7 +52,7 @@ pub fn menu(s: &App, l: &Look, cx: &Cx<App>, layer: &mut Vec<El>) {
         Target::View(id) => view(s, id, menu),
         Target::Column(id) => column(s, id, menu),
         Target::Related { key, id } => related(key, id, menu),
-        Target::Pr(url) => link(url, "Abrir pull request", menu),
+        Target::Pr(url) => pr(url, menu),
         Target::File(url) => link(url, "Abrir anexo", menu),
         Target::Comment(id) => {
             // Read since, or still as sent from here.
@@ -217,6 +217,15 @@ fn link(url: &str, open: &str, menu: Menu) -> Menu {
         let _ = tx.open_url(&web);
     }))
         .item(act("copy-url", "Copiar link", move |s, tx| copy(s, link.clone(), "Link copiado", tx)))
+}
+
+/// A pull request of the open card: shown here when it's on GitHub, else in the browser.
+fn pr(url: &str, menu: Menu) -> Menu {
+    if jbb_core::github::pr_ref(url).is_none() {
+        return link(url, "Abrir pull request", menu);
+    }
+    let shown = url.to_owned();
+    link(url, "Abrir no GitHub", menu.item(act("show-pr", "Ver pull request", move |s, tx| s.open_pr(&shown, tx))))
 }
 
 /// A comment of the open card: its text and, with Jira's id for it, its link.

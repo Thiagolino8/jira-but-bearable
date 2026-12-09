@@ -10,6 +10,7 @@ mod edit;
 mod list;
 mod overlays;
 pub(crate) mod pending;
+mod pr;
 mod signin;
 mod themes;
 mod update;
@@ -31,7 +32,7 @@ pub const EDIT_INPUT: &str = edit::INPUT;
 const COMMAND: &str = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl" };
 
 fn show_shortcuts(s: &App) -> bool {
-    s.shortcuts_visible && !s.composer.focused && s.menu.is_none() && s.palette.is_none() && !s.help && s.themes_screen.is_none() && !s.capture_open() && !s.fields_open() && s.board_choice.is_none()
+    s.shortcuts_visible && !s.composer.focused && s.menu.is_none() && s.palette.is_none() && !s.help && s.themes_screen.is_none() && s.pr.is_none() && !s.capture_open() && !s.fields_open() && s.board_choice.is_none()
 }
 
 fn hint(l: &Look, keys: &[&str], label: &str) -> El {
@@ -163,6 +164,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     board::choice(s, l, &mut layer);
     // The form's fields scroll within what the window has room for (as last laid out).
     let room = cx.layout_size("panes").map_or(840.0, |[_, h]| h);
+    pr::view(s, l, room, &mut layer);
     capture::view(s, l, room, &mut layer);
     fields::view(s, l, room, &mut layer);
     overlays::delete(s, l, &mut layer);

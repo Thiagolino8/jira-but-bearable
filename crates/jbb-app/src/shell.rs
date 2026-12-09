@@ -338,6 +338,13 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if s.menu.take().is_some() || std::mem::take(&mut s.help) {
             return true;
         }
+        // The pull request dialog is over the card: it closes first.
+        if s.pr.is_some() {
+            if !tx.key_repeat() {
+                s.close_pr();
+            }
+            return true;
+        }
         // An editor whose field lost the focus closes too (long text that changed asks first).
         // Held, it doesn't count again: dropping takes two presses.
         if s.editing.as_ref().is_some_and(|e| !e.sent) {
@@ -381,7 +388,7 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.set_invert(!s.themes.choice.invert);
         return true;
     }
-    if typing || s.menu.is_some() || s.help || s.themes_screen.is_some() || s.capture_open() || ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
+    if typing || s.menu.is_some() || s.help || s.themes_screen.is_some() || s.pr.is_some() || s.capture_open() || ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
         return false;
     }
     // With focus somewhere, Rune takes the key to that element's own menu.
@@ -544,6 +551,22 @@ pub fn scene_inbox(s: &mut App) {
     demo::load_inbox(s);
     s.current = state::INBOX.into();
     s.rebuild_rows();
+}
+
+/// The open card's pull request read here, on each of its tabs.
+pub fn scene_pr(s: &mut App) {
+    scene_demo(s);
+    demo::pr(s, state::PrTab::Overview);
+}
+
+pub fn scene_pr_checks(s: &mut App) {
+    scene_demo(s);
+    demo::pr(s, state::PrTab::Checks);
+}
+
+pub fn scene_pr_files(s: &mut App) {
+    scene_demo(s);
+    demo::pr(s, state::PrTab::Files);
 }
 
 pub fn scene_light(s: &mut App) {

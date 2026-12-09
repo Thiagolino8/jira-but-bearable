@@ -300,6 +300,9 @@ pub enum Cmd {
     DevelopmentItems { issue: String, kind: DevelopmentKind, req: u64, providers: Vec<String> },
     /// A lookup still queued for a card no longer shown is skipped.
     KeepDevelopment { issue: Option<String> },
+    /// A pull request on GitHub read whole by `gh`, to be shown in the app: [`Ev::PullRequest`],
+    /// then [`Ev::PullRequestDiff`]. A newer one replaces one still waiting.
+    PullRequest { url: String, req: u64 },
     /// Project `project`'s id and the issue types it allows creating (the capture form).
     CaptureKinds { project: String },
     /// The fields a card of type `kind` in `project` takes.
@@ -403,6 +406,9 @@ pub enum Ev {
     DevelopmentItems { issue: String, kind: DevelopmentKind, req: u64, result: Result<DevelopmentItems, String> },
     Development { issue: String, found: Result<Option<jbb_core::github::Found>, String> },
     DevelopmentSkipped { issue: String },
+    PullRequest { url: String, req: u64, result: Result<jbb_core::github::PrView, String> },
+    /// Its diff, as gh gives it (parsed by the window: a parsed diff stays on its thread).
+    PullRequestDiff { url: String, req: u64, result: Result<String, String> },
     /// Jira refused `transition` of card `key` for want of these fields; `was`: the card's issue
     /// and status the move started from, where taking it again starts from (empty: unknown, the
     /// form only offers Jira's). `saved`: fields set on the card before the refusal, by id. The
@@ -512,6 +518,9 @@ struct Queues {
     /// The open card's queued development lookup, with at most one lookup running at a time.
     development: Option<Job>,
     reading_development: bool,
+    /// The pull request to show, queued, with at most one read by `gh` at a time.
+    pull_request: Option<Job>,
+    reading_pr: bool,
     local: VecDeque<Job>,
     /// Details as cached: the account worker reads them, so a check of the account or a slow
     /// Jira never holds them up.
@@ -548,6 +557,16 @@ struct ReadingDevelopment<'a>(&'a Engine);
 impl Drop for ReadingDevelopment<'_> {
     fn drop(&mut self) {
         lock(&self.0.queues).reading_development = false;
+        self.0.ready.notify_all();
+    }
+}
+
+/// Frees the pull request slot when dropped (see `Queues::reading_pr`).
+struct ReadingPr<'a>(&'a Engine);
+
+impl Drop for ReadingPr<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.queues).reading_pr = false;
         self.0.ready.notify_all();
     }
 }
@@ -771,6 +790,8 @@ impl Engine {
             Cmd::BoardMembers { .. } => q.projects.push_back(job),
             Cmd::BoardCatalog | Cmd::BoardConfig { .. } => q.now.push_back(job),
             Cmd::Inbox { .. } => q.gather = Some(job),
+            // The window waits only on the latest: the one it replaces is never answered.
+            Cmd::PullRequest { .. } => q.pull_request = Some(job),
             // The one it replaces never runs: the window asks again when it shows that card.
             Cmd::Development { .. } => {
                 if let Some(Job { session, cmd: Cmd::Development { issue, .. }, .. }) = q.development.replace(job) {
@@ -959,6 +980,7 @@ impl Engine {
         q.columns = None;
         q.projects.clear();
         q.development = None;
+        q.pull_request = None;
         q.unseen.clear(); // no detail of that session will come to complete them
         Some(now)
     }
@@ -1418,6 +1440,15 @@ impl Engine {
         lock(&self.queues).development.take().is_some()
     }
 
+    /// The pull request waiting to be read, if any.
+    #[cfg(test)]
+    pub fn pull_request_waiting(&self) -> Option<(String, u64)> {
+        match lock(&self.queues).pull_request.as_ref().map(|j| &j.cmd) {
+            Some(Cmd::PullRequest { url, req }) => Some((url.clone(), *req)),
+            _ => None,
+        }
+    }
+
     #[cfg(test)]
     pub fn forget_board_now(&self, board: u64) {
         self.forget_board(self.generation(), board);
@@ -1468,6 +1499,12 @@ impl Engine {
                         && let Some(job) = q.development.take()
                     {
                         q.reading_development = true;
+                        return Some(job);
+                    }
+                    if !q.reading_pr
+                        && let Some(job) = q.pull_request.take()
+                    {
+                        q.reading_pr = true;
                         return Some(job);
                     }
                     if q.discovering {
@@ -1562,6 +1599,7 @@ impl Engine {
             let _slot = matches!(cmd, Cmd::Columns { .. } | Cmd::ProjectBoards { .. } | Cmd::BoardMembers { .. }).then(|| Discovery(&self));
             let _gathering = matches!(cmd, Cmd::Inbox { .. }).then(|| Gathering(&self));
             let _searching = matches!(cmd, Cmd::Development { .. }).then(|| ReadingDevelopment(&self));
+            let _reading_pr = matches!(cmd, Cmd::PullRequest { .. }).then(|| ReadingPr(&self));
             let (cfg, client) = match self.session.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
                 Some(s) if s.id == id && self.generation() == id => (s.cfg.clone(), s.client.clone()),
                 _ => {
@@ -1586,13 +1624,13 @@ impl Engine {
             }
             // The cache answers before the account is checked (Boot shows it, then checks);
             // everything else waits for Jira to answer for the right account.
-            if !matches!(cmd, Cmd::Local { .. } | Cmd::Boot | Cmd::Development { .. })
+            if !matches!(cmd, Cmd::Local { .. } | Cmd::Boot | Cmd::Development { .. } | Cmd::PullRequest { .. })
                 && let Err(e) = self.account_holds(id, client, store)
             {
                 self.refuse(id, cmd, e);
                 continue;
             }
-            let local = matches!(cmd, Cmd::Local { .. } | Cmd::Development { .. });
+            let local = matches!(cmd, Cmd::Local { .. } | Cmd::Development { .. } | Cmd::PullRequest { .. });
             self.run(id, sent, cmd, client, store);
             if !local {
                 self.visits_online(id, client, store);
@@ -2219,6 +2257,17 @@ impl Engine {
                     e => e.to_string(),
                 });
                 self.emit_in(id, Ev::DevelopmentItems { issue, kind, req, result });
+            }
+            // Read by gh, Jira's account aside. The diff waits for the rest: shown first.
+            Cmd::PullRequest { url, req } => {
+                let result = jbb_core::github::view(&url);
+                let failed = result.as_ref().err().cloned();
+                self.emit_in(id, Ev::PullRequest { url: url.clone(), req, result });
+                let result = match failed {
+                    Some(e) => Err(e),
+                    None => jbb_core::github::diff(&url),
+                };
+                self.emit_in(id, Ev::PullRequestDiff { url, req, result });
             }
             Cmd::CaptureKinds { project } => {
                 let kinds = client.create_kinds(&project).map_err(|e| e.to_string());
