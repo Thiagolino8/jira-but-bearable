@@ -126,6 +126,89 @@ fn a_board_read_empty_keeps_its_columns_while_read_again() {
     assert!(rt.find("board-sweep-run").is_some(), "read again");
 }
 
+/// The board's list emptied and read again, as when a filter takes another query: `picked`, on
+/// the board picked for it, else on the project's.
+fn board_not_read_yet(scene: fn(&mut App), picked: bool) -> Runtime<App> {
+    let mut rt = runtime(scene);
+    if picked {
+        rt.state.pick_board(7);
+    }
+    let id = rt.state.current.clone();
+    let l = rt.state.lists.get_mut(&id).expect("the board's list");
+    l.cards.clear();
+    l.fetched_ms = 0;
+    rt.state.rebuild_rows();
+    rt.state.fetch_list(&id);
+    redraw(&mut rt);
+    rt
+}
+
+#[test]
+fn a_board_not_read_yet_shows_its_own_columns_waiting() {
+    let rt = board_not_read_yet(crate::shell::scene_board, true);
+    let cols = rt.state.board_layout().cols;
+    assert!(cols.len() > 1, "the board's columns are known before its cards");
+    assert!(rt.find("board-skeleton").is_some(), "the shape of the cards on their way");
+    for c in &cols {
+        assert!(rt.find(&format!("khead-{}", c.id)).is_some(), "column {} where it'll be", c.title);
+    }
+    assert!(rt.find("sk-col-0").is_none(), "no made-up columns");
+    assert!(rt.find("board-sweep-run").is_none(), "no sweep over nothing");
+}
+
+#[test]
+fn a_board_with_lanes_not_read_yet_shows_its_own_columns_waiting() {
+    let rt = board_not_read_yet(crate::shell::scene_board_lanes, true);
+    let cols = rt.state.board_layout().cols;
+    assert!(rt.find("board-skeleton").is_some());
+    for c in &cols {
+        assert!(rt.find(&format!("khead-{}", c.id)).is_some(), "column {} where it'll be", c.title);
+    }
+    assert!(rt.find("sk-col-0").is_none(), "no made-up columns");
+}
+
+#[test]
+fn a_board_whose_columns_aren_t_known_yet_shows_made_up_ones() {
+    // No card to tell the project, no board picked: no telling which board's columns come.
+    let rt = board_not_read_yet(crate::shell::scene_board, false);
+    assert!(!rt.state.board_columns_known(&rt.state.board_layout()));
+    assert!(rt.find("sk-col-0").is_some(), "the shape of a board stands in");
+}
+
+#[test]
+fn a_board_by_status_not_read_yet_shows_made_up_columns() {
+    // The statuses come with the cards (and their project): none of them known yet.
+    let mut rt = runtime(crate::shell::scene_board);
+    rt.state.set_columns(crate::kanban::Columns::Status);
+    let id = rt.state.current.clone();
+    let l = rt.state.lists.get_mut(&id).expect("the board's list");
+    l.cards.clear();
+    l.fetched_ms = 0;
+    rt.state.rebuild_rows();
+    rt.state.fetch_list(&id);
+    redraw(&mut rt);
+    assert!(!rt.state.board_columns_known(&rt.state.board_layout()));
+    assert!(rt.find("sk-col-0").is_some(), "not the categories standing in for the statuses");
+}
+
+#[test]
+fn a_picked_board_out_of_reach_not_read_yet_shows_made_up_columns() {
+    let mut rt = runtime(crate::shell::scene_board);
+    rt.state.pick_board(7);
+    rt.state.unavailable_picks.insert(7);
+    // Read already, and out of reach: no other reading to wait for.
+    rt.state.boards_asked.insert(crate::state::board::BoardSource::Picked(7), Some(rt.state.now + 3600.0));
+    let id = rt.state.current.clone();
+    let l = rt.state.lists.get_mut(&id).expect("the board's list");
+    l.cards.clear();
+    l.fetched_ms = 0;
+    rt.state.rebuild_rows();
+    rt.state.fetch_list(&id);
+    redraw(&mut rt);
+    assert!(rt.state.board_layout().board.is_none(), "no board to draw the columns from");
+    assert!(rt.find("sk-col-0").is_some(), "not the statuses' stand-ins");
+}
+
 #[test]
 fn a_change_whose_refetch_failed_stops_saying_it_settles() {
     let mut rt = demo();

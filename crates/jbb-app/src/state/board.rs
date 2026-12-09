@@ -355,6 +355,13 @@ impl App {
         self.list_board().is_some_and(|b| b.filter_id.is_none()) && self.membership_project(self.main_project()).is_none()
     }
 
+    /// Whether the open board's columns are the ones it'll show before its cards come: a Jira
+    /// board's, or the categories. By status they come from the cards (and their project), and
+    /// with no Jira board to show the statuses' stand in: neither is known yet.
+    pub fn board_columns_known(&self, lay: &Layout) -> bool {
+        lay.board.is_some() || self.view_prefs().columns == Columns::Category
+    }
+
     /// Whether the open board is reading its columns (its Jira boards) again.
     pub fn boards_reading(&self) -> bool {
         self.on_board() && self.view_prefs().columns == Columns::Board && self.board_sources().any(|p| self.boards_asked.get(&p) == Some(&None))
