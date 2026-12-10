@@ -219,3 +219,26 @@ fn leaving_the_account_closes_the_dialog() {
     assert!(rt.state.pr.is_none());
     assert!(rt.state.pr_diff.files().is_empty());
 }
+
+#[test]
+fn a_pull_request_on_its_way_keeps_saying_so_whole_across_tabs() {
+    let mut rt = demo();
+    rt.state.open_pr("https://github.com/org/pagamentos/pull/42", &mut Tx::default());
+    rt.invalidate();
+    advance(&mut rt, 1.0);
+    assert_eq!(drawn(&rt, "pr-loading"), Some(1.0));
+    let pick = |rt: &mut Runtime<App>, tab: &str| {
+        let t = rt.elements().into_iter().find(|e| e.text.as_deref() == Some(tab)).unwrap_or_else(|| panic!("the {tab} tab"));
+        let (x, y) = (t.rect[0] + t.rect[2] / 2.0, t.rect[1] + t.rect[3] / 2.0);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(TICK);
+    };
+    // Another tab picked while it's read: the note stays whole, never fading back in.
+    pick(&mut rt, "Checks");
+    assert_eq!(rt.state.pr.as_ref().map(|p| p.tab), Some(crate::state::PrTab::Checks));
+    assert_eq!(drawn(&rt, "pr-loading"), Some(1.0), "the pull request's note");
+    pick(&mut rt, "Arquivos alterados");
+    assert_eq!(rt.state.pr.as_ref().map(|p| p.tab), Some(crate::state::PrTab::Files));
+    assert_eq!(drawn(&rt, "pr-files-loading"), Some(1.0), "the changed files' note");
+}
