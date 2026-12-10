@@ -103,7 +103,7 @@ fn header(s: &App, shown: &Shown, lay: &Layout, l: &Look, layer: &mut Vec<El>) -
         text(if on_board == total || columns_waiting { total.to_string() } else { format!("{on_board} de {total}") }).font(l.mono(11.0)).color(k.c.text_faint)
     }
     .key("board-count");
-    let status = list::status_note(shown, l, "board-status");
+    let status = list::status_note(shown, l, "board-status", s.wall_secs());
     let top = row()
         .w_full()
         .gap(8.0)

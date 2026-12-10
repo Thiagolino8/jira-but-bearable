@@ -732,6 +732,9 @@ pub struct App {
     /// `pending::of_list`), till the `poll` after it's drawn (`opening_drawn`).
     opening: bool,
     opening_drawn: std::cell::Cell<bool>,
+    /// When a time the window shows ("atualizado há 5 min") next says something else, in Unix
+    /// seconds: the wake `poll` asked for it, and the redraw then (see `shell::poll`).
+    pub labels_due: Option<i64>,
     /// A card just selected: what the detail pane shows of it comes in whole in that commit (see
     /// `pending::of_card`), till the `poll` after it's drawn, as `opening` for a list.
     card_opening: bool,
@@ -926,6 +929,7 @@ impl App {
             board_detail: false,
             opening: false,
             opening_drawn: std::cell::Cell::new(false),
+            labels_due: None,
             card_opening: false,
             card_opening_drawn: std::cell::Cell::new(false),
             dragging: None,
@@ -1283,6 +1287,11 @@ impl App {
 
     // -----------------------------------------------------------------------------------------
     // Navigation
+
+    /// The wall clock in Unix seconds, as the times shown read it ("há 5 min").
+    pub fn wall_secs(&self) -> i64 {
+        (self.clock)().div_euclid(1000)
+    }
 
     /// Whether the open list was just opened (see `opening`), for the view drawing it.
     pub fn opening(&self) -> bool {

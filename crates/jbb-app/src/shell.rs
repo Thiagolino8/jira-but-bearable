@@ -124,6 +124,7 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     }
     s.palette_tick(now, tx);
     s.boards_tick(now, tx);
+    changed |= labels_tick(s, now, tx);
     // A reading a tick started: its data shows faded from now.
     changed |= s.reading_shown() != reading;
     // Its time counts from the frame that shows it, however late that comes.
@@ -171,6 +172,23 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         if let Some(e) = c.problem.clone() {
             tx.announce(e, rune::LiveRegion::Assertive);
         }
+    }
+    changed
+}
+
+/// Redraws once a time the window shows says something else ("atualizado agora" turning "há 1
+/// min"), and wakes the window for the next one: nothing else would, a window left alone.
+/// Asked for once per change of that moment (wakes stay asked for till they're due).
+fn labels_tick(s: &mut App, now: f64, tx: &mut Tx) -> bool {
+    let wall_ms = (s.clock)();
+    let wall = wall_ms.div_euclid(1000);
+    let changed = s.labels_due.is_some_and(|due| wall >= due);
+    let due = crate::ui::labels_change_at(s, wall);
+    if due != s.labels_due || changed {
+        if let Some(due) = due {
+            tx.wake_at(now + (due * 1000 - wall_ms) as f64 / 1000.0);
+        }
+        s.labels_due = due;
     }
     changed
 }

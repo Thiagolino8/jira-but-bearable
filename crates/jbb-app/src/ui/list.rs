@@ -41,7 +41,7 @@ pub fn pane(s: &App, l: &Rc<Look>, layer: &mut Vec<El>) -> El {
     // Every waiting sign below reads this one value: nothing to show yet (the skeleton stands
     // in), or cards shown while they're read again (faded, under a sweep).
     let shown = s.shown();
-    let status = status_note(&shown, l, "list-status");
+    let status = status_note(&shown, l, "list-status", s.wall_secs());
     let shortcuts = super::show_shortcuts(s).then(|| {
         let mut shortcuts: Vec<(&[&str], &str)> = vec![
             (&["J / ↓"], "Próximo card"),
@@ -353,7 +353,9 @@ fn build_row(s: &App, i: usize, l: &Look) -> El {
             let sync = s.card_sync(&card.key);
             let displayed = s.display_card(card);
             let card = displayed.as_ref();
-            memo(&card.key, (card, selected, marked, l.stamp, me, &why, tall, sync), || card_row(card, selected, marked, me, &why, tall, sync, l))
+            // Outside the memo: it changes with the clock, the card unchanged (see `ui::labels_change_at`).
+            let age = time::relative(card.updated(), s.wall_secs());
+            memo(&card.key, (card, selected, marked, l.stamp, me, &why, tall, sync, &age), || card_row(card, selected, marked, me, &why, tall, sync, &age, l))
         }
         None => el(),
     }
@@ -406,9 +408,9 @@ fn reasons(s: &App, c: &Card) -> (Vec<String>, bool) {
     (why, band == Some(Band::Now))
 }
 
-/// "agora", "há 5 min", "ontem", "em 12 mar": `time::relative` read as a past moment.
-pub fn ago(at: i64) -> String {
-    let r = time::relative(at, time::now());
+/// "agora", "há 5 min", "ontem", "em 12 mar": `time::relative` read as a past moment, at `now`.
+pub fn ago(at: i64, now: i64) -> String {
+    let r = time::relative(at, now);
     if r == "agora" || r == "ontem" {
         r
     } else if r.ends_with(" min") || r.ends_with(" h") || r.ends_with(" d") {
@@ -426,9 +428,10 @@ fn reason_chip(l: &Look, t: &str) -> El {
 /// `me`: the signed-in account, whose avatar would only repeat on every row of "Meu trabalho".
 /// `why`: the inbox's reasons; `tall`: on a line of their own (else the first stands in for the
 /// parent). `sync`: changes of ours still settling, each shown on the field it changes.
-/// `marked`: in the cards a bulk action takes (see `state::bulk`).
+/// `marked`: in the cards a bulk action takes (see `state::bulk`). `age`: how long since it
+/// changed ("5 min").
 #[allow(clippy::too_many_arguments)]
-pub fn card_row(c: &Card, selected: bool, marked: bool, me: Option<&str>, why: &[String], tall: bool, sync: CardSync, l: &Look) -> El {
+pub fn card_row(c: &Card, selected: bool, marked: bool, me: Option<&str>, why: &[String], tall: bool, sync: CardSync, age: &str, l: &Look) -> El {
     let k = &l.k;
     let key = c.key.clone();
     let target = Target::Card { key: c.key.clone(), id: c.id.clone() };
@@ -460,7 +463,7 @@ pub fn card_row(c: &Card, selected: bool, marked: bool, me: Option<&str>, why: &
     let trailing = col()
         .gap(5.0)
         .items_end()
-        .child(text(time::relative(c.updated(), time::now())).font(k.ty.small).color(k.c.text_faint))
+        .child(text(age.to_owned()).font(k.ty.small).color(k.c.text_faint))
         .child(row().gap(6.0).center_y().children(c.priority.as_deref().and_then(|p| theme::priority_mark(l, p))).children(assigning).children(who));
     let h = if tall { NOW_H } else { CARD_H };
     let bar = el().absolute(0.0, 10.0).w(2.5).h(h - 20.0).radius(1.25).fill(if selected { l.accent } else { l.accent.alpha(0.0) });
@@ -510,14 +513,14 @@ pub fn card_row(c: &Card, selected: bool, marked: bool, me: Option<&str>, why: &
         .child(trailing)
 }
 
-/// The header's word on the reading of what's shown (see [`Shown::note`]), keyed `key`.
-pub fn status_note(shown: &Shown, l: &Look, key: &str) -> El {
+/// The header's word on the reading of what's shown (see [`Shown::note`]), keyed `key`, at `now`.
+pub fn status_note(shown: &Shown, l: &Look, key: &str, now: i64) -> El {
     let k = &l.k;
     match shown.note() {
         Note::Loading => pending::note(l, key, "carregando"),
         Note::Refreshing => pending::note(l, key, "atualizando"),
         Note::Failed => text("Falhou ao atualizar").font(k.ty.small).color(k.c.danger.fg).key(key.to_owned()),
-        Note::Fresh(ms) => text(format!("atualizado {}", ago(ms.div_euclid(1000)))).font(k.ty.small).color(k.c.text_faint).key(key.to_owned()),
+        Note::Fresh(ms) => text(format!("atualizado {}", ago(ms.div_euclid(1000), now))).font(k.ty.small).color(k.c.text_faint).key(key.to_owned()),
         // As tall as the words it stands for: the header doesn't jump when they come.
         Note::Nothing => text("").font(k.ty.small).key(key.to_owned()),
     }
