@@ -869,8 +869,14 @@ impl App {
         let Some(e) = self.editing.as_mut().filter(|e| !e.sent && e.searches()) else { return };
         let query = e.text.text.trim().to_owned();
         let assignable = e.field.id == ASSIGNEE;
-        // Anyone, by name: only once there's one (an assignee's list starts with everyone).
-        if e.people_query.as_deref() == Some(query.as_str()) || (query.is_empty() && !assignable) {
+        // Anyone, by name: only once there's one (an assignee's list starts with everyone). The
+        // name cleared, the next one typed is looked for even if the same (a failure tried again).
+        if query.is_empty() && !assignable {
+            e.people_query = None;
+            e.people_for = None;
+            return;
+        }
+        if e.people_query.as_deref() == Some(query.as_str()) {
             return;
         }
         if now < e.people_due {

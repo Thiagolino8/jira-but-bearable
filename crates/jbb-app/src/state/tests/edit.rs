@@ -770,3 +770,27 @@ fn fields_read_again_after_failing_say_they_are_read() {
     assert!(rt.state.editables_of(TOP).is_some_and(|e| e.reading()));
     assert!(drawn(&rt, "fields-reading").is_some() || drawn(&rt, "fields-rereading").is_some(), "no sign of the new read (fields-failed {:?})", drawn(&rt, "fields-failed"));
 }
+
+#[test]
+fn a_person_field_cleared_after_a_failed_search_searches_again_for_the_same_name() {
+    let mut rt = demo_read();
+    let reviewer = Editable { field: Meta { id: "customfield_2".into(), name: "Revisor".into(), input: Input::User, required: false, default: false }, value: Value::Null, lossy: None };
+    fields_read(&mut rt, with_basics(vec![reviewer]));
+    rt.state.empty_fields = true;
+    rt.update(|s, tx| s.edit("customfield_2", Place::Fields, tx));
+    rt.frame(TICK);
+    type_in(&mut rt, "bia");
+    rt.update(|s, tx| s.edit_typed(tx));
+    advance(&mut rt, 0.5);
+    let (seq1, _) = people_asked(&rt).expect("first people ask");
+    deliver(&mut rt, Ev::People { seq: seq1, result: Err("sem rede".into()) });
+    type_in(&mut rt, "");
+    rt.update(|s, tx| s.edit_typed(tx));
+    advance(&mut rt, 0.5);
+    type_in(&mut rt, "bia");
+    rt.update(|s, tx| s.edit_typed(tx));
+    advance(&mut rt, 0.5);
+    let (seq2, _) = people_asked(&rt).expect("asked again");
+    assert!(seq2 > seq1, "never asked again (still {seq1})");
+    assert!(rt.state.editing.as_ref().is_some_and(|e| e.people_searching()), "the old failure shown as the answer");
+}
