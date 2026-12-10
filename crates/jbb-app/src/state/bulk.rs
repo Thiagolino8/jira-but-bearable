@@ -407,7 +407,15 @@ impl App {
         };
         tx.copy(lines.join("\n"));
         let n = keys.len();
-        self.toast(if link { format!("{n} {} copiados", if n == 1 { "link" } else { "links" }) } else { format!("{n} {} copiadas", if n == 1 { "chave" } else { "chaves" }) }, false);
+        self.toast(
+            match (link, n) {
+                (true, 1) => "1 link copiado".to_owned(),
+                (true, n) => format!("{n} links copiados"),
+                (false, 1) => "1 chave copiada".to_owned(),
+                (false, n) => format!("{n} chaves copiadas"),
+            },
+            false,
+        );
     }
 
     /// Opens the marked cards in Jira's issue search, all in one tab.

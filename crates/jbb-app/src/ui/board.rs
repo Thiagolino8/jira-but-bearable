@@ -103,7 +103,7 @@ fn header(s: &App, shown: &Shown, lay: &Layout, l: &Look, layer: &mut Vec<El>) -
         text(if on_board == total || columns_waiting { total.to_string() } else { format!("{on_board} de {total}") }).font(l.mono(11.0)).color(k.c.text_faint)
     }
     .key("board-count");
-    let status = list::status_note(shown, l, "board-status");
+    let status = list::status_note(shown, l, "board-status", s.wall_secs());
     let top = row()
         .w_full()
         .gap(8.0)
@@ -124,7 +124,7 @@ fn header(s: &App, shown: &Shown, lay: &Layout, l: &Look, layer: &mut Vec<El>) -
                 .center_y()
                 .cursor(rune::Cursor::Pointer)
                 .role("button")
-                .label(format!("{n} concluídos antigos escondidos. Mostrar"))
+                .label(if n == 1 { "1 concluído antigo escondido. Mostrar".to_owned() } else { format!("{n} concluídos antigos escondidos. Mostrar") })
                 .on_press(|s: &mut App| s.toggle_hide_old_done())
                 .child(text(format!("{n} {} há mais de {} dias", if n == 1 { "concluído" } else { "concluídos" }, crate::kanban::OLD_DONE_DAYS)).font(k.ty.small).color(k.c.text_faint))
                 .child(text("Mostrar").font(k.ty.small_medium).color(l.accent)),
@@ -442,15 +442,16 @@ fn column(s: &App, lay: &Layout, c: &Col, reading: bool, l: &Look, body: impl Fn
     let id = c.id.clone();
     let menu_id = c.id.clone();
     let mark = theme::status_mark(l, c.category, 13.0);
-    // Jira's limit counts the whole board; the count here is only this list's cards.
-    let limit = c.max.map(|m| text(format!("{} · máx {m}", c.count)).font(l.mono(11.0)).color(k.c.text_faint).help(format!("Limite do board no Jira: {m} cards nesta coluna (a contagem é desta lista)")));
+    // Jira's limit counts the whole board; the count here is only this list's cards. Folded, the
+    // column is too narrow for words: the help says them.
+    let limit = c.max.map(|m| text(if folded { format!("{}/{m}", c.count) } else { format!("{} · máx {m}", c.count) }).font(l.mono(11.0)).color(k.c.text_faint).help(format!("Limite do board no Jira: {m} cards nesta coluna (a contagem é desta lista)")));
     let count = if reading { pending::bone(l, 9.0, 0).w(12.0) } else { text(c.count.to_string()).font(l.mono(11.0)).color(k.c.text_faint) };
     let limit = limit.filter(|_| !reading);
     let fold = IconButton::new(if folded { &theme::CHEVRON_RIGHT } else { &theme::CHEVRON_LEFT })
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Mini)
         .label(if folded { format!("Abrir a coluna {}", c.title) } else { format!("Dobrar a coluna {}", c.title) })
-        .on_press(move |s: &mut App| s.toggle_fold(&id))
+        .on_press_tx(move |s: &mut App, tx| s.fold_column(&id, tx))
         .build(k)
         .key(format!("kfold-{}", c.id));
     let head = if folded {

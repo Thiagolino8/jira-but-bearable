@@ -458,6 +458,10 @@ impl App {
     /// The selected card's detail as the reading pane shows it, if it has every comment: its
     /// issue, version and newest comment.
     pub(super) fn shown_whole(&self) -> Option<WholeRead> {
+        // On the board, its panel closed, the card's detail isn't shown at all.
+        if self.on_board() && !self.board_detail {
+            return None;
+        }
         let key = self.selected.as_ref()?;
         let d = self.details.get(key).filter(|d| self.card(key).is_none_or(|c| c.same_issue(&d.card)))?;
         if d.card.id.is_empty() || d.comments_partial || d.comments.len() < d.comments_total {

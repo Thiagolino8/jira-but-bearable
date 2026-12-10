@@ -241,3 +241,22 @@ fn an_unfinished_reading_is_resumed_soon() {
         assert_eq!(rt.state.inbox.req(), req + 1, "read again {wait} ms after ({unfinished})");
     }
 }
+
+#[test]
+fn a_card_picked_on_the_board_with_its_pane_closed_keeps_its_comments_unread() {
+    let mut rt = inbox();
+    assert!(rt.state.inbox.scored["1209"].0.has(Signal::Comment));
+    go_to(&mut rt, "mine");
+    no_boards(&mut rt);
+    typed(&mut rt, "v");
+    assert!(rt.state.on_board() && !rt.state.board_detail);
+    rt.update(|s, tx| s.board_select("PAG-1209", true, tx));
+    rt.frame(TICK);
+    assert!(rt.find("detail-scroll").is_none());
+    let mut d = detail_of(shown(&rt, "PAG-1209"));
+    d.card.id = "1209".into();
+    deliver(&mut rt, from_jira(d));
+    rt.state.frame_drawn();
+    rt.frame(TICK);
+    assert!(rt.state.inbox.scored["1209"].0.has(Signal::Comment), "read without being shown");
+}

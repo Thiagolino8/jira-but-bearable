@@ -610,6 +610,8 @@ fn the_development_summary_read_again_shows_faded_till_it_comes() {
     let summary = || Ev::DevelopmentSummary { issue: issue.clone(), summary: Ok(DevelopmentSummary { commits: 8, ..Default::default() }) };
     deliver(&mut rt, summary());
     deliver(&mut rt, Ev::Development { issue: issue.clone(), found: Ok(None) });
+    // Settled: the card's fields, asked for as it rests, say so in the frame they're asked for.
+    advance(&mut rt, 1.0);
     advance(&mut rt, 1.0);
     assert_eq!(drawn(&rt, "detail-development"), Some(1.0));
     // The first lookup taken off the idle engine's queue, as if it had run: or asking again
@@ -669,3 +671,165 @@ fn the_card_s_header_waits_as_long_as_a_part_of_it_shows_faded() {
     assert_eq!(drawn(&rt, "detail-prs"), Some(1.0));
     assert!(!note(&rt));
 }
+
+/// A saved filter as Jira has it, under the id the demo's tests give it.
+fn saved_filter(jql: &str) -> jbb_core::model::Filter {
+    jbb_core::model::Filter { id: "10001".into(), name: "Meu filtro".into(), jql: jql.into() }
+}
+
+const FILTER_KEPT: &str = "project = PAG ORDER BY rank";
+const FILTER_EDITED: &str = "project = PAG AND status = Done ORDER BY rank";
+
+/// Whether Jira is asked for list `id` with `jql`.
+fn list_asked(rt: &Runtime<App>, id: &str, jql: &str) -> bool {
+    rt.state.engine.waits(|c| matches!(c, crate::engine::Cmd::List { id: i, jql: j, .. } if i == id && j == jql))
+}
+
+#[test]
+fn a_filter_edited_in_jira_while_its_list_is_read_is_read_with_its_new_query() {
+    let mut rt = demo();
+    // The filters as the cache kept them; the filter opened, read with its query as kept.
+    deliver(&mut rt, Ev::Filters(vec![saved_filter(FILTER_KEPT)]));
+    let id = crate::state::filter_view(&saved_filter(FILTER_KEPT));
+    rt.update(|s, tx| s.open_view(&id, tx));
+    advance(&mut rt, TICK);
+    let req = rt.state.lists[&id].req;
+    // Jira's filters come, this one edited on the web meanwhile; then the old query's answer.
+    deliver(&mut rt, Ev::Filters(vec![saved_filter(FILTER_EDITED)]));
+    let cards = rt.state.lists[MY_WORK].cards.clone();
+    deliver(&mut rt, Ev::List { id: id.clone(), jql: FILTER_KEPT.into(), req, cards: Ok(cards), projects: None });
+    let l = &rt.state.lists[&id];
+    assert!(l.loading && l.jql == FILTER_EDITED && list_asked(&rt, &id, FILTER_EDITED), "left waiting for an answer that never comes: loading {}, query {:?}", l.loading, l.jql);
+}
+
+#[test]
+fn a_filter_edited_in_jira_after_its_list_was_read_shows_the_old_cards_as_read_again() {
+    let mut rt = demo();
+    deliver(&mut rt, Ev::Filters(vec![saved_filter(FILTER_KEPT)]));
+    let id = crate::state::filter_view(&saved_filter(FILTER_KEPT));
+    rt.update(|s, tx| s.open_view(&id, tx));
+    advance(&mut rt, TICK);
+    let cards = rt.state.lists[MY_WORK].cards.clone();
+    let req = rt.state.lists[&id].req;
+    let row = format!("row-{}", cards[0].key);
+    list_answer(&mut rt, &id, req, cards);
+    assert!(!rt.state.lists[&id].loading);
+    advance(&mut rt, 1.0);
+    assert_eq!(drawn(&rt, &row), Some(1.0));
+    // Jira's filters come with this one edited: its old query's cards are not its answer.
+    deliver(&mut rt, Ev::Filters(vec![saved_filter(FILTER_EDITED)]));
+    assert!(list_asked(&rt, &id, FILTER_EDITED), "the edited query asked for");
+    assert_eq!(rt.state.shown().cards, crate::state::ShownCards::Previous);
+    assert!(rt.state.shown().refreshing());
+    let at = drawn(&rt, &row).expect("the old query's card");
+    assert!((at - crate::ui::pending::STALE).abs() < 0.01, "the old query's card at {at}, the frame its new one is asked for");
+}
+
+#[test]
+fn a_favourite_filter_gone_from_jira_while_open_leaves_for_a_list_that_is() {
+    let mut rt = demo();
+    let filter = jbb_core::model::Filter { id: "10001".into(), name: "Meu filtro".into(), jql: "project = PAG".into() };
+    let id = crate::state::filter_view(&filter);
+    deliver(&mut rt, Ev::Filters(vec![filter]));
+    rt.update(|s, tx| s.open_view(&id, tx));
+    advance(&mut rt, TICK);
+    let req = rt.state.lists[&id].req;
+    assert!(rt.state.lists[&id].loading);
+    // Unstarred (or deleted) in Jira while read: its answer counts for nothing now.
+    deliver(&mut rt, Ev::Filters(Vec::new()));
+    let cards = rt.state.lists["mine"].cards.clone();
+    deliver(&mut rt, Ev::List { id: id.clone(), jql: "project = PAG".into(), req, cards: Ok(cards), projects: None });
+    assert!(rt.state.view(&rt.state.current).is_some(), "showing {:?}, a list gone", rt.state.current);
+    assert!(rt.state.lists.get(&id).is_none_or(|l| !l.loading), "read for ever");
+    let before = rt.state.current.clone();
+    typed(&mut rt, "]");
+    assert_ne!(rt.state.current, before, "] walks the lists");
+}
+
+#[test]
+fn a_list_filtered_to_nothing_says_so_still_when_read_again_fails() {
+    use crate::filters::Dim;
+    let mut rt = demo();
+    go_to(&mut rt, "sprint");
+    let at = rt.state.filter_at();
+    let mut picked = false;
+    'outer: for s in rt.state.filter_choices(Dim::Status).to_vec() {
+        let mut f = crate::filters::Filters::default();
+        f.apply(&f.toggle_edit(Dim::Status, &s));
+        for a in rt.state.filter_choices(Dim::Assignee).to_vec() {
+            let mut both = f.clone();
+            both.apply(&both.toggle_edit(Dim::Assignee, &a));
+            if rt.state.cards().iter().all(|c| !both.matches(c)) {
+                rt.state.toggle_filter(&at, Dim::Status, &s);
+                rt.state.toggle_filter(&at, Dim::Assignee, &a);
+                picked = true;
+                break 'outer;
+            }
+        }
+    }
+    assert!(picked);
+    rt.invalidate();
+    rt.frame(TICK);
+    assert!(rt.state.rows.is_empty() && !rt.state.cards().is_empty());
+    rt.state.refresh();
+    let l = rt.state.list().unwrap();
+    let (jql, req) = (l.jql.clone(), l.req);
+    deliver(&mut rt, Ev::List { id: "sprint".into(), jql, req, cards: Err("sem rede".into()), projects: None });
+    let said: Vec<String> = rt.elements().into_iter().filter(|e| e.path.contains("list-empty")).filter_map(|e| e.text).collect();
+    assert!(said.iter().any(|t| t == "Nenhum card com estes filtros"), "{} cards kept, said {said:?}", rt.state.cards().len());
+}
+
+#[test]
+fn pressing_c_on_a_card_not_read_yet_leaves_the_shortcuts_shown() {
+    let mut rt = demo();
+    let next = rt.state.visible_keys()[1].clone();
+    assert!(!rt.state.details.contains_key(&next));
+    typed(&mut rt, "j");
+    assert!(rt.find("composer").is_none());
+    typed(&mut rt, "c");
+    press(&mut rt, Key::Escape, Mods::default());
+    let mods = ctrl();
+    rt.physical_input(rune::PhysicalInput::Modifiers(mods));
+    rt.update(|s, tx| crate::shell::on_modifiers(s, mods, tx));
+    advance(&mut rt, 1.05);
+    assert!(rt.find("global-shortcuts").is_some(), "the shortcuts held back by a composer never shown");
+}
+
+#[test]
+fn escape_unmarking_cards_after_c_on_a_card_not_read_yet_leaves_the_shortcuts_shown() {
+    let shortcuts = |rt: &mut Runtime<App>| {
+        let mods = ctrl();
+        rt.physical_input(rune::PhysicalInput::Modifiers(mods));
+        rt.update(|s, tx| crate::shell::on_modifiers(s, mods, tx));
+        advance(rt, 1.05);
+        let shown = rt.find("global-shortcuts").is_some();
+        let none = Mods::default();
+        rt.physical_input(rune::PhysicalInput::Modifiers(none));
+        rt.update(|s, tx| crate::shell::on_modifiers(s, none, tx));
+        advance(rt, 0.5);
+        shown
+    };
+    let mut rt = demo();
+    typed(&mut rt, "j");
+    typed(&mut rt, "x");
+    assert!(rt.state.bulk_on());
+    typed(&mut rt, "c");
+    press(&mut rt, Key::Escape, Mods::default());
+    assert!(!rt.state.bulk_on());
+    assert!(shortcuts(&mut rt), "held back after Escape unmarked the cards");
+}
+
+#[test]
+fn escape_closing_the_board_s_panel_after_c_on_a_card_not_read_yet_drops_the_composer_s_focus() {
+    // `c` opens the card's panel, Escape closes it.
+    let mut rt = runtime(crate::shell::scene_board);
+    let key = rt.state.selected.clone().expect("a card");
+    rt.state.details.remove(&key);
+    typed(&mut rt, "c");
+    assert!(rt.state.board_detail && rt.find("composer").is_none());
+    press(&mut rt, Key::Escape, Mods::default());
+    assert!(!rt.state.board_detail);
+    // (The board shows no hints of its own here: what holds them back is said instead.)
+    assert!(!rt.state.composer.focused, "the composer still waits for the focus, holding the hints back");
+}
+

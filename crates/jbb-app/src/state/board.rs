@@ -862,16 +862,22 @@ impl App {
     /// Folds the selected card's column; the selection moves to a column still open.
     pub fn fold_current(&mut self, tx: &mut Tx) {
         let l = self.board_layout();
-        let Some(i) = self.selected_index() else { return };
-        let Some((c, _)) = l.find(i) else { return };
-        let folding = !self.folded(&l.cols[c]);
-        self.toggle_fold(&l.cols[c].id);
-        if folding {
-            let folded = |x: &Col| self.folded(x);
-            if let Some(n) = l.horizontal(i, 1, &folded).or_else(|| l.horizontal(i, -1, &folded)) {
-                let key = self.cards()[n].key.clone();
-                self.board_select(&key, true, tx);
-            }
+        let Some((c, _)) = self.selected_index().and_then(|i| l.find(i)) else { return };
+        let id = l.cols[c].id.clone();
+        self.fold_column(&id, tx);
+    }
+
+    /// Folds column `id`, or opens it; folding the selected card's, the selection moves to a
+    /// column still open (as from its button or its menu: never left on a card not shown).
+    pub fn fold_column(&mut self, id: &str, tx: &mut Tx) {
+        let l = self.board_layout();
+        let folding = !self.kanban.views.get(self.current_section()).is_some_and(|v| v.collapsed.contains(id));
+        self.toggle_fold(id);
+        let Some(i) = self.selected_index().filter(|&i| folding && l.find(i).is_some_and(|(c, _)| l.cols[c].id == id)) else { return };
+        let folded = |x: &Col| self.folded(x);
+        if let Some(n) = l.horizontal(i, 1, &folded).or_else(|| l.horizontal(i, -1, &folded)) {
+            let key = self.cards()[n].key.clone();
+            self.board_select(&key, true, tx);
         }
     }
 
@@ -903,6 +909,9 @@ impl App {
         let next = match self.selected_index().filter(|&i| l.find(i).is_some()) {
             None => l.first(&folded),
             Some(i) if dx != 0 => l.horizontal(i, dx, &folded),
+            // Up or down from a card of a folded column (folded since, or kept so): the nearest
+            // column open takes it, as when its column is folded here.
+            Some(i) if l.find(i).is_some_and(|(c, _)| folded(&l.cols[c])) => l.horizontal(i, 1, &folded).or_else(|| l.horizontal(i, -1, &folded)),
             Some(i) => l.vertical(i, dy),
         };
         if let Some(i) = next {

@@ -50,8 +50,12 @@ fn a_warning_gets_its_time_from_when_it_shows() {
     // Nothing else due: the open card's fields read once it rests.
     advance(&mut rt, 1.0);
     rt.state.warn_lost("perdeu", true);
-    // The frame that shows it comes long after (a busy main thread).
-    advance(&mut rt, 30.0);
+    // The frame that shows it comes seconds after (a busy main thread), before anything else
+    // wakes the window (a time shown turning, say: one frame that long would poll at that wake
+    // on its way). Counted from then, it's still there past 6 s from when it was asked for.
+    let late = rt.wake_deadline().map_or(30.0, |due| due - rt.state.now - 0.01).min(30.0);
+    assert!(late > 3.0, "{late}");
+    advance(&mut rt, late);
     assert!(rt.state.toast.as_ref().is_some_and(|t| t.said && t.text == "perdeu"));
     advance(&mut rt, 5.0);
     assert!(rt.state.toast.is_some(), "5 s after it showed");
