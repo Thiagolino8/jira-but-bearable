@@ -619,3 +619,18 @@ fn the_cards_fields_say_they_are_read_from_the_frame_a_timer_asks_for_them() {
     assert!(rt.state.editables_of(TOP).is_some_and(|e| e.reading() && e.list.is_none()));
     assert!(drawn(&rt, "fields-reading").is_some(), "\"Lendo os campos…\" while they're read");
 }
+
+#[test]
+fn a_list_not_read_yet_doesn_t_count_zero_cards() {
+    let mut rt = demo();
+    // Todos, never read: its skeleton while its first reading is on its way.
+    let (x, y) = rt.find("work-scope/segment1").expect("work scope control");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(TICK);
+    assert!(rt.state.shown().skeleton() && !rt.state.shown().count_known());
+    let els = rt.elements();
+    let header = els.iter().find(|e| e.key.as_deref() == Some("list-header")).map(|e| format!("{}/", e.path)).expect("the header");
+    let said: Vec<String> = els.iter().filter(|e| e.path.starts_with(&header) && !e.exiting).filter_map(|e| e.text.clone()).collect();
+    assert!(!said.iter().any(|t| t == "0"), "how many isn't known yet, not zero: {said:?}");
+}

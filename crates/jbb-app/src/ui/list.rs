@@ -73,7 +73,8 @@ pub fn pane(s: &App, l: &Rc<Look>, layer: &mut Vec<El>) -> El {
                 .gap(8.0)
                 .center_y()
                 .child(text(view.map_or(String::new(), |v| v.title.clone())).font(k.ty.body_medium).color(k.c.text_strong).truncate().shrink())
-                .child(text(count).font(l.mono(11.0)).color(k.c.text_faint))
+                // Not read yet: how many isn't known, not zero (as on the board).
+                .child(if shown.count_known() { text(count).font(l.mono(11.0)).color(k.c.text_faint) } else { pending::bone(l, 9.0, 0).w(18.0) }.key("list-count"))
                 .child(el().grow(1.0))
                 .child(status)
                 .child(filter_menu(s, l, layer))
