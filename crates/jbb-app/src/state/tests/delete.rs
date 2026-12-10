@@ -182,3 +182,14 @@ fn a_dialog_of_another_account_closes_with_it() {
     rt.state.confirm_delete();
     assert!(deletes(&rt).is_empty());
 }
+
+#[test]
+fn ctrl_n_does_not_open_a_new_card_behind_the_delete_dialog() {
+    let mut rt = read_with(&[]);
+    rt.state.ask_delete(TOP);
+    rt.invalidate();
+    rt.frame(TICK);
+    assert!(rt.state.deleting.is_some());
+    press(&mut rt, Key::Command('n'), ctrl());
+    assert!(!rt.state.capture_open(), "a new card opened behind the dialog");
+}

@@ -288,7 +288,7 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.open_palette("");
         return true;
     }
-    if ev.is_command('n') && s.palette.is_none() && s.menu.is_none() && !s.fields_open() {
+    if ev.is_command('n') && s.palette.is_none() && s.menu.is_none() && !s.fields_open() && s.deleting.is_none() {
         s.help = false;
         s.open_capture();
         return true;
@@ -304,8 +304,20 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return false;
     }
-    // The fields form is over every other dialog: keys go to it (its editors take the rest).
-    // Escape closes an open select of it first; Ctrl Enter sends it from any of its controls.
+    // A deletion being confirmed: Escape keeps the card; the dialog's buttons take the rest, no
+    // shortcut acts behind it (nor the fields form a move brought meanwhile, drawn under it).
+    if s.deleting.is_some() {
+        if ev.key == Key::Escape {
+            if !tx.key_repeat() {
+                s.cancel_delete();
+            }
+            return true;
+        }
+        return false;
+    }
+    // The fields form is over every other dialog but that one: keys go to it (its editors take
+    // the rest). Escape closes an open select of it first; Ctrl Enter sends it from any of its
+    // controls.
     if let Some(f) = s.fields_form.as_mut().filter(|f| !f.sent && s.menu.is_none()) {
         match ev.key {
             // Held down, a key repeats: one press closes one thing, not every form waiting.
@@ -339,17 +351,6 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             _ => return false,
         }
         return true;
-    }
-    // A deletion being confirmed: Escape keeps the card; the dialog's buttons take the rest, no
-    // shortcut acts behind it.
-    if s.deleting.is_some() {
-        if ev.key == Key::Escape {
-            if !tx.key_repeat() {
-                s.cancel_delete();
-            }
-            return true;
-        }
-        return false;
     }
     if ev.key == Key::Escape {
         // A select of the form open: just it closes.
