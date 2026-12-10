@@ -729,6 +729,10 @@ pub struct App {
     /// `pending::of_list`), till the `poll` after it's drawn (`opening_drawn`).
     opening: bool,
     opening_drawn: std::cell::Cell<bool>,
+    /// A card just selected: what the detail pane shows of it comes in whole in that commit (see
+    /// `pending::of_card`), till the `poll` after it's drawn, as `opening` for a list.
+    card_opening: bool,
+    card_opening_drawn: std::cell::Cell<bool>,
     /// The card being dragged on the board.
     pub dragging: Option<Dragging>,
     /// Where each column of the board was last drawn, in window points: its id, left and right.
@@ -919,6 +923,8 @@ impl App {
             board_detail: false,
             opening: false,
             opening_drawn: std::cell::Cell::new(false),
+            card_opening: false,
+            card_opening_drawn: std::cell::Cell::new(false),
             dragging: None,
             col_spans: std::cell::RefCell::new(Vec::new()),
             board_rect: std::cell::Cell::new(None),
@@ -1281,9 +1287,18 @@ impl App {
         self.opening
     }
 
-    /// Once the list opened is on screen, what changes in it moves as usual again.
+    /// Once the list opened (or the card selected) is on screen, what changes in it moves as usual
+    /// again.
     pub fn opened_drawn(&mut self) -> bool {
-        self.opening_drawn.take() && std::mem::take(&mut self.opening)
+        let list = self.opening_drawn.take() && std::mem::take(&mut self.opening);
+        let card = self.card_opening_drawn.take() && std::mem::take(&mut self.card_opening);
+        list | card
+    }
+
+    /// Whether the selected card was just selected (see `card_opening`), for the detail pane.
+    pub fn card_opening(&self) -> bool {
+        self.card_opening_drawn.set(self.card_opening);
+        self.card_opening
     }
 
     pub fn open_view(&mut self, id: &str, tx: &mut Tx) {
@@ -1472,6 +1487,7 @@ impl App {
         self.reopening = None; // another card chosen since: a late answer selects nothing
         self.reopen_menu = false;
         if self.selected.as_deref() != Some(key) {
+            self.card_opening = true;
             // The card's menus go with it; the list's filter stays open.
             self.menu = self.menu.take().filter(|m| *m == Menu::Filter);
             // Each issue keeps its own unsent comment; the same one under another key (an alias)
