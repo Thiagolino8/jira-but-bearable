@@ -2,7 +2,7 @@
 //! sweep under a header while what it shows is read again, and small loaders on the parts of a
 //! card still on their way to Jira.
 
-use rune::{El, LoopSpec, Transition, col, el, row, text};
+use rune::{Anim, El, LoopSpec, Spring, Transition, col, el, row, text};
 use rune_kit::Loader;
 
 use crate::state::{CardSync, Sync};
@@ -11,6 +11,23 @@ use crate::theme::Look;
 /// The opacity of what's shown while it's read again (or another query's, till this one's
 /// comes): still there to read and use, plainly not the last word.
 pub const STALE: f32 = 0.55;
+
+/// How what one list shows comes in: the usual fade (`SETTLE`'s 0.3 s).
+const LIST_ENTER: Spring = Spring::new(0.3, 0.0);
+
+/// What list `list` shows in `pane` (its rows or board, their skeleton, its empty state), as one
+/// piece of its own: another list opened takes it away at once, never left fading out under the
+/// new list's title as if it were that list's cards read again. It comes in at once too, as the
+/// pane's body always did: what's in it fades on its own (a skeleton, cards read again).
+pub fn of_list(pane: &str, list: &str, body: El) -> El {
+    col().key(format!("{pane}-of-{list}")).w_full().grow(1.0).min_h(0.0).min_w(0.0).transition_motion(Anim::INSTANT, Anim::INSTANT).child(body)
+}
+
+/// `e` comes in with the usual fade and goes at once: a pane of cards (the list's, the board's)
+/// swapped for another never lingers, faded, beside or under what took its place.
+pub fn leaves_at_once(e: El) -> El {
+    e.transition_motion(LIST_ENTER, Anim::INSTANT)
+}
 
 /// One breath of a skeleton, in seconds.
 const BREATH: f64 = 1.6;

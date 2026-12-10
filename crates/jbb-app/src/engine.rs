@@ -128,6 +128,29 @@ enum Found {
     RetryAt(u64, std::time::Instant),
 }
 
+/// The scope list `list`'s answer `cards` sets, the cache's being `known`: "mine"'s projects
+/// (or, with none assigned and no scope yet, "recent"'s), as one canonical set (see
+/// [`views::scope`]); other lists, and empty answers, leave it alone.
+fn rescope(list: &str, cards: &[Card], known: &[String]) -> Option<Vec<String>> {
+    if cards.is_empty() || !(list == "mine" || (list == "recent" && known.is_empty())) {
+        return None;
+    }
+    Some(views::scope(cards.iter().map(|c| c.project_key.clone())))
+}
+
+/// What the cache has of each list the window opens (the built-in ones, Todos included, and the
+/// favourite filters'), as `Ev::Booted` takes them: opening one shows it at once. A list whose
+/// own query was never answered shows its latest answer to another (rescoped, or its JQL written
+/// another way by an older version), as fetched never (0): the window shows it faded, as another
+/// query's cards, till its own answer comes.
+fn boot_lists(cache: &Store, projects: &[String], filters: &[Filter]) -> Vec<(String, Vec<Card>, i64)> {
+    views::desktop()
+        .map(|v| (v.id.to_owned(), views::jql_for(v, projects)))
+        .chain(filters.iter().map(|f| (crate::state::filter_view(f), f.jql.clone())))
+        .filter_map(|(view, jql)| cache.list_or_latest(&view, &jql).map(|(cards, at, exact)| (view, cards, if exact { at } else { 0 })))
+        .collect()
+}
+
 /// The cards of `visits` the cache has, in their order, each issue once: a visit known by its id shows
 /// that issue's newest copy; one known only by its key, the card under that key.
 fn shown_visits(cache: &Store, visits: &[jbb_core::state_db::Visit]) -> Vec<Card> {
@@ -1891,14 +1914,7 @@ impl Engine {
                 let s = store.as_ref();
                 let projects = s.map(Store::projects).unwrap_or_default();
                 let filters: Vec<Filter> = s.and_then(|s| s.get("filters")).unwrap_or_default();
-                // The favourite filters' lists too: opening one shows its last answer at once, as
-                // the built-in ones.
-                let lists = views::VIEWS
-                    .iter()
-                    .map(|v| (v.id.to_owned(), views::jql_for(v, &projects.1)))
-                    .chain(filters.iter().map(|f| (crate::state::filter_view(f), f.jql.clone())))
-                    .filter_map(|(view, jql)| s?.list(&view, &jql).map(|(c, at)| (view, c, at)))
-                    .collect();
+                let lists = s.map(|s| boot_lists(s, &projects.1, &filters)).unwrap_or_default();
                 self.emit_in(
                     id,
                     Ev::Booted {
@@ -1941,19 +1957,7 @@ impl Engine {
                 // transaction that accepts the answer, so "mine" always wins over "recent".
                 let projects = match (&cards, store.as_mut()) {
                     (Ok(cards), Some(s)) => {
-                        let scope = |known: Vec<String>| {
-                            if cards.is_empty() || !(list == "mine" || (list == "recent" && known.is_empty())) {
-                                return None;
-                            }
-                            let mut keys: Vec<String> = Vec::new();
-                            for c in cards {
-                                if !keys.contains(&c.project_key) {
-                                    keys.push(c.project_key.clone());
-                                }
-                            }
-                            Some(keys)
-                        };
-                        s.put_list(&list, &jql, cards, sent, scope).map(|(_, p)| p).unwrap_or(None)
+                        s.put_list(&list, &jql, cards, sent, |known| rescope(&list, cards, &known)).map(|(_, p)| p).unwrap_or(None)
                     }
                     _ => None,
                 };
@@ -2386,6 +2390,46 @@ mod tests {
         let cards: Vec<Card> = cards.iter().map(|&(key, id, ms)| Card { id: id.into(), updated_ms: ms, ..crate::testing::card(key) }).collect();
         s.put_cards(&cards).expect("stored");
         s
+    }
+
+    #[test]
+    fn the_same_projects_answered_in_any_order_set_the_same_scope() {
+        let cards = |keys: &[&str]| keys.iter().map(|k| Card { project_key: k.split('-').next().unwrap_or_default().into(), ..crate::testing::card(k) }).collect::<Vec<_>>();
+        let a = rescope("mine", &cards(&["VUL-1", "ACC-1", "PROD-1", "ACC-2"]), &[]);
+        let b = rescope("mine", &cards(&["ACC-3", "PROD-2", "VUL-2"]), &[]);
+        assert_eq!(a, Some(vec!["ACC".to_owned(), "PROD".to_owned(), "VUL".to_owned()]));
+        assert_eq!(a, b);
+        assert_eq!(rescope("recent", &cards(&["OPS-1"]), &[]), Some(vec!["OPS".to_owned()]), "no scope yet");
+        assert_eq!(rescope("recent", &cards(&["OPS-1"]), &["ACC".to_owned()]), None, "mine's stands");
+        assert_eq!(rescope("sprint", &cards(&["OPS-1"]), &[]), None);
+        assert_eq!(rescope("mine", &[], &[]), None);
+    }
+
+    #[test]
+    fn launch_shows_every_list_kept_its_own_answer_first() {
+        let mut cache = Store::memory().expect("a store in memory");
+        let projects = vec!["ACC".to_owned(), "VUL".to_owned()];
+        let card = |key: &str| Card { id: key.trim_start_matches("ACC-").into(), ..crate::testing::card(key) };
+        let all_work = views::jql_for(&views::ALL_WORK, &projects);
+        let sprint = views::jql_for(views::find("sprint").unwrap(), &projects);
+        let old_sprint = sprint.replace("\"ACC\", \"VUL\"", "\"VUL\", \"ACC\"");
+        assert_ne!(sprint, old_sprint);
+        cache.put_list(views::ALL_WORK.id, &all_work, &[card("ACC-1")], 10, |_| None).unwrap();
+        // Sprint: only the older version's answer, the projects in another order.
+        cache.put_list("sprint", &old_sprint, &[card("ACC-2")], 10, |_| None).unwrap();
+        // Mine: its own answer, and a later one to another query that mustn't win.
+        cache.put_list("mine", views::MY_WORK.jql, &[card("ACC-3")], 10, |_| None).unwrap();
+        cache.put_list("mine", "outra", &[card("ACC-4")], 20, |_| None).unwrap();
+        let filter = Filter { id: "7".into(), name: "Bugs".into(), jql: "type = Bug".into() };
+        cache.put_list(&crate::state::filter_view(&filter), &filter.jql, &[card("ACC-5")], 10, |_| None).unwrap();
+        let lists = boot_lists(&cache, &projects, std::slice::from_ref(&filter));
+        let got = |id: &str| lists.iter().find(|(v, ..)| v == id).map(|(_, cards, at)| (keys(cards.clone()), *at));
+        let fetched = |id: &str, jql: &str| cache.list(id, jql).unwrap().1;
+        assert_eq!(got(views::ALL_WORK.id), Some((vec!["ACC-1".to_owned()], fetched(views::ALL_WORK.id, &all_work))), "Todos too");
+        assert_eq!(got("sprint"), Some((vec!["ACC-2".to_owned()], 0)), "another query's answer: never fetched for this one");
+        assert_eq!(got("mine"), Some((vec!["ACC-3".to_owned()], fetched("mine", views::MY_WORK.jql))));
+        assert_eq!(got(&crate::state::filter_view(&filter)), Some((vec!["ACC-5".to_owned()], fetched(&crate::state::filter_view(&filter), &filter.jql))));
+        assert_eq!(got("watching"), None, "never answered");
     }
 
     fn visit(id: Option<&str>, key: &str) -> Visit {

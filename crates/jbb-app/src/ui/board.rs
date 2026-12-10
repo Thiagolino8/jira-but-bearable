@@ -59,8 +59,7 @@ pub fn pane(s: &App, l: &Look, cx: &Cx<App>, layer: &mut Vec<El>) -> El {
                 .a11y_hidden(),
         );
     }
-    col()
-        .key("board-pane")
+    pending::leaves_at_once(col().key("board-pane"))
         .grow(1.0)
         .h_full()
         .min_w(0.0)
@@ -68,7 +67,7 @@ pub fn pane(s: &App, l: &Look, cx: &Cx<App>, layer: &mut Vec<El>) -> El {
         .fill(k.c.bg_base)
         .child(header(s, &shown, &lay, l, layer))
         .child(pending::sweep(l, "board-sweep", shown.refreshing(), "Atualizando o quadro"))
-        .child(body)
+        .child(pending::of_list("board-body", &s.current, body))
 }
 
 /// The switch between the list and the board, above both.

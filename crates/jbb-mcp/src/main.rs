@@ -682,13 +682,8 @@ fn project_keys(cx: &mut Ctx) -> Result<Vec<String>, String> {
         return Ok(p);
     }
     let mine = cx.client()?.search(views::VIEWS[0].jql, 50).map_err(|e| e.to_string())?;
-    let mut keys: Vec<String> = Vec::new();
-    for c in &mine {
-        if !keys.contains(&c.project_key) {
-            keys.push(c.project_key.clone());
-        }
-    }
-    Ok(keys) // the app's scope stays the app's: it's versioned by its own list answers
+    // The app's scope stays the app's: it's versioned by its own list answers.
+    Ok(views::scope(mine.iter().map(|c| c.project_key.clone())))
 }
 
 fn list_text(title: &str, cards: &[Card]) -> String {

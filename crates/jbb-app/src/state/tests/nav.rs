@@ -87,12 +87,6 @@ fn digit_zero_opens_no_view() {
 #[test]
 fn my_work_switches_who_is_included_in_the_list_and_board() {
     let mut rt = demo();
-    let pick_scope = |rt: &mut Runtime<App>, segment| {
-        let (x, y) = rt.find(&format!("work-scope/segment{segment}")).expect("work scope control");
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        rt.frame(TICK);
-    };
     let own = "PAG-1209";
     let other = "PAG-1219";
     let unassigned = "PAG-1232";
@@ -139,6 +133,111 @@ fn my_work_switches_who_is_included_in_the_list_and_board() {
     assert!(rt.find("work-scope").is_none());
     typed(&mut rt, "[");
     assert_eq!(rt.state.current, MY_WORK);
+}
+
+/// Picks Meus cards (0) or Todos (1) with a click, as a person does.
+fn pick_scope(rt: &mut Runtime<App>, segment: usize) {
+    let (x, y) = rt.find(&format!("work-scope/segment{segment}")).expect("work scope control");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(TICK);
+}
+
+/// The elements on screen (leaving ones included) whose key is `key`.
+fn mounted(rt: &Runtime<App>, key: &str) -> usize {
+    rt.elements().iter().filter(|e| e.key.as_deref() == Some(key)).count()
+}
+
+#[test]
+fn another_list_opened_takes_the_last_one_s_cards_away_at_once() {
+    let mut rt = demo();
+    let own = "PAG-1209"; // in Meus cards, not (yet) in Todos
+    let row = format!("row-{own}");
+    assert_eq!(mounted(&rt, &row), 1);
+    // Todos never read: its skeleton, not Meus cards' rows faded under its title.
+    pick_scope(&mut rt, 1);
+    assert_eq!(rt.state.current, ALL_WORK);
+    assert!(rt.state.shown().skeleton());
+    assert_eq!(mounted(&rt, &row), 0, "gone in the frame it was left");
+    // Back: Todos' skeleton goes at once too.
+    pick_scope(&mut rt, 0);
+    assert!(rt.elements().iter().all(|e| !e.key.as_deref().is_some_and(|k| k.starts_with("sk-row-"))), "no skeleton left over Meus cards");
+    assert_eq!(mounted(&rt, &row), 1);
+
+    // On the board too, and by the sidebar's digits.
+    no_boards(&mut rt);
+    typed(&mut rt, "v");
+    let card = format!("bcard-{own}");
+    advance(&mut rt, 1.0);
+    assert_eq!(mounted(&rt, &card), 1);
+    pick_scope(&mut rt, 1);
+    assert_eq!(mounted(&rt, &card), 0, "gone in the frame it was left");
+    pick_scope(&mut rt, 0);
+    advance(&mut rt, 1.0);
+    assert_eq!(mounted(&rt, &card), 1);
+    let digit = rt.state.views.iter().position(|v| v.id == "watching").unwrap() + 1;
+    typed(&mut rt, &digit.to_string());
+    assert_eq!(rt.state.current, "watching");
+    assert_eq!(mounted(&rt, &card), 0);
+}
+
+#[test]
+fn a_rescope_reads_todos_again_once_opened_not_when_only_kept_from_the_cache() {
+    let mut rt = demo();
+    let rescoped = |rt: &mut Runtime<App>, rev: i64| {
+        let mine = &rt.state.lists[MY_WORK];
+        let projects = if rev % 2 == 1 { vec!["OPS".into(), "PAG".into()] } else { vec!["PAG".into()] };
+        let reply = Ev::List { id: MY_WORK.into(), jql: mine.jql.clone(), req: mine.req, cards: Ok(mine.cards.clone()), projects: Some((rev, projects)) };
+        deliver(rt, reply);
+    };
+    // Kept from the cache at launch, never asked for: read when opened, not now.
+    let todos = rt.state.lists["sprint"].cards.clone();
+    deliver(&mut rt, Ev::Booted { me: None, lists: vec![(ALL_WORK.to_owned(), todos.clone(), crate::testing::NOW)], filters: Vec::new(), projects: (0, vec!["PAG".into()]), capture_project: None, boards: Default::default() });
+    assert_eq!(rt.state.current, MY_WORK);
+    assert_eq!(rt.state.lists[ALL_WORK].req, 0);
+    rescoped(&mut rt, 1);
+    assert_eq!(rt.state.lists[ALL_WORK].req, 0, "not read in the background");
+    // Opened and left: read again in the background, ready when back.
+    pick_scope(&mut rt, 1);
+    let req = rt.state.lists[ALL_WORK].req;
+    assert!(req > 0);
+    list_answer(&mut rt, ALL_WORK, req, todos);
+    pick_scope(&mut rt, 0);
+    rescoped(&mut rt, 2);
+    assert!(rt.state.lists[ALL_WORK].req > req, "read again with the new scope");
+}
+
+#[test]
+fn a_list_kept_for_another_query_opens_faded_not_as_a_skeleton() {
+    let mut rt = demo();
+    let mine = rt.state.lists[MY_WORK].cards.clone();
+    let todos: Vec<_> = rt.state.lists["sprint"].cards.clone();
+    let boot = |rt: &mut Runtime<App>, at: Option<i64>| {
+        rt.state.lists.clear();
+        rt.state.known.clear();
+        let mut lists = vec![(MY_WORK.to_owned(), mine.clone(), crate::testing::NOW)];
+        lists.extend(at.map(|at| (ALL_WORK.to_owned(), todos.clone(), at)));
+        deliver(rt, Ev::Booted { me: None, lists, filters: Vec::new(), projects: (0, vec!["PAG".into()]), capture_project: None, boards: Default::default() });
+        pick_scope(rt, 0);
+        pick_scope(rt, 1);
+        assert_eq!(rt.state.current, ALL_WORK);
+        rt.state.shown().cards
+    };
+    use crate::state::ShownCards as Cards;
+    // Its own answer kept: shown as read, read again.
+    assert!(matches!(boot(&mut rt, Some(crate::testing::NOW)), Cards::Read { reading: true, failed: false, .. }));
+    assert!(rt.state.shown().refreshing());
+    // Only another query's answer (rescoped, or kept by an older version): faded till Jira's.
+    assert_eq!(boot(&mut rt, Some(0)), Cards::Previous);
+    assert!(rt.state.shown().refreshing() && !rt.state.shown().skeleton());
+    assert_eq!(rt.state.cards(), todos);
+    let req = rt.state.list().unwrap().req;
+    let answer: Vec<_> = todos.iter().take(2).cloned().collect();
+    list_answer(&mut rt, ALL_WORK, req, answer.clone());
+    assert_eq!(rt.state.cards(), answer, "its own answer takes the place");
+    assert!(!rt.state.shown().refreshing());
+    // Nothing kept: the skeleton.
+    assert_eq!(boot(&mut rt, None), Cards::Waiting { reading: true });
 }
 
 #[test]
