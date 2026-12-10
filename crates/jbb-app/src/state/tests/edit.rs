@@ -658,3 +658,39 @@ fn a_refused_title_back_within_reach_goes_only_when_saved_again() {
     assert_eq!(set_fields_sent(&rt), 1, "a press outside doesn't send it again");
     assert!(rt.state.editor(TOP, TITLE).is_some());
 }
+
+#[test]
+fn the_assignee_picker_asks_for_people_as_it_opens() {
+    let mut rt = demo();
+    advance(&mut rt, 1.0);
+    typed(&mut rt, "a"); // the assignee picker, nothing typed in it yet
+    assert_eq!(rt.state.editing.as_ref().map(|e| e.field.id.as_str()), Some(ASSIGNEE));
+    assert!(people_asked(&rt).is_some(), "nothing typed to rest on: everyone assignable asked for at once");
+}
+
+#[test]
+fn a_name_typed_in_the_person_picker_never_reads_nothing_found_before_jira_answers() {
+    let mut rt = demo();
+    advance(&mut rt, 1.0);
+    typed(&mut rt, "a");
+    advance(&mut rt, 0.3);
+    let (seq, _) = people_asked(&rt).expect("everyone assignable asked for");
+    let bia = User { account_id: "b-1".into(), name: "Bia Souza".into() };
+    deliver(&mut rt, Ev::People { seq, result: Ok(vec![bia]) });
+    advance(&mut rt, 1.0);
+    // A name nobody found so far has: while it rests, then while Jira is asked for it.
+    let said = |rt: &Runtime<App>| rt.elements().iter().filter(|e| e.path.contains("edit-choices") && !e.exiting).filter_map(|e| e.text.clone()).collect::<Vec<_>>();
+    typed(&mut rt, "zeca");
+    for asked in [false, true] {
+        if asked {
+            advance(&mut rt, 0.3);
+            assert_eq!(people_asked(&rt).map(|(_, q)| q).as_deref(), Some("zeca"));
+        }
+        let texts = said(&rt);
+        assert!(!texts.iter().any(|t| t == "Nada encontrado.") && texts.iter().any(|t| t == "Buscando pessoas…"), "asked: {asked}, {texts:?}");
+    }
+    // Jira found nobody: now it says so.
+    let (seq, _) = people_asked(&rt).expect("asked for zeca");
+    deliver(&mut rt, Ev::People { seq, result: Ok(Vec::new()) });
+    assert!(said(&rt).iter().any(|t| t == "Nada encontrado."));
+}

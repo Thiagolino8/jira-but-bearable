@@ -188,6 +188,13 @@ impl Editing {
         matches!(self.field.input, Input::User | Input::Users)
     }
 
+    /// Jira is asked (or about to be) for the people what's typed names: till it answers, those
+    /// found for another name aren't the answer, and "Nada encontrado." isn't either.
+    pub fn people_searching(&self) -> bool {
+        let typed = self.text.text.trim();
+        self.searches() && (!typed.is_empty() || self.field.id == ASSIGNEE) && self.people_for.as_deref() != Some(typed)
+    }
+
     /// Its picker turns each choice on or off, and saves them all at once.
     pub fn many(&self) -> bool {
         matches!(self.field.input, Input::Multi(_) | Input::Users)
@@ -406,7 +413,8 @@ impl App {
         };
         self.menu = None;
         self.editing = Some(editing);
-        self.edit_typed(tx);
+        // Nothing typed to rest on yet: whom a person field offers is asked for at once.
+        tx.wake_at(tx.clock());
     }
 
     /// Closes the editor open, dropping what it holds.

@@ -156,8 +156,7 @@ fn picker(s: &App, e: &Editing, l: &Look) -> El {
                 .child(text(c.label.clone()).font(k.ty.small).color(k.c.text_base).truncate().shrink().min_w(0.0)),
         );
     }
-    let searching = e.searches() && e.people.is_none() && (!e.text.text.trim().is_empty() || e.field.id == crate::state::ASSIGNEE);
-    if searching {
+    if e.people_searching() {
         rows = rows.child(row().key("edit-searching").h(28.0).px(8.0).gap(8.0).center_y().child(Loader::new().size(13.0).build(k).a11y_hidden()).child(text("Buscando pessoas…").font(k.ty.small).color(k.c.text_muted)));
     } else if let Some(Err(why)) = &e.people {
         rows = rows.child(text(format!("Não deu para buscar pessoas: {why}")).key("edit-people-failed").font(k.ty.small).color(k.c.danger.fg).wrap());
