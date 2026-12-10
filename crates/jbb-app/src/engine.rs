@@ -531,8 +531,8 @@ struct Queues {
     marks_lost: usize,
     /// The latest board discovery asked for, run by one worker at a time.
     columns: Option<Job>,
-    /// Projects' boards (one reading per project) and boards' cards asked for by the board view,
-    /// run in the same slot after the open card's discovery.
+    /// Projects' boards (one reading per project) asked for by the board view, run in the same
+    /// slot after the open card's discovery.
     projects: VecDeque<Job>,
     discovering: bool,
     /// The latest inbox reading asked for, and whether one is running.
@@ -563,6 +563,11 @@ struct Queues {
 
 /// A project's boards and when they were read.
 type Boards = (std::time::Instant, Vec<Board>);
+
+/// Whether `cmd` runs in the board discovery slot (see `Queues::discovering`): one at a time.
+fn discovers(cmd: &Cmd) -> bool {
+    matches!(cmd, Cmd::Columns { .. } | Cmd::ProjectBoards { .. })
+}
 
 /// Frees the board discovery slot when dropped (see `Queues::discovering`).
 struct Discovery<'a>(&'a Engine);
@@ -810,8 +815,8 @@ impl Engine {
                 q.projects.retain(|j| !matches!(&j.cmd, Cmd::ProjectBoards { project } if *project == p));
                 q.projects.push_back(job);
             }
-            Cmd::BoardMembers { .. } => q.projects.push_back(job),
-            Cmd::BoardCatalog | Cmd::BoardConfig { .. } => q.now.push_back(job),
+            // What the board shown waits on, faded: never behind another project's discovery.
+            Cmd::BoardMembers { .. } | Cmd::BoardCatalog | Cmd::BoardConfig { .. } => q.now.push_back(job),
             Cmd::Inbox { .. } => q.gather = Some(job),
             // The window waits only on the latest: the one it replaces is never answered.
             Cmd::PullRequest { .. } => q.pull_request = Some(job),
@@ -1534,7 +1539,7 @@ impl Engine {
                         return q.later.pop_front();
                     }
                     let job = q.columns.take().or_else(|| q.projects.pop_front()).or_else(|| q.later.pop_front());
-                    q.discovering = job.as_ref().is_some_and(|j| matches!(j.cmd, Cmd::Columns { .. } | Cmd::ProjectBoards { .. } | Cmd::BoardMembers { .. }));
+                    q.discovering = job.as_ref().is_some_and(|j| discovers(&j.cmd));
                     job
                 }),
             };
@@ -1619,7 +1624,7 @@ impl Engine {
                 }
             };
             // A discovery frees its slot however it ends (run, or dropped with its session).
-            let _slot = matches!(cmd, Cmd::Columns { .. } | Cmd::ProjectBoards { .. } | Cmd::BoardMembers { .. }).then(|| Discovery(&self));
+            let _slot = discovers(&cmd).then(|| Discovery(&self));
             let _gathering = matches!(cmd, Cmd::Inbox { .. }).then(|| Gathering(&self));
             let _searching = matches!(cmd, Cmd::Development { .. }).then(|| ReadingDevelopment(&self));
             let _reading_pr = matches!(cmd, Cmd::PullRequest { .. }).then(|| ReadingPr(&self));
@@ -2589,6 +2594,23 @@ mod tests {
         e.send(list("mine", 3));
         let reqs: Vec<(String, u64)> = lock(&e.queues).now.iter().filter_map(|j| if let Cmd::List { id, req, .. } = &j.cmd { Some((id.clone(), *req)) } else { None }).collect();
         assert_eq!(reqs, [("sprint".to_owned(), 2), ("mine".to_owned(), 3)]);
+    }
+
+    /// The recording: another project's boards read in the discovery slot, the board shown asks
+    /// its filter about the list's cards. The ask doesn't wait for that reading, nor frees the
+    /// slot it doesn't hold when done.
+    #[test]
+    fn the_board_shown_asks_its_filter_without_waiting_for_another_project_s_boards() {
+        let e = Engine::idle();
+        e.send(Cmd::ProjectBoards { project: "OUT".into() });
+        assert!(matches!(e.next(Role::Any).map(|j| j.cmd), Ok(Cmd::ProjectBoards { .. })));
+        assert!(lock(&e.queues).discovering, "the slot taken");
+        e.send(Cmd::BoardMembers { board: 7, predicate: "filter = 10".into(), ids: vec![("1".into(), 1)], seq: 1 });
+        assert!(lock(&e.queues).now.iter().any(|j| matches!(j.cmd, Cmd::BoardMembers { .. })), "in the line of what's asked for now");
+        assert!(matches!(e.next(Role::Now).map(|j| j.cmd), Ok(Cmd::BoardMembers { .. })), "taken at once, beside the reading");
+        assert!(!discovers(&Cmd::BoardMembers { board: 7, predicate: String::new(), ids: Vec::new(), seq: 1 }), "its end frees no slot");
+        assert!(discovers(&Cmd::ProjectBoards { project: "OUT".into() }));
+        assert!(lock(&e.queues).discovering, "still the other project's");
     }
 
     #[test]

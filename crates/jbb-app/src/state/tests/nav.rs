@@ -627,3 +627,45 @@ fn the_development_summary_read_again_shows_faded_till_it_comes() {
     assert!(rt.state.development_reading(&issue));
     assert_eq!(drawn(&rt, "detail-development"), Some(1.0));
 }
+
+/// The open card's header says "atualizando" as long as a part of it shows faded, read again:
+/// its development summary, its pull requests. Never one gone and the other still on.
+#[test]
+fn the_card_s_header_waits_as_long_as_a_part_of_it_shows_faded() {
+    use jbb_core::jira::DevelopmentSummary;
+
+    let mut rt = runtime_with_size(scene_demo, (1320.0, 1440.0));
+    let issue = "10042".to_owned();
+    let mut d = detail(&rt, TOP);
+    d.card.id.clone_from(&issue);
+    deliver(&mut rt, from_jira(d));
+    let summary = || Ev::DevelopmentSummary { issue: issue.clone(), summary: Ok(DevelopmentSummary { commits: 8, ..Default::default() }) };
+    let found = || Ev::Development { issue: issue.clone(), found: Ok(Some(jbb_core::github::Found::default())) };
+    deliver(&mut rt, summary());
+    deliver(&mut rt, found());
+    advance(&mut rt, 1.0);
+    rt.state.engine.send(crate::engine::Cmd::KeepDevelopment { issue: None });
+    assert!(matches!(&rt.state.engine.drain()[..], [Ev::DevelopmentSkipped { .. }]));
+    let note = |rt: &Runtime<App>| drawn(rt, "detail-rereading").is_some();
+    assert!(!note(&rt), "nothing read again");
+    assert_eq!(drawn(&rt, "detail-prs"), Some(1.0));
+
+    // Asked again: both faded, the header saying so.
+    advance(&mut rt, 300.0);
+    advance(&mut rt, 1.0);
+    assert!(!rt.state.rereading(TOP), "the card itself not read again: the note is the sections'");
+    assert_eq!(drawn(&rt, "detail-development"), Some(crate::ui::pending::STALE));
+    assert_eq!(drawn(&rt, "detail-prs"), Some(crate::ui::pending::STALE));
+    assert!(note(&rt));
+    // Jira's summary comes: the pull requests still faded, still said.
+    deliver(&mut rt, summary());
+    advance(&mut rt, 1.0);
+    assert_eq!(drawn(&rt, "detail-development"), Some(1.0));
+    assert_eq!(drawn(&rt, "detail-prs"), Some(crate::ui::pending::STALE));
+    assert!(note(&rt), "a part still faded");
+    // GitHub's answer: nothing faded, nothing said.
+    deliver(&mut rt, found());
+    advance(&mut rt, 1.0);
+    assert_eq!(drawn(&rt, "detail-prs"), Some(1.0));
+    assert!(!note(&rt));
+}

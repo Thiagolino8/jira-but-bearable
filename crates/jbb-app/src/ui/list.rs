@@ -102,7 +102,7 @@ pub fn pane(s: &App, l: &Rc<Look>, layer: &mut Vec<El>) -> El {
                 col()
                     .key("list-rows")
                     .w_full()
-                    .opacity(if shown.refreshing() { pending::STALE } else { 1.0 })
+                    .opacity(if shown.faded() { pending::STALE } else { 1.0 })
                     .transition(Transition::opacity())
                     .pb(24.0)
                     .growth(GrowthSpec::default())

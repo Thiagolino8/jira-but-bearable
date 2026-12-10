@@ -198,13 +198,15 @@ fn sidebar(s: &App, l: &Look) -> El {
     let k = &l.k;
     let reveal = show_shortcuts(s);
     let shown = |id: &str| (s.current_section() == id).then_some(s.current.as_str());
+    // The open list's row waits as its pane says it does ("carregando", "atualizando").
+    let open_waiting = matches!(s.shown().note(), crate::state::Note::Loading | crate::state::Note::Refreshing);
     let entry = |index: usize, id: &str, icon: &'static rune::Icon, title: &str, count: Option<usize>| {
         let id_owned = id.to_owned();
         let mut r = SidebarRow::new(title.to_owned()).icon(icon).height(30.0).selected(shown(id).is_some()).on_select(move |s: &mut App, tx| s.open_view(&id_owned, tx));
         if let Some(n) = count.filter(|n| *n > 0) {
             r = r.detail(n.to_string());
         }
-        let loading = s.lists.get(shown(id).unwrap_or(id)).is_some_and(|x| x.loading);
+        let loading = s.lists.get(shown(id).unwrap_or(id)).is_some_and(|x| x.loading) || (shown(id).is_some() && open_waiting);
         let shortcut = reveal && index < 9;
         if loading || shortcut {
             let trailing = row().gap(6.0).center_y()

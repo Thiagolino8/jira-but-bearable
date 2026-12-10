@@ -38,7 +38,7 @@ pub fn pane(s: &App, l: &Look, cx: &Cx<App>, layer: &mut Vec<El>) -> El {
     } else if lay.cols.is_empty() || shown.failed() || (s.cards().is_empty() && lay.board.is_none()) {
         empty(s, l)
     } else {
-        board(s, &shown, &lay, l).opacity(if shown.refreshing() { pending::STALE } else { 1.0 }).transition(Transition::opacity())
+        board(s, &shown, &lay, l).opacity(if shown.faded() { pending::STALE } else { 1.0 }).transition(Transition::opacity())
     };
     // The card carried, over everything (the columns' viewports would clip it in place), held
     // where the pointer took it, whatever scrolls under it.
@@ -537,7 +537,7 @@ fn cell(s: &App, shown: &Shown, lay: &Layout, c: &Col, cards: &[usize], l: &Look
     });
     let all = s.cards();
     // Cards placed by a guess, the filter asked, fade, unless the whole board already does.
-    let faded = shown.refreshing();
+    let faded = shown.faded();
     let items = cards.iter().filter_map(|&i| Some((all.get(i)?, !faded && lay.unsure.contains(&i)))).map(|(card, unsure)| card_el(s, card, &c.id, unsure, l));
     let empty = (cards.is_empty() && drop.is_none()).then(|| row().w_full().h(36.0).center().child(text("—").font(k.ty.small).color(k.c.text_faint)));
     col().w_full().px(8.0).pb(8.0).pt(2.0).gap(8.0).children(drop).children(items).children(empty)

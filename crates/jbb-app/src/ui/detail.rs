@@ -188,8 +188,9 @@ fn head(s: &App, c: &Card, d: Option<&Detail>, l: &Look, layer: &mut Vec<El>) ->
             .child(icon(&theme::TERMINAL, 13.0).color(k.c.icon_faint))
             .child(text("Abrir no T3 Code").font(k.ty.small_medium).color(k.c.text_base))
     });
-    // Shown from what's here while Jira is read again for what's changed since.
-    let rereading = (d.is_some() && s.rereading(&c.key)).then(|| pending::note(l, "detail-rereading", "atualizando"));
+    // Shown from what's here while Jira (or GitHub) is read again for what's changed since: said
+    // as long as any of it shows faded.
+    let rereading = (d.is_some() && s.detail_refreshing(c)).then(|| pending::note(l, "detail-rereading", "atualizando"));
     let target = Target::Card { key: c.key.clone(), id: c.id.clone() };
     crumbs = crumbs
         .key("crumbs")
@@ -888,7 +889,7 @@ fn development(s: &App, c: &Card, l: &Look) -> Option<El> {
             })
     });
     // The last summary, while it's read again: faded, like the pull requests below.
-    let stale = p.jira_reading && matches!(p.jira, Some(Ok(_)));
+    let stale = s.development_summary_stale(c);
     let body = body.key("detail-development").opacity(if stale { pending::STALE } else { 1.0 }).transition(Transition::opacity());
     Some(col().w_full().child(section(l, "sec-development", "Desenvolvimento", None)).child(body).children(browser))
 }
@@ -1025,7 +1026,7 @@ fn prs(s: &App, c: &Card, l: &Look) -> Option<El> {
         }
     };
     // The last answer, while they're looked up again: faded.
-    let stale = count.is_some() && s.development_reading(lookup);
+    let stale = s.pull_requests_stale(c);
     Some(col().w_full().child(section(l, "sec-prs", "Pull requests do GitHub", count)).child(body.key("detail-prs").opacity(if stale { pending::STALE } else { 1.0 }).transition(Transition::opacity())))
 }
 
