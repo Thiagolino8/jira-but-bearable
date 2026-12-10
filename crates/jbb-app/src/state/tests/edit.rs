@@ -746,3 +746,27 @@ fn escape_on_another_card_is_for_that_card_not_the_editor_left_open() {
     assert!(!rt.state.bulk_on(), "Escape unmarks the cards shown");
     assert!(rt.state.editing.is_some(), "the title left half typed on another card kept");
 }
+
+#[test]
+fn fields_read_again_after_failing_say_they_are_read() {
+    let mut rt = demo();
+    let mut d = detail(&rt, TOP);
+    d.card.id = "10001".into();
+    deliver(&mut rt, from_jira(d));
+    reselect(&mut rt, TOP);
+    advance(&mut rt, 1.0);
+    let mut req = None;
+    rt.state.engine.waits(|c| {
+        if let Cmd::Editables { key, req: r, .. } = c && key == TOP {
+            req = req.max(Some(*r));
+        }
+        false
+    });
+    deliver(&mut rt, Ev::Editables { key: TOP.into(), req: req.unwrap(), result: Err("sem rede".into()), points: None, missed: false });
+    advance(&mut rt, 1.0);
+    assert_eq!(drawn(&rt, "fields-failed"), Some(1.0));
+    typed(&mut rt, "r");
+    advance(&mut rt, 0.5);
+    assert!(rt.state.editables_of(TOP).is_some_and(|e| e.reading()));
+    assert!(drawn(&rt, "fields-reading").is_some() || drawn(&rt, "fields-rereading").is_some(), "no sign of the new read (fields-failed {:?})", drawn(&rt, "fields-failed"));
+}

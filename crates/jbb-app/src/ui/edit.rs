@@ -243,8 +243,9 @@ pub fn fields(s: &App, c: &Card, l: &Look, layer: &mut Vec<El>) -> Option<El> {
     // read again under a new key) keeps a row, for what was written.
     let orphan = s.editing.as_ref().filter(|e| e.place == Place::Fields && s.editor(&c.key, &e.field.id).is_some() && !list.iter().any(|x| x.field.id == e.field.id));
     let orphan = orphan.map(|e| field_row(s, c, &Editable { field: e.field.clone(), value: e.then.clone(), lossy: None }, l, layer));
+    // Read again after failing: the new reading, not the old failure, is what's said.
     let status = match read.and_then(|r| r.list.as_ref()) {
-        None if read.is_some_and(|r| r.reading()) => Some(row().key("fields-reading").gap(8.0).center_y().child(Loader::new().size(13.0).build(k).a11y_hidden()).child(note("fields-reading-text", "Lendo os campos…".into(), k.c.text_muted))),
+        None | Some(Err(_)) if read.is_some_and(|r| r.reading()) => Some(row().key("fields-reading").gap(8.0).center_y().child(Loader::new().size(13.0).build(k).a11y_hidden()).child(note("fields-reading-text", "Lendo os campos…".into(), k.c.text_muted))),
         None => None,
         Some(Err(e)) => Some(note("fields-failed", format!("Não deu para ler os campos: {e}"), k.c.text_faint)),
         Some(Ok(_)) => None,
