@@ -694,15 +694,8 @@ impl App {
         if self.board_columns_pending() {
             return Layout { lanes: vec![kanban::Lane { id: "all".into(), title: String::new(), who: None, cells: Vec::new() }], ..Layout::default() };
         }
-        let mut moving: HashMap<String, String> = self.moving.iter().map(|(k, m)| (k.clone(), m.col.id.clone())).collect();
+        let moving = self.moving_cols();
         let cards = self.cards();
-        for form in self.fields_form.iter().chain(&self.fields_waiting) {
-            if let Some(walk) = &form.walk
-                && cards.iter().any(|c| form.previews(c))
-            {
-                moving.entry(form.key.clone()).or_insert_with(|| kanban::board_col_id(walk.board.id, &walk.column));
-            }
-        }
         let project = self.main_project();
         let membership_project = self.membership_project(project.clone());
         let board = self.list_board();
@@ -718,17 +711,50 @@ impl App {
             moving: &moving,
         };
         let mut lay = kanban::layout(cards, &self.filtered_card_indices, &input, |c| self.display_status(c));
-        // Placed by a guess (no answer of this session for the card as it is), asked: may change
-        // column. One re-checked with an answer of this session stays where it is, unremarked.
-        if lay.board.is_some()
-            && let Some(p) = predicate
-            && let Some(asks) = self.members_asked.get(&p)
-        {
-            let live = self.members_live.get(&p);
-            let answered = |c: &Card| live.is_some_and(|l| l.contains(&c.id)) && self.board_members.get(&p).and_then(|m| m.get(&c.id)).is_some_and(|(_, at)| *at == c.updated_ms);
-            lay.unsure = (0..cards.len()).filter(|&i| asks.get(&cards[i].id).is_some_and(|a| a.reading) && !moving.contains_key(&cards[i].key) && !answered(&cards[i])).collect();
-        }
+        lay.unsure = self.guessed(&moving);
         lay
+    }
+
+    /// Where each card on its way to a column goes (by key, the column's id): a move, or a form
+    /// walking it there.
+    fn moving_cols(&self) -> HashMap<String, String> {
+        let mut moving: HashMap<String, String> = self.moving.iter().map(|(k, m)| (k.clone(), m.col.id.clone())).collect();
+        let cards = self.cards();
+        for form in self.fields_form.iter().chain(&self.fields_waiting) {
+            if let Some(walk) = &form.walk
+                && cards.iter().any(|c| form.previews(c))
+            {
+                moving.entry(form.key.clone()).or_insert_with(|| kanban::board_col_id(walk.board.id, &walk.column));
+            }
+        }
+        moving
+    }
+
+    /// The open list's cards (by index) the board shown places by a guess (no answer of this
+    /// session for the card as it is) while its filter is asked about them: they may change
+    /// column. One re-checked with an answer of this session stays where it is, unremarked; one
+    /// `moving` goes where it's carried.
+    fn guessed(&self, moving: &HashMap<String, String>) -> HashSet<usize> {
+        if self.board_columns_pending() || self.view_prefs().columns != Columns::Board {
+            return HashSet::new();
+        }
+        let Some(p) = self.list_board().and_then(Board::predicate) else { return HashSet::new() };
+        let Some(asks) = self.members_asked.get(&p) else { return HashSet::new() };
+        let live = self.members_live.get(&p);
+        let answered = |c: &Card| live.is_some_and(|l| l.contains(&c.id)) && self.board_members.get(&p).and_then(|m| m.get(&c.id)).is_some_and(|(_, at)| *at == c.updated_ms);
+        let cards = self.cards();
+        (0..cards.len()).filter(|&i| asks.get(&cards[i].id).is_some_and(|a| a.reading) && !moving.contains_key(&cards[i].key) && !answered(&cards[i])).collect()
+    }
+
+    /// Whether a card the board draws is placed by a guess, faded, while its filter is asked
+    /// about it (see [`App::board_layout`]'s `unsure`). One it doesn't draw (left out by the quick
+    /// filters, done long ago, in a folded column) fades nothing.
+    pub(super) fn placing(&self) -> bool {
+        if self.guessed(&self.moving_cols()).is_empty() {
+            return false;
+        }
+        let lay = self.board_layout();
+        lay.cols.iter().enumerate().any(|(c, col)| !self.folded(col) && lay.column(c).iter().any(|i| lay.unsure.contains(i)))
     }
 
     pub fn folded(&self, c: &Col) -> bool {
