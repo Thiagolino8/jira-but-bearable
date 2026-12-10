@@ -731,3 +731,18 @@ fn a_person_field_with_no_name_typed_asks_for_one_not_searching() {
     let texts: Vec<String> = rt.elements().iter().filter(|e| e.path.contains("edit-choices") && !e.exiting).filter_map(|e| e.text.clone()).collect();
     assert!(!texts.is_empty() && !texts.iter().any(|t| t == "Buscando pessoas…"), "{texts:?}");
 }
+
+#[test]
+fn escape_on_another_card_is_for_that_card_not_the_editor_left_open() {
+    let mut rt = demo();
+    press(&mut rt, Key::Function(2), Mods::default());
+    rt.state.editing.as_mut().unwrap().text = rune::TextEdit::new("Título importante pela metade");
+    let other = rt.state.visible_keys()[1].clone();
+    reselect(&mut rt, &other);
+    rt.frame(TICK);
+    typed(&mut rt, "x");
+    assert!(rt.state.bulk_on());
+    press(&mut rt, Key::Escape, Mods::default());
+    assert!(!rt.state.bulk_on(), "Escape unmarks the cards shown");
+    assert!(rt.state.editing.is_some(), "the title left half typed on another card kept");
+}

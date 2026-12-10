@@ -370,8 +370,9 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
         // An editor whose field lost the focus closes too (long text that changed asks first).
-        // Held, it doesn't count again: dropping takes two presses.
-        if s.editing.as_ref().is_some_and(|e| !e.sent) {
+        // Held, it doesn't count again: dropping takes two presses. One out of sight (another
+        // card's, or in the board's panel closed) is left as typed.
+        if s.editor_shown() {
             if !tx.key_repeat() {
                 s.escape_edit(tx);
             }

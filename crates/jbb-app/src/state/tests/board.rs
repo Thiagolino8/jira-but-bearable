@@ -1432,3 +1432,21 @@ fn a_card_let_go_off_the_columns_stays() {
     rt.frame(0.35);
     assert!(rt.state.dragging.is_none() && rt.state.moving.is_empty());
 }
+
+#[test]
+fn closing_the_board_pane_with_an_edit_open_keeps_the_draft_from_escape() {
+    let mut rt = board();
+    press(&mut rt, Key::Enter, Mods::default());
+    advance(&mut rt, 1.0);
+    press(&mut rt, Key::Function(2), Mods::default());
+    rt.state.editing.as_mut().unwrap().text = rune::TextEdit::new("Título editado");
+    rt.frame(TICK);
+    let (x, y) = rt.find("board-detail-close").expect("close button");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(TICK);
+    assert!(!rt.state.board_detail);
+    // Kept as when another card is picked: Escape is for the board now, not for a draft unseen.
+    press(&mut rt, Key::Escape, Mods::default());
+    assert!(rt.state.editing.as_ref().is_some_and(|e| e.text.text.as_str() == "Título editado"), "the draft unseen dropped");
+}
