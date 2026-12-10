@@ -1111,17 +1111,17 @@ impl App {
         self.detail_asked.contains_key(key)
     }
 
-    /// Whether the open card's development summary shows Jira's last one, faded, while it's read
-    /// again.
+    /// Whether the open card's development summary shows Jira's last answer (a summary, or why
+    /// there's none), faded, while it's read again.
     pub fn development_summary_stale(&self, c: &Card) -> bool {
-        self.development.get(Development::lookup_key(c)).is_some_and(|p| p.jira_reading && matches!(p.jira, Some(Ok(_))))
+        self.development.get(Development::lookup_key(c)).is_some_and(|p| p.jira_reading && p.jira.is_some())
     }
 
-    /// Whether the open card's pull requests show GitHub's last answer, faded, while they're
-    /// looked up again.
+    /// Whether the open card's pull requests show GitHub's last answer (or why there's none),
+    /// faded, while they're looked up again.
     pub fn pull_requests_stale(&self, c: &Card) -> bool {
         let lookup = Development::lookup_key(c);
-        self.development.get(lookup).is_some_and(|p| matches!(p.github, Some(Ok(_)))) && self.development_reading(lookup)
+        self.development.get(lookup).is_some_and(|p| p.github.is_some()) && self.development_reading(lookup)
     }
 
     /// Whether something the open card's reading shows of `c` is read again, faded: the card

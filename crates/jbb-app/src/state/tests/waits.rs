@@ -791,3 +791,25 @@ fn a_time_shown_woken_for_a_little_early_is_woken_for_again() {
     left_alone(&mut rt, 0.1);
     assert_ne!(text_of(&rt, "list-status").as_deref(), Some("atualizado agora"));
 }
+
+#[test]
+fn development_and_prs_read_again_after_failing_say_they_are_read() {
+    let mut rt = runtime_with_size(crate::shell::scene_demo, (1320.0, 1440.0));
+    let issue = "10042".to_owned();
+    let mut d = detail(&rt, TOP);
+    d.card.id.clone_from(&issue);
+    deliver(&mut rt, from_jira(d));
+    deliver(&mut rt, Ev::DevelopmentSummary { issue: issue.clone(), summary: Err("erro jira".into()) });
+    deliver(&mut rt, Ev::Development { issue: issue.clone(), found: Err("sem gh".into()) });
+    rt.state.engine.send(crate::engine::Cmd::KeepDevelopment { issue: None });
+    let _ = rt.state.engine.drain();
+    advance(&mut rt, 1.0);
+    advance(&mut rt, 300.0);
+    assert!(rt.state.development[&issue].jira_reading);
+    assert!(rt.state.development_reading(&issue));
+    advance(&mut rt, 1.0);
+    let dev = drawn(&rt, "detail-development");
+    let prs = drawn(&rt, "detail-prs");
+    assert!(drawn(&rt, "development-skeleton").is_some() || dev.is_some_and(|o| o < 0.9), "development at {dev:?}");
+    assert!(prs.is_some_and(|o| o < 0.9), "prs at {prs:?}");
+}

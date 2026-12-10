@@ -907,7 +907,8 @@ fn development(s: &App, c: &Card, l: &Look) -> Option<El> {
                 let _ = tx.open_url(&url);
             })
     });
-    // The last summary, while it's read again: faded, like the pull requests below.
+    // The last answer (a summary, or why there's none), while it's read again: faded, like the
+    // pull requests below.
     let stale = s.development_summary_stale(c);
     let body = body.key("detail-development").opacity(if stale { pending::STALE } else { 1.0 }).transition(Transition::opacity());
     Some(col().w_full().child(section(l, "sec-development", "Desenvolvimento", None)).child(body).children(browser))
@@ -1044,7 +1045,7 @@ fn prs(s: &App, c: &Card, l: &Look) -> Option<El> {
             Some(f.linked.len())
         }
     };
-    // The last answer, while they're looked up again: faded.
+    // The last answer (or why there's none), while they're looked up again: faded.
     let stale = s.pull_requests_stale(c);
     Some(col().w_full().child(section(l, "sec-prs", "Pull requests do GitHub", count)).child(body.key("detail-prs").opacity(if stale { pending::STALE } else { 1.0 }).transition(Transition::opacity())))
 }
