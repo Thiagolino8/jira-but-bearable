@@ -3183,14 +3183,20 @@ impl App {
                     if p != self.projects {
                         self.projects = p;
                         self.rebuild_views();
-                        for other in ["sprint", "up-for-grabs"] {
-                            self.fetch_list(other);
-                        }
+                        let mut scoped = vec!["sprint", "up-for-grabs"];
                         // Todos once asked for this session: only kept from the cache at
                         // launch (never asked, `req` 0), it's read when opened, its old cards
                         // shown faded meanwhile (another query's).
                         if self.lists.get(ALL_WORK).is_some_and(|l| l.req != 0) {
-                            self.fetch_list(ALL_WORK);
+                            scoped.push(ALL_WORK);
+                        }
+                        for other in &scoped {
+                            self.fetch_list(other);
+                        }
+                        // The one open: its old scope's cards come in faded already, as under an
+                        // edited filter.
+                        if scoped.contains(&self.current.as_str()) {
+                            self.opening = true;
                         }
                     }
                 }

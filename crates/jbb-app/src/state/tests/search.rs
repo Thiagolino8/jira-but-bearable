@@ -243,3 +243,21 @@ fn a_new_query_over_the_open_search_shows_the_last_one_s_cards_faded_from_its_fi
     let at = drawn(&rt, &row).expect("the last query's card");
     assert!((at - crate::ui::pending::STALE).abs() < 0.01, "another query's card at {at}, the frame the search starts");
 }
+
+#[test]
+fn an_open_list_scoped_anew_shows_its_old_cards_faded_from_the_first_frame() {
+    let mut rt = demo();
+    go_to(&mut rt, "sprint");
+    let cards = rt.state.lists["sprint"].cards.clone();
+    let req = rt.state.lists["sprint"].req;
+    let row = format!("row-{}", cards[0].key);
+    list_answer(&mut rt, "sprint", req, cards);
+    advance(&mut rt, 1.0);
+    assert_eq!(drawn(&rt, &row), Some(1.0));
+    let mine = &rt.state.lists["mine"];
+    let ev = Ev::List { id: "mine".into(), jql: mine.jql.clone(), req: mine.req, cards: Ok(mine.cards.clone()), projects: Some((5, vec!["NOVO".into()])) };
+    deliver(&mut rt, ev);
+    assert_eq!(rt.state.shown().cards, crate::state::ShownCards::Previous);
+    let at = drawn(&rt, &row).expect("the old scope's card");
+    assert!((at - crate::ui::pending::STALE).abs() < 0.01, "the old scope's card at {at}, the frame the new one is asked for");
+}
