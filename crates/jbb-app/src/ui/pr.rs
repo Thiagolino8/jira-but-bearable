@@ -40,10 +40,17 @@ pub fn view(s: &App, l: &Look, room: f32, layer: &mut Vec<El>) {
         .build(k)
         .key("pr-tabs");
     let bar = row().key("pr-bar").w_full().px(20.0).pb(12.0).gap(12.0).center_y().child(tabs).child(el().grow(1.0)).child(on_github(&p.url, l));
-    let body = match p.tab {
-        PrTab::Overview => scrolled("pr-overview", reading(p, l, |v| overview(v, l))),
-        PrTab::Checks => scrolled("pr-checks", reading(p, l, |v| checks(v, l))),
-        PrTab::Files => files(s, p, l),
+    // What the tab waits for says so outside the tab's own body, which comes in anew with each
+    // tab picked: another tab picked while it's on its way, the note stays whole (see `pending::note`).
+    let waiting = match p.tab {
+        PrTab::Overview | PrTab::Checks => p.view.is_none().then_some(("pr-loading", "Carregando o pull request")),
+        PrTab::Files => (!matches!(p.view, Some(Err(_))) && p.diff.is_none()).then_some(("pr-files-loading", "Carregando os arquivos alterados")),
+    };
+    let body = match (waiting, p.tab) {
+        (Some((key, words)), _) => col().w_full().px(20.0).py(16.0).child(pending::note(l, key, words)),
+        (None, PrTab::Overview) => scrolled("pr-overview", reading(p, l, |v| overview(v, l))),
+        (None, PrTab::Checks) => scrolled("pr-checks", reading(p, l, |v| checks(v, l))),
+        (None, PrTab::Files) => files(s, p, l),
     };
     rune_kit::Dialog::new("pr", title)
         .description(p.repo.clone())
@@ -78,10 +85,10 @@ fn faint(l: &Look, t: impl Into<String>) -> El {
     text(t.into()).font(l.k.ty.small).color(l.k.c.text_faint).wrap()
 }
 
-/// `f` of the PR once read; meanwhile a loader, and on failure why, with a retry.
+/// `f` of the PR once read; on failure why, with a retry (meanwhile, `view` says it's on its way).
 fn reading(p: &PrScreen, l: &Look, f: impl Fn(&PrView) -> El) -> El {
     match &p.view {
-        None => pending::note(l, "pr-loading", "Carregando o pull request"),
+        None => el(),
         Some(Ok(v)) => f(v),
         Some(Err(e)) => failed(l, e),
     }
@@ -249,7 +256,7 @@ fn files(s: &App, p: &PrScreen, l: &Look) -> El {
     let padded = |e: El| col().w_full().px(20.0).py(16.0).child(e);
     match (&p.view, &p.diff) {
         (Some(Err(e)), _) => padded(failed(l, e)),
-        (_, None) => padded(pending::note(l, "pr-files-loading", "Carregando os arquivos alterados")),
+        (_, None) => el(), // on its way: `view` says so
         (_, Some(Err(e))) => padded(failed(l, e)),
         (_, Some(Ok(()))) if s.pr_diff.files().is_empty() => padded(faint(l, "Nenhum arquivo alterado.")),
         (_, Some(Ok(()))) => DiffView::new(|s: &App| &s.pr_diff, |s: &mut App| &mut s.pr_diff).key("pr-diff").labels(label).scroll_bar(true).build(s, k),
