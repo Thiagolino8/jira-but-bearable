@@ -308,8 +308,6 @@ impl App {
         self.editing.as_ref().filter(|e| !e.sent && e.field.id == id && self.edits(e, key))
     }
 
-    /// Whether `e` edits the card shown as `key`: the same issue, whatever its key now (by key
-    /// while either id is unknown).
     /// An editor not sent yet on screen: the selected card's, in its page (on the board, the
     /// panel open). One left open on another card waits there, as typed, for that card.
     pub fn editor_shown(&self) -> bool {
@@ -317,6 +315,8 @@ impl App {
         self.selected.as_deref().is_some_and(|key| self.edits(e, key)) && (!self.on_board() || self.board_detail)
     }
 
+    /// Whether `e` edits the card shown as `key`: the same issue, whatever its key now (by key
+    /// while either id is unknown).
     fn edits(&self, e: &Editing, key: &str) -> bool {
         match self.card(key).map(|c| c.id.as_str()).filter(|id| !id.is_empty()) {
             // Its issue shows nowhere here anymore (its key passed on): the draft stays under the
