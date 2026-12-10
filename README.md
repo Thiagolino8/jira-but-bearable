@@ -133,20 +133,26 @@ O projeto compila com o [Forge](https://github.com/0xtlt/forge), um backend do r
 sudo apt install pkg-config libxkbcommon-dev libwayland-dev
 ```
 
-Instale o Forge uma vez (Linux, macOS ou Git Bash no Windows; no Windows, defina antes `FORGE_EXPERIMENTAL_WINDOWS=1`). O script também instala o toolchain do `rust-toolchain.toml`:
+Instale o Forge uma vez (Linux, macOS ou Git Bash no Windows). O script também instala o toolchain do `rust-toolchain.toml`:
 
 ```sh
 scripts/install-forge.sh
 export PATH="$HOME/.forge/bin:$PATH"
 ```
 
+Para compilar sem LLVM, como nos pacotes publicados:
+
 ```sh
+export FORGE_NO_LLVM_FALLBACK=1  # falha em vez de compilar um crate com o LLVM
+export FORGE_HOST_MACROS=1       # Linux e macOS: proc-macros também pelo Forge
+export FORGE_NO_LLD=1            # Linux: liga com o ld do sistema, não com o lld do LLVM
+# No Windows, use FORGE_EXPERIMENTAL_WINDOWS=1 no lugar de FORGE_HOST_MACROS e FORGE_NO_LLD.
 FORGE_BUILD_STD=1 forge build --release
 ```
 
-`FORGE_BUILD_STD=1` compila também a std com o Forge, como nos pacotes publicados.
+`FORGE_BUILD_STD=1` compila também a std com o Forge. Os binários ficam em `target/<triple>/release/`, por exemplo `target/x86_64-unknown-linux-gnu/release/jbb` e `target/x86_64-unknown-linux-gnu/release/jbb-mcp`. Sem `FORGE_BUILD_STD`, ficam em `target/release/` e levam a std pré-compilada pelo LLVM.
 
-Os binários ficam em `target/release/jbb` e `target/release/jbb-mcp`.
+Ficam fora do Forge: o próprio `forge` e o plugin, compilados com o LLVM porque só rodam no build, e o código C das dependências (SQLite, BLAKE3), compilado pelo compilador C do sistema, que no macOS é o Apple clang.
 
 ## Entrar
 
@@ -209,8 +215,10 @@ Os temas criados ficam em `~/.config/jira-but-bearable/themes/<id>.toml` e a esc
 
 ### T3 Code / Claude Code
 
+Use o `jbb-mcp` instalado com o app ou o compilado (veja [Compilar](#compilar)).
+
 ```sh
-claude mcp add --scope user jira -- /caminho/para/jira-but-bearable/target/release/jbb-mcp
+claude mcp add --scope user jira -- /caminho/para/jbb-mcp
 ```
 
 Ou, num `.mcp.json`:
@@ -219,7 +227,7 @@ Ou, num `.mcp.json`:
 {
   "mcpServers": {
     "jira": {
-      "command": "/caminho/para/jira-but-bearable/target/release/jbb-mcp"
+      "command": "/caminho/para/jbb-mcp"
     }
   }
 }

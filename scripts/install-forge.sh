@@ -26,7 +26,10 @@ case "$(uname -s)" in
     *) echo "Sistema sem suporte do Forge: $(uname -s)" >&2; exit 1 ;;
 esac
 
-if [[ -f "$stamp" && "$(cat "$stamp")" == "$FORGE_REF $toolchain" && -x "$FORGE_HOME/bin/$exe" ]]; then
+# O stamp guarda também o checksum do forge instalado: um `forge self-update` troca o binário
+# pela release oficial e força a reinstalação deste commit.
+wanted() { echo "$FORGE_REPO $FORGE_REF $toolchain $(cksum < "$FORGE_HOME/bin/$exe")"; }
+if [[ -f "$stamp" && -x "$FORGE_HOME/bin/$exe" && "$(cat "$stamp")" == "$(wanted)" ]]; then
     echo "Forge $FORGE_REF já instalado em $FORGE_HOME para $toolchain"
     exit 0
 fi
@@ -48,4 +51,4 @@ git -C "$src" checkout -q --detach FETCH_HEAD
     -p rustc_codegen_forge -p forge-tool --target-dir target-jbb)
 
 "$src/target-jbb/release/$exe" setup --backend "$src/target-jbb/release/$plugin"
-echo "$FORGE_REF $toolchain" > "$stamp"
+wanted > "$stamp"

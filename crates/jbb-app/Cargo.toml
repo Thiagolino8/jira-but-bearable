@@ -41,7 +41,6 @@ category = "Productivity"
 description = "Cliente desktop do Jira para quem faz o trabalho"
 authors = ["Thiago Lino"]
 license-file = "../../LICENSE"
-before-packaging-command = "cargo build --release --workspace"
 out-dir = "../../dist"
 binaries-dir = "../../target/release"
 binaries = [{ path = "jbb", main = true }, { path = "jbb-mcp" }]
