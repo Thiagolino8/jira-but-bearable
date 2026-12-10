@@ -634,3 +634,29 @@ fn a_list_not_read_yet_doesn_t_count_zero_cards() {
     let said: Vec<String> = els.iter().filter(|e| e.path.starts_with(&header) && !e.exiting).filter_map(|e| e.text.clone()).collect();
     assert!(!said.iter().any(|t| t == "0"), "how many isn't known yet, not zero: {said:?}");
 }
+
+#[test]
+fn a_card_selected_again_says_it_is_read_again_from_the_first_frame() {
+    let mut rt = demo();
+    let read = detail(&rt, TOP);
+    deliver(&mut rt, from_jira(read));
+    typed(&mut rt, "j");
+    advance(&mut rt, 1.0);
+    // Back on it: its kept reading, already faded, and the note by its key, whole.
+    typed(&mut rt, "k");
+    assert_eq!(rt.state.selected.as_deref(), Some(TOP));
+    assert!(rt.state.rereading(TOP));
+    assert_eq!(drawn(&rt, "detail-rereading"), Some(1.0), "the note, whole");
+    let description = drawn(&rt, &format!("md-desc-{TOP}")).expect("the kept description");
+    assert!((description - crate::ui::pending::STALE).abs() < 0.01, "the kept description at {description}");
+}
+
+#[test]
+fn a_card_not_read_yet_shows_its_shape_from_the_first_frame() {
+    let mut rt = demo();
+    let next = rt.state.visible_keys()[1].clone();
+    assert!(!rt.state.details.contains_key(&next));
+    typed(&mut rt, "j");
+    assert_eq!(rt.state.selected.as_deref(), Some(next.as_str()));
+    assert_eq!(drawn(&rt, "reading-skeleton"), Some(1.0), "the shape of what's coming, whole");
+}

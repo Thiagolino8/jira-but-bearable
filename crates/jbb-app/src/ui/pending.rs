@@ -25,6 +25,15 @@ pub fn of_list(pane: &str, list: &str, opening: bool, body: El) -> El {
     if opening { e.instant_changes() } else { e }.child(body)
 }
 
+/// What card `key` shows in the detail pane, as one piece of its own, like [`of_list`]: another
+/// card selected takes it away at once, and it comes in whole in the commit that selects it
+/// (`opening`): its kept reading already faded and the note by its key saying it's read again,
+/// or the shape of what's coming, never fading in from nothing first.
+pub fn of_card(key: &str, opening: bool, body: El) -> El {
+    let e = col().key(format!("detail-of-{key}")).w_full().transition_motion(Anim::INSTANT, Anim::INSTANT);
+    if opening { e.instant_changes() } else { e }.child(body)
+}
+
 /// `e` comes in with the usual fade and goes at once: a pane of cards (the list's, the board's)
 /// swapped for another never lingers, faded, beside or under what took its place.
 pub fn leaves_at_once(e: El) -> El {

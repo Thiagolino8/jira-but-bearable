@@ -44,6 +44,7 @@ pub fn pane(s: &App, l: &Rc<Look>, layer: &mut Vec<El>) -> El {
             },
         },
     };
+    let content = pending::of_card(s.selected.as_deref().unwrap_or_default(), s.card_opening(), content);
     col()
         .key("detail-scroll")
         .grow(1.0)
