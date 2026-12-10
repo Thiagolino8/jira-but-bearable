@@ -3114,6 +3114,15 @@ impl App {
             Ev::Filters(f) => {
                 self.filters = f;
                 self.rebuild_views();
+                // A filter edited in Jira since: the list showing it, or reading it, runs its
+                // query now (the answer to the old one is dropped, and none would come else).
+                let edited: Vec<String> = self.lists.iter().filter(|(id, l)| (**id == self.current || l.loading) && self.view(id).is_some_and(|v| v.kind == ViewKind::Filter && !l.jql.is_empty() && v.jql != l.jql)).map(|(id, _)| id.clone()).collect();
+                for id in &edited {
+                    self.fetch_list(id);
+                }
+                if edited.contains(&self.current) {
+                    self.rebuild_rows();
+                }
             }
             Ev::List { id, jql, req, cards, projects } => {
                 // The scope it stored is the cache's latest if its revision is: applied even when
