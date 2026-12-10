@@ -692,7 +692,11 @@ fn reading(s: &App, d: &Detail, l: &Rc<Look>, layer: &mut Vec<El>) -> El {
             .child(description),
     );
     if let Some(fields) = edit::fields(s, c, l, layer) {
-        page = page.child(section(l, "sec-fields", "Campos", None)).child(fields);
+        // Read again with the last reading shown: said by the heading, not by fading the fields,
+        // which already hold what a change of ours just saved.
+        let rereading = s.editables_of(&c.key).is_some_and(|r| r.reading() && r.list.as_ref().is_some_and(Result::is_ok));
+        let heading = section(l, "sec-fields", "Campos", None).children(rereading.then(|| pending::note(l, "fields-rereading", "atualizando")));
+        page = page.child(heading).child(fields);
     }
 
     if !d.children.is_empty() || d.children_partial {
