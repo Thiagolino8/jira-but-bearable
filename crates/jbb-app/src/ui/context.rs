@@ -187,7 +187,7 @@ fn column(s: &App, id: &str, menu: Menu) -> Menu {
     let fold = id.to_owned();
     let mut menu = menu.item(act("fold-column", if collapsed.contains(id) { "Abrir a coluna" } else { "Dobrar a coluna" }, move |s, tx| {
         tx.animated();
-        s.toggle_fold(&fold);
+        s.fold_column(&fold, tx);
     }));
     if collapsed.iter().any(|c| c != id) {
         let folded: Vec<String> = collapsed.into_iter().collect();

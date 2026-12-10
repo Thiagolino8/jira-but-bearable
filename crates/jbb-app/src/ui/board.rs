@@ -451,7 +451,7 @@ fn column(s: &App, lay: &Layout, c: &Col, reading: bool, l: &Look, body: impl Fn
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Mini)
         .label(if folded { format!("Abrir a coluna {}", c.title) } else { format!("Dobrar a coluna {}", c.title) })
-        .on_press(move |s: &mut App| s.toggle_fold(&id))
+        .on_press_tx(move |s: &mut App, tx| s.fold_column(&id, tx))
         .build(k)
         .key(format!("kfold-{}", c.id));
     let head = if folded {
