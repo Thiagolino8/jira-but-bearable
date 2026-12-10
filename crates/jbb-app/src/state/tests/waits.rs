@@ -581,3 +581,41 @@ fn a_card_jira_left_or_could_not_give_me_settles_at_once() {
         assert_eq!(rt.state.pending_change(TOP), None);
     }
 }
+
+#[test]
+fn the_inbox_read_again_in_the_background_shows_its_loader_from_the_frame_it_starts() {
+    use crate::state::INBOX;
+
+    let mut rt = demo();
+    assert_ne!(rt.state.current, INBOX);
+    let req = rt.state.inbox.req();
+    deliver(&mut rt, Ev::Inbox { req, data: Ok(Box::default()), cached: false });
+    advance(&mut rt, 1.0);
+    assert!(!rt.state.lists[INBOX].loading);
+    assert_eq!(drawn(&rt, &format!("nav-loading-{INBOX}")), None);
+    // Five minutes on, `poll`'s timer reads it again, with nothing else changing on screen.
+    testing::set_clock(testing::NOW + 5 * 60_000 + 1);
+    advance(&mut rt, TICK);
+    assert!(rt.state.lists[INBOX].loading, "read again");
+    assert_eq!(drawn(&rt, &format!("nav-loading-{INBOX}")), Some(1.0), "its loader beside its row");
+}
+
+#[test]
+fn the_cards_fields_say_they_are_read_from_the_frame_a_timer_asks_for_them() {
+    let issue = "10001";
+    let mut rt = demo();
+    let mut read = detail(&rt, TOP);
+    read.card.id = issue.into();
+    deliver(&mut rt, from_jira(read));
+    reselect(&mut rt, TOP);
+    rt.frame(TICK);
+    let mut read = detail(&rt, TOP);
+    read.card.id = issue.into();
+    deliver(&mut rt, from_jira(read));
+    assert!(!rt.state.rereading(TOP));
+    assert!(rt.state.editables_of(TOP).is_none(), "not while it's passed over");
+    // The card rests open: `poll`'s timer asks for its fields, nothing else changing on screen.
+    advance(&mut rt, 1.0);
+    assert!(rt.state.editables_of(TOP).is_some_and(|e| e.reading() && e.list.is_none()));
+    assert!(drawn(&rt, "fields-reading").is_some(), "\"Lendo os campos…\" while they're read");
+}
