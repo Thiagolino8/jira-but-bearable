@@ -26,11 +26,13 @@ mod edit;
 mod fields;
 mod inbox;
 mod pr;
+mod shown;
 mod update;
 #[cfg(test)]
 mod tests;
 pub use appearance::{Draft, Role, ThemesScreen};
 pub use board::{BOARD_PAD, BoardCatalog, Dragging, Move, MoveChoice};
+pub use shown::{Columns as ShownColumns, Note, Shown};
 pub use bulk::{Bulk, cards};
 pub use capture::Capture;
 pub use delete::Deleting;
@@ -747,6 +749,9 @@ pub struct App {
     /// another filter shown meanwhile, or read from the cache): till asked again and answered,
     /// one leaving a card out stands, one taking it in is unknown to a move.
     members_unchecked: HashMap<String, HashSet<String>>,
+    /// The issues (by filter and id) whose `board_members` answer came this session, not from
+    /// the cache: a card re-checked with one stays put, not shown as a guess.
+    members_live: HashMap<String, HashSet<String>>,
     /// The last ask of `members_asked`.
     members_seq: u64,
     board_copies: HashMap<u64, HashMap<board::BoardSource, board::BoardCopy>>,
@@ -917,6 +922,7 @@ impl App {
             members_seq: 0,
             members_for: None,
             members_unchecked: HashMap::new(),
+            members_live: HashMap::new(),
             rereads: HashMap::new(),
             board_copies: HashMap::new(),
             project_statuses: HashMap::new(),
@@ -2037,7 +2043,7 @@ impl App {
         let selected = self.selected.as_deref().unwrap_or_default();
         let shown = [
             loading(&self.current),
-            self.boards_reading(),
+            self.shown().columns_reading(),
             self.card(selected).is_some_and(|c| self.development_reading(Development::lookup_key(c))),
             self.rereading(selected),
             self.palette.as_ref().is_some_and(|p| p.remote_pending),

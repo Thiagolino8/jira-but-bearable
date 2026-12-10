@@ -236,6 +236,7 @@ impl App {
         self.board_members.clear();
         self.members_asked.clear();
         self.members_unchecked.clear();
+        self.members_live.clear();
         self.members_for = None;
         self.project_statuses.clear();
         self.rereads.clear();
@@ -300,7 +301,7 @@ impl App {
 
     /// [`App::list_board`] as the newest reading of it has it (see [`App::newest_copy`]), with
     /// that reading's source, epoch and time.
-    fn list_board_read(&self) -> Option<(&Board, BoardSource, u64, Option<Instant>)> {
+    pub(super) fn list_board_read(&self) -> Option<(&Board, BoardSource, u64, Option<Instant>)> {
         let v = self.kanban.views.get(self.current_section());
         if let Some(id) = v.and_then(|v| v.picked) {
             if self.unavailable_picks.contains(&id) {
@@ -353,18 +354,6 @@ impl App {
 
     pub fn board_filter_unknown(&self) -> bool {
         self.list_board().is_some_and(|b| b.filter_id.is_none()) && self.membership_project(self.main_project()).is_none()
-    }
-
-    /// Whether the open board's columns are the ones it'll show before its cards come: a Jira
-    /// board's, or the categories. By status they come from the cards (and their project), and
-    /// with no Jira board to show the statuses' stand in: neither is known yet.
-    pub fn board_columns_known(&self, lay: &Layout) -> bool {
-        lay.board.is_some() || self.view_prefs().columns == Columns::Category
-    }
-
-    /// Whether the open board is reading its columns (its Jira boards) again.
-    pub fn boards_reading(&self) -> bool {
-        self.on_board() && self.view_prefs().columns == Columns::Board && self.board_sources().any(|p| self.boards_asked.get(&p) == Some(&None))
     }
 
     /// Reads the open board's sources again when the last reading is old, failed or incomplete.
@@ -462,6 +451,7 @@ impl App {
                 unchecked.remove(&id);
             }
             let member = picked.contains(&id);
+            self.members_live.entry(predicate.to_owned()).or_default().insert(id.clone());
             known.insert(id, (member, at));
         }
         if asks.is_empty() {
@@ -728,11 +718,15 @@ impl App {
             moving: &moving,
         };
         let mut lay = kanban::layout(cards, &self.filtered_card_indices, &input, |c| self.display_status(c));
-        // Placed by the filter's last answer (or a guess), asked again: may change column.
+        // Placed by a guess (no answer of this session for the card as it is), asked: may change
+        // column. One re-checked with an answer of this session stays where it is, unremarked.
         if lay.board.is_some()
-            && let Some(asks) = predicate.and_then(|p| self.members_asked.get(&p))
+            && let Some(p) = predicate
+            && let Some(asks) = self.members_asked.get(&p)
         {
-            lay.unsure = (0..cards.len()).filter(|&i| asks.get(&cards[i].id).is_some_and(|a| a.reading) && !moving.contains_key(&cards[i].key)).collect();
+            let live = self.members_live.get(&p);
+            let answered = |c: &Card| live.is_some_and(|l| l.contains(&c.id)) && self.board_members.get(&p).and_then(|m| m.get(&c.id)).is_some_and(|(_, at)| *at == c.updated_ms);
+            lay.unsure = (0..cards.len()).filter(|&i| asks.get(&cards[i].id).is_some_and(|a| a.reading) && !moving.contains_key(&cards[i].key) && !answered(&cards[i])).collect();
         }
         lay
     }

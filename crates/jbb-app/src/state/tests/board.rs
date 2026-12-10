@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::HashSet;
 use crate::filters::Dim;
 use crate::{engine, kanban, shell::scene_board, state::Menu};
 
@@ -121,7 +122,11 @@ fn a_picked_board_that_fails_shows_by_status_while_read_again() {
     assert_eq!(rt.state.boards_asked.get(&crate::state::board::BoardSource::Picked(42)), Some(&None), "read again");
     redraw(&mut rt);
     assert_by_status(&rt);
-    assert_eq!(text_of(&rt, "board-notice").as_deref(), Some("Colunas indisponíveis"));
+    // Said in the notice, not by fading the board every minute while Jira is out.
+    assert_eq!(rt.state.shown().notice(), Some(("Colunas indisponíveis · tentando de novo", true)));
+    assert!(rt.find("board-notice").is_some());
+    assert_signs_agree(&mut rt);
+    assert!(rt.find("board-sweep-run").is_none());
 }
 
 #[test]
@@ -138,7 +143,11 @@ fn a_picked_board_found_gone_shows_by_status_while_read_again() {
     assert_eq!(rt.state.boards_asked.get(&crate::state::board::BoardSource::Picked(42)), Some(&None), "read again");
     redraw(&mut rt);
     assert_by_status(&rt);
-    assert_eq!(text_of(&rt, "board-notice").as_deref(), Some("Colunas indisponíveis"));
+    // Said in the notice, not by fading the board every minute while Jira is out.
+    assert_eq!(rt.state.shown().notice(), Some(("Colunas indisponíveis · tentando de novo", true)));
+    assert!(rt.find("board-notice").is_some());
+    assert_signs_agree(&mut rt);
+    assert!(rt.find("board-sweep-run").is_none());
 }
 
 #[test]
@@ -508,17 +517,204 @@ fn a_reading_in_part_dates_only_the_boards_it_brought() {
     assert_eq!(rt.state.list_board().map(|b| b.name.as_str()), Some("Das 11h"));
 }
 
-#[test]
-fn a_board_read_again_by_the_clock_redraws_faded() {
-    let mut rt = runtime(crate::shell::scene_board);
+/// The project's boards read whole, as Jira has them now: confirmed this session.
+fn boards_confirmed(rt: &mut Runtime<App>) {
     let boards = rt.state.project_boards.get("PAG").map(|(b, _)| b.clone()).unwrap_or_default();
     let epoch = rt.state.engine.boards_epoch();
-    deliver(&mut rt, Ev::ProjectBoards { project: "PAG".into(), boards: Ok(boards), statuses: Vec::new(), epoch, read_at: std::time::Instant::now(), complete: true });
-    assert!(!rt.state.boards_reading());
-    // Nothing else happens: the tick that asks again is the frame's only change.
+    deliver(rt, Ev::ProjectBoards { project: "PAG".into(), boards: Ok(boards), statuses: Vec::new(), epoch, read_at: std::time::Instant::now(), complete: true });
+}
+
+/// What the board shows of its reading, as drawn: the skeleton, the sweep, the columns faded,
+/// and the header's words on it.
+fn signs(rt: &mut Runtime<App>) -> (bool, bool, bool, String) {
+    redraw(rt);
+    rt.frame(1.0);
+    let words = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("board-status") && !e.exiting).and_then(|e| e.text.filter(|t| !t.is_empty()).or(e.label)).unwrap_or_default();
+    (rt.find("board-skeleton").is_some(), rt.find("board-sweep-run").is_some(), rt.presented("board-scroll").is_some_and(|(_, o)| o < 0.9), words)
+}
+
+/// The waiting signs, as drawn, tell one story: the sweep, the columns faded and the header's
+/// "atualizando" come together, or not at all; the skeleton goes with neither.
+fn assert_signs_agree(rt: &mut Runtime<App>) {
+    let (skeleton, sweep, faded, words) = signs(rt);
+    assert_eq!(sweep, faded, "the sweep goes with the fade (\"{words}\")");
+    assert_eq!(sweep, words == "atualizando", "the header says what the sweep does (\"{words}\")");
+    assert!(!(skeleton && sweep), "the skeleton says it already");
+}
+
+#[test]
+fn every_reading_shows_one_story() {
+    let fresh = |w: &str| w.starts_with("atualizado");
+    // Read, nothing on its way.
+    let mut rt = board();
+    boards_confirmed(&mut rt);
+    let id = rt.state.current.clone();
+    let (sk, sw, fd, w) = signs(&mut rt);
+    assert!(!sk && !sw && !fd && fresh(&w), "read: {w}");
+    // Read again: what's shown stays, faded, under the sweep.
+    rt.state.fetch_list(&id);
+    assert_eq!(signs(&mut rt), (false, true, true, "atualizando".into()));
+    // Its reading failed: what's shown stays, said so, not faded.
+    let l = rt.state.lists.get_mut(&id).expect("the list");
+    l.loading = false;
+    l.error = Some("Jira fora do ar".into());
+    assert_eq!(signs(&mut rt), (false, false, false, "Falhou ao atualizar".into()));
+
+    // Another query's cards while the new one is read.
+    let mut rt = board();
+    boards_confirmed(&mut rt);
+    rt.state.lists.get_mut(&id).expect("the list").fetched_ms = 0;
+    rt.state.fetch_list(&id);
+    assert!(rt.state.showing_previous_query());
+    assert_eq!(signs(&mut rt), (false, true, true, "atualizando".into()));
+
+    // The first reading: the skeleton, loading, nothing faded.
+    let mut rt = board();
+    boards_confirmed(&mut rt);
+    let l = rt.state.lists.get_mut(&id).expect("the list");
+    l.cards.clear();
+    l.fetched_ms = 0;
+    rt.state.rebuild_rows();
+    rt.state.fetch_list(&id);
+    assert_eq!(signs(&mut rt), (true, false, false, "carregando".into()));
+
+    // The board's columns on their way: the skeleton, loading, the list idle or read again.
+    let mut rt = board();
+    rt.state.pick_board(42);
+    assert_eq!(signs(&mut rt), (true, false, false, "carregando".into()));
+    rt.state.fetch_list(&id);
+    assert_eq!(signs(&mut rt), (true, false, false, "carregando".into()), "not \"atualizado\" with the list on its way");
+}
+
+#[test]
+fn a_board_confirmed_read_again_by_the_clock_stays_as_it_is() {
+    let mut rt = board();
+    boards_confirmed(&mut rt);
+    assert!(!rt.state.shown().columns_reading());
     let later = rt.state.now + 3_600.0;
+    crate::shell::poll(&mut rt.state, later, &mut Tx::default());
+    assert_eq!(rt.state.boards_asked.get(&crate::state::board::BoardSource::Project("PAG".into())), Some(&None), "read again");
+    // Columns this session confirmed rarely change: read again quietly.
+    assert!(!rt.state.shown().refreshing());
+    assert_signs_agree(&mut rt);
+    assert!(rt.state.board_layout().unsure.is_empty(), "no card shown as a guess");
+}
+
+#[test]
+fn a_board_found_changed_in_jira_redraws_faded_while_read_again() {
+    let mut rt = board();
+    boards_confirmed(&mut rt);
+    // An advance found the board changed in Jira: what's shown is known to be old.
+    rt.state.engine.forget_board_now(7);
+    let later = rt.state.now + 1.0;
     assert!(crate::shell::poll(&mut rt.state, later, &mut Tx::default()), "redrawn to show it faded");
-    assert!(rt.state.boards_reading());
+    assert!(rt.state.engine.waits(|c| matches!(c, engine::Cmd::ProjectBoards { project } if project == "PAG")), "read again at once");
+    assert!(rt.state.shown().refreshing());
+    assert_signs_agree(&mut rt);
+    // Read: confirmed again, nothing faded.
+    boards_confirmed(&mut rt);
+    assert!(!rt.state.shown().refreshing());
+    assert_signs_agree(&mut rt);
+}
+
+#[test]
+fn a_board_kept_by_the_cache_fades_till_confirmed() {
+    let mut rt = board();
+    let (boards, _) = rt.state.project_boards.remove("PAG").expect("the project's boards");
+    rt.state.board_copies.clear();
+    let mut kept = engine::KeptBoards::default();
+    kept.keep_project("PAG", 10, &boards, true);
+    rt.state.boards_kept(kept);
+    rt.state.ask_boards();
+    assert!(rt.state.list_board().is_some(), "shown as the cache kept it");
+    assert!(rt.state.shown().refreshing(), "its columns may lead elsewhere now");
+    assert_signs_agree(&mut rt);
+    let epoch = rt.state.engine.boards_epoch();
+    deliver(&mut rt, Ev::ProjectBoards { project: "PAG".into(), boards: Ok(boards), statuses: Vec::new(), epoch, read_at: std::time::Instant::now(), complete: true });
+    assert!(!rt.state.shown().refreshing());
+    assert_signs_agree(&mut rt);
+}
+
+/// The recording: Meu trabalho on a board picked, its filter's answers known, switched to
+/// another list whose cards are mostly of another project. Once the list is read, the board
+/// doesn't stay faded under a sweep while that project's boards are read, and each card the
+/// filter answered this session stays at full tone: only the guesses fade.
+#[test]
+fn a_list_read_on_a_picked_board_stays_clear_while_another_project_s_boards_are_read() {
+    let mut rt = board();
+    if let Some((bs, _)) = rt.state.project_boards.get_mut("PAG") {
+        bs[0].filter_id = Some(10);
+    }
+    for c in rt.state.lists.values_mut().flat_map(|l| l.cards.iter_mut()) {
+        c.id = c.key.trim_start_matches("PAG-").to_owned();
+    }
+    let b7 = rt.state.project_boards.get("PAG").map(|(b, _)| b[0].clone()).expect("board 7");
+    rt.state.pick_board(7);
+    rt.frame(0.1);
+    let epoch = rt.state.engine.boards_epoch();
+    deliver(&mut rt, Ev::BoardConfig { id: 7, board: Ok(Some(b7.clone())), epoch, read_at: std::time::Instant::now() });
+    deliver(&mut rt, Ev::ProjectBoards { project: "PAG".into(), boards: Ok(vec![b7.clone()]), statuses: Vec::new(), epoch, read_at: std::time::Instant::now(), complete: true });
+    let predicate = b7.predicate().expect("the board's filter");
+    let all: HashSet<String> = rt.state.cards().iter().map(|c| c.id.clone()).collect();
+    let seq = rt.state.members_seq;
+    deliver(&mut rt, Ev::BoardMembers { predicate, seq, picked: all.clone(), settled: all.clone() });
+    assert_signs_agree(&mut rt);
+
+    // The list read again with cards mostly of another project: its boards are read now.
+    let id = rt.state.current.clone();
+    let mut cards = rt.state.lists[&id].cards.clone();
+    let n = cards.len();
+    for (i, c) in cards.iter_mut().enumerate() {
+        if i * 3 < n * 2 {
+            c.project_key = "OUT".into();
+            c.id = format!("9{}", c.id);
+        }
+    }
+    let answered: Vec<String> = cards.iter().filter(|c| all.contains(&c.id)).map(|c| c.key.clone()).collect();
+    let guessed: Vec<String> = cards.iter().filter(|c| !all.contains(&c.id)).map(|c| c.key.clone()).collect();
+    assert!(!answered.is_empty() && !guessed.is_empty());
+    rt.state.fetch_list(&id);
+    let req = rt.state.lists[&id].req;
+    list_answer(&mut rt, &id, req, cards);
+    assert!(rt.state.list().is_some_and(|l| !l.loading));
+    assert_eq!(rt.state.boards_asked.get(&crate::state::board::BoardSource::Project("OUT".into())), Some(&None), "the other project's boards on their way");
+    assert!(!rt.state.shown().refreshing(), "nothing shown is in doubt: {:?}", rt.state.shown());
+    assert_signs_agree(&mut rt);
+    assert!(matches!(rt.state.shown().note(), crate::state::Note::Fresh(_)), "\"atualizado\", as the list is");
+    let tone = |rt: &Runtime<App>, k: &str| rt.presented(&format!("bcard-{k}")).map(|(_, o)| o);
+    for k in &answered {
+        assert_eq!(tone(&rt, k), Some(1.0), "{k}: answered this session, where it shows");
+    }
+    for k in &guessed {
+        assert!(tone(&rt, k).is_some_and(|o| o < 0.9), "{k}: placed by a guess while its filter is asked");
+    }
+}
+
+#[test]
+fn a_card_re_checked_after_its_board_is_read_again_stays_at_full_tone() {
+    let mut rt = board();
+    if let Some((bs, _)) = rt.state.project_boards.get_mut("PAG") {
+        bs[0].filter_id = Some(10);
+    }
+    for c in rt.state.lists.values_mut().flat_map(|l| l.cards.iter_mut()) {
+        c.id = c.key.trim_start_matches("PAG-").to_owned();
+    }
+    let b7 = rt.state.project_boards.get("PAG").map(|(b, _)| b[0].clone()).expect("board 7");
+    rt.state.pick_board(7);
+    rt.frame(0.1);
+    let epoch = rt.state.engine.boards_epoch();
+    deliver(&mut rt, Ev::BoardConfig { id: 7, board: Ok(Some(b7.clone())), epoch, read_at: std::time::Instant::now() });
+    let predicate = b7.predicate().expect("the board's filter");
+    let all: HashSet<String> = rt.state.cards().iter().map(|c| c.id.clone()).collect();
+    let seq = rt.state.members_seq;
+    deliver(&mut rt, Ev::BoardMembers { predicate: predicate.clone(), seq, picked: all.clone(), settled: all });
+    assert!(rt.state.board_layout().unsure.is_empty());
+    // Read again by the clock, unchanged: its filter is asked about every card again.
+    advance(&mut rt, 301.0);
+    deliver(&mut rt, Ev::BoardConfig { id: 7, board: Ok(Some(b7)), epoch, read_at: std::time::Instant::now() });
+    assert!(rt.state.members_asked.get(&predicate).is_some_and(|a| !a.is_empty()), "asked again");
+    assert!(rt.state.board_layout().unsure.is_empty(), "each where its answer of this session put it, unremarked");
+    assert_signs_agree(&mut rt);
 }
 
 #[test]
