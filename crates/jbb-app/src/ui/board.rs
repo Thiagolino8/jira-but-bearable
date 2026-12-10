@@ -442,8 +442,9 @@ fn column(s: &App, lay: &Layout, c: &Col, reading: bool, l: &Look, body: impl Fn
     let id = c.id.clone();
     let menu_id = c.id.clone();
     let mark = theme::status_mark(l, c.category, 13.0);
-    // Jira's limit counts the whole board; the count here is only this list's cards.
-    let limit = c.max.map(|m| text(format!("{} · máx {m}", c.count)).font(l.mono(11.0)).color(k.c.text_faint).help(format!("Limite do board no Jira: {m} cards nesta coluna (a contagem é desta lista)")));
+    // Jira's limit counts the whole board; the count here is only this list's cards. Folded, the
+    // column is too narrow for words: the help says them.
+    let limit = c.max.map(|m| text(if folded { format!("{}/{m}", c.count) } else { format!("{} · máx {m}", c.count) }).font(l.mono(11.0)).color(k.c.text_faint).help(format!("Limite do board no Jira: {m} cards nesta coluna (a contagem é desta lista)")));
     let count = if reading { pending::bone(l, 9.0, 0).w(12.0) } else { text(c.count.to_string()).font(l.mono(11.0)).color(k.c.text_faint) };
     let limit = limit.filter(|_| !reading);
     let fold = IconButton::new(if folded { &theme::CHEVRON_RIGHT } else { &theme::CHEVRON_LEFT })

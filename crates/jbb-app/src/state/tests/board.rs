@@ -1450,3 +1450,18 @@ fn closing_the_board_pane_with_an_edit_open_keeps_the_draft_from_escape() {
     press(&mut rt, Key::Escape, Mods::default());
     assert!(rt.state.editing.as_ref().is_some_and(|e| e.text.text.as_str() == "Título editado"), "the draft unseen dropped");
 }
+
+#[test]
+fn a_folded_column_s_wip_limit_fits_in_it() {
+    let mut rt = board();
+    let col_id = "b7-Em desenvolvimento";
+    rt.state.toggle_fold(col_id);
+    rt.invalidate();
+    advance(&mut rt, 1.0);
+    let els = rt.elements();
+    let key = format!("kcol-{col_id}");
+    let col = els.iter().find(|e| e.key.as_deref() == Some(key.as_str()) && !e.exiting).expect("folded col");
+    let limit = els.iter().find(|e| e.text.as_deref().is_some_and(|t| t.starts_with('3')) && e.path.contains(&key)).expect("wip limit text");
+    assert!(limit.rect[2] <= col.rect[2] + 0.5, "{:?} {:.1} wide in {:.1}", limit.text, limit.rect[2], col.rect[2]);
+    assert_eq!(limit.text.as_deref(), Some("3/3"), "the limit still said");
+}
