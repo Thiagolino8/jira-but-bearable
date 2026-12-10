@@ -794,3 +794,12 @@ fn a_person_field_cleared_after_a_failed_search_searches_again_for_the_same_name
     assert!(seq2 > seq1, "never asked again (still {seq1})");
     assert!(rt.state.editing.as_ref().is_some_and(|e| e.people_searching()), "the old failure shown as the answer");
 }
+
+#[test]
+fn one_empty_field_is_offered_in_the_singular() {
+    let mut rt = demo_read();
+    let one = Editable { field: Meta { id: "duedate".into(), name: "Prazo".into(), input: Input::Date, required: false, default: false }, value: Value::Null, lossy: None };
+    fields_read(&mut rt, vec![one]);
+    let said: Vec<_> = rt.elements().into_iter().filter(|e| e.path.contains("fields-empty")).filter_map(|e| e.text).collect();
+    assert_eq!(said, vec!["Mostrar 1 campo vazio"]);
+}

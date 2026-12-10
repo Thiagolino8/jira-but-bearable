@@ -200,7 +200,7 @@ fn bulk_bar(s: &App, l: &Look, layer: &mut Vec<El>) -> Option<El> {
 
     let status_open = s.menu == Some(Open::BulkStatus);
     let trigger = button("Status", "S", Some(status_open)).on_press(|s: &mut App| s.open_bulk_menu(Open::BulkStatus)).build(k).key("bulk-status");
-    let mut status = Menu::new("bulk-status-menu").trigger(trigger).open(status_open).on_close(|s: &mut App| s.menu = None).label(format!("Mover {n} cards para")).min_width(320.0);
+    let mut status = Menu::new("bulk-status-menu").trigger(trigger).open(status_open).on_close(|s: &mut App| s.menu = None).label(format!("Mover {} para", cards(n))).min_width(320.0);
     if status_open {
         let t = s.bulk_targets();
         // Nothing chosen before every card's answer is in: the counts would still change.
@@ -228,7 +228,7 @@ fn bulk_bar(s: &App, l: &Look, layer: &mut Vec<El>) -> Option<El> {
 
     let assignee_open = s.menu == Some(Open::BulkAssignee);
     let trigger = button("Responsável", "A", Some(assignee_open)).on_press(|s: &mut App| s.open_bulk_menu(Open::BulkAssignee)).build(k).key("bulk-assignee");
-    let mut assignee = Menu::new("bulk-assignee-menu").trigger(trigger).open(assignee_open).on_close(|s: &mut App| s.menu = None).label(format!("Responsável de {n} cards"));
+    let mut assignee = Menu::new("bulk-assignee-menu").trigger(trigger).open(assignee_open).on_close(|s: &mut App| s.menu = None).label(format!("Responsável de {}", cards(n)));
     if s.me.is_some() {
         assignee = assignee.item(MenuItem::new("Pegar para mim").key("bulk-take").shortcut("I").on_select(|s: &mut App| s.bulk_take()));
     }
@@ -250,7 +250,7 @@ fn bulk_bar(s: &App, l: &Look, layer: &mut Vec<El>) -> Option<El> {
             .gap(6.0)
             .center_y()
             .role("toolbar")
-            .label(format!("Ações para {} marcados", cards(n)))
+            .label(format!("Ações para {} {}", cards(n), if n == 1 { "marcado" } else { "marcados" }))
             .child(text(format!("{n} {}", if n == 1 { "marcado" } else { "marcados" })).key("bulk-count").font(k.ty.small_medium).color(l.accent))
             .child(status)
             .child(assignee)

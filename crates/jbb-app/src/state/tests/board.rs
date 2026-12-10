@@ -1465,3 +1465,19 @@ fn a_folded_column_s_wip_limit_fits_in_it() {
     assert!(limit.rect[2] <= col.rect[2] + 0.5, "{:?} {:.1} wide in {:.1}", limit.text, limit.rect[2], col.rect[2]);
     assert_eq!(limit.text.as_deref(), Some("3/3"), "the limit still said");
 }
+
+#[test]
+fn one_old_done_card_hidden_is_said_in_the_singular() {
+    let mut rt = board();
+    let id = rt.state.current.clone();
+    let mut cards = rt.state.lists[&id].cards.clone();
+    for c in cards.iter_mut().filter(|c| c.status.category == Category::Done) {
+        c.updated_ms = crate::testing::NOW;
+    }
+    cards.iter_mut().find(|c| c.status.category == Category::Done).expect("a done card").updated_ms = 0;
+    let req = rt.state.lists[&id].req;
+    list_answer(&mut rt, &id, req, cards);
+    advance(&mut rt, 1.0);
+    let label = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("board-hidden") && !e.exiting).and_then(|e| e.label);
+    assert_eq!(label.as_deref(), Some("1 concluído antigo escondido. Mostrar"));
+}

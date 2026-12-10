@@ -2,7 +2,6 @@
 //! changed files), with GitHub a press away for the rest.
 
 use jbb_core::github::{Check, Checks, PrView};
-use jbb_core::time;
 use rune::{Color, El, col, el, icon, row, text};
 use rune_kit::diff::{DiffLabel, DiffView, FileStatus, LineKind};
 use rune_kit::{Button, ButtonVariant, ControlSize, SegmentedControl};
@@ -139,9 +138,9 @@ fn overview(v: &PrView, now: i64, l: &Look) -> El {
     let who = v.author.as_ref().map_or_else(|| "Aberto".to_owned(), |a| format!("Aberto por {}", a.login));
     let dates = [
         Some(who),
-        v.created_at.map(|at| format!("criado {}", time::relative(at, now))),
-        v.updated_at.map(|at| format!("atualizado {}", time::relative(at, now))),
-        v.merged_at.map(|at| format!("mesclado {}", time::relative(at, now))),
+        v.created_at.map(|at| format!("criado {}", super::list::ago(at, now))),
+        v.updated_at.map(|at| format!("atualizado {}", super::list::ago(at, now))),
+        v.merged_at.map(|at| format!("mesclado {}", super::list::ago(at, now))),
     ].into_iter().flatten().collect::<Vec<_>>().join(" · ");
     let branches = row()
         .key("pr-branches")

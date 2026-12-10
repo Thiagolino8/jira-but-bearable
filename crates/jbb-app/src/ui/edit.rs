@@ -268,7 +268,7 @@ pub fn fields(s: &App, c: &Card, l: &Look, layer: &mut Vec<El>) -> Option<El> {
         rows = rows.child(note("fields-sprints-missed", "Não deu para ler as sprints agora; tento de novo em meio minuto, ou já com R.".into(), k.c.text_faint));
     }
     if empty > 0 {
-        let label = if s.empty_fields { "Ocultar campos vazios".to_owned() } else { format!("Mostrar {empty} campos vazios") };
+        let label = if s.empty_fields { "Ocultar campos vazios".to_owned() } else { if empty == 1 { "Mostrar 1 campo vazio".to_owned() } else { format!("Mostrar {empty} campos vazios") } };
         rows = rows.child(
             Button::new(label)
                 .variant(ButtonVariant::Ghost)

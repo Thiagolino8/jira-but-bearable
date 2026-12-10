@@ -300,3 +300,35 @@ fn news_in_the_same_frame_never_hides_a_batch_s_summary() {
     assert!(rt.state.toast_done());
     assert_eq!(notice(&rt), said("2 cards → sem responsável", false));
 }
+
+#[test]
+fn one_card_copied_is_said_in_the_singular() {
+    let mut rt = demo();
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
+    rt.state.toggle_mark(TOP);
+    rt.state.bulk_copy(false, &mut Tx::default());
+    assert_eq!(toast(&rt).as_deref(), Some("1 chave copiada"));
+    rt.state.bulk_copy(true, &mut Tx::default());
+    assert_eq!(toast(&rt).as_deref(), Some("1 link copiado"));
+}
+
+#[test]
+fn one_card_marked_is_said_in_the_singular() {
+    let mut rt = demo();
+    rt.state.toggle_mark(TOP);
+    rt.invalidate();
+    rt.frame(TICK);
+    let bar = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("bulk-bar") && !e.exiting).expect("bulk bar");
+    assert_eq!(bar.label.as_deref(), Some("Ações para 1 card marcado"));
+    // Each menu of the bar, open, is named for the one card.
+    for (key, said) in [("s", "Mover 1 card para"), ("a", "Responsável de 1 card")] {
+        typed(&mut rt, key);
+        advance(&mut rt, 0.5);
+        let labels: Vec<String> = rt.elements().into_iter().filter(|e| !e.exiting).filter_map(|e| e.label).collect();
+        assert!(labels.iter().any(|l| l == said), "{said:?} not in {labels:?}");
+        rt.state.menu = None;
+        rt.invalidate();
+        advance(&mut rt, 0.5);
+    }
+}

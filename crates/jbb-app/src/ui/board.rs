@@ -124,7 +124,7 @@ fn header(s: &App, shown: &Shown, lay: &Layout, l: &Look, layer: &mut Vec<El>) -
                 .center_y()
                 .cursor(rune::Cursor::Pointer)
                 .role("button")
-                .label(format!("{n} concluídos antigos escondidos. Mostrar"))
+                .label(if n == 1 { "1 concluído antigo escondido. Mostrar".to_owned() } else { format!("{n} concluídos antigos escondidos. Mostrar") })
                 .on_press(|s: &mut App| s.toggle_hide_old_done())
                 .child(text(format!("{n} {} há mais de {} dias", if n == 1 { "concluído" } else { "concluídos" }, crate::kanban::OLD_DONE_DAYS)).font(k.ty.small).color(k.c.text_faint))
                 .child(text("Mostrar").font(k.ty.small_medium).color(l.accent)),
