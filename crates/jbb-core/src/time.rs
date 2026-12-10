@@ -145,6 +145,29 @@ pub fn relative(at: i64, now: i64) -> String {
     if y == ny { format!("{d} {month}") } else { format!("{d} {month} {y}") }
 }
 
+/// The first second after `now` at which [`relative`]`(at, ·)` says something else; `None` when
+/// it never will (a date of another year).
+pub fn relative_changes_at(at: i64, now: i64) -> Option<i64> {
+    let delta = now - at;
+    if delta < 45 {
+        return Some(at + 45);
+    }
+    if delta < 3_600 {
+        return Some(at + (delta / 60).max(1) * 60 + 60);
+    }
+    if delta < 86_400 {
+        return Some(at + (delta / 3_600 + 1) * 3_600);
+    }
+    let days = delta / 86_400;
+    if days < 7 {
+        return Some(at + (days + 1) * 86_400);
+    }
+    // "12 mar" gains its year once the new year comes.
+    let (y, _, _) = civil_from_days(at.div_euclid(86_400));
+    let (ny, _, _) = civil_from_days(now.div_euclid(86_400));
+    (y == ny).then(|| days_from_civil(ny + 1, 1, 1) * 86_400)
+}
+
 /// "12 mar 2024, 14:05" in UTC offset `tz_secs` (the UI passes the local offset when it knows it).
 pub fn absolute(at: i64, tz_secs: i64) -> String {
     let t = at + tz_secs;
@@ -250,6 +273,24 @@ mod tests {
             ("next date", 86_100, 600, "2 jan 1970, 00:05"),
         ] {
             assert_eq!(absolute(timestamp, offset), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn relative_changes_exactly_when_said() {
+        let at = 1_700_000_000;
+        // Every second over the first two days, then a few later moments and the new year.
+        let nows = (at - 100..at + 2 * 86_400).chain([at + 3 * 86_400 + 7, at + 6 * 86_400 + 1, at + 8 * 86_400, at + 400 * 86_400]);
+        for now in nows {
+            let said = relative(at, now);
+            match relative_changes_at(at, now) {
+                Some(next) => {
+                    assert!(next > now, "{now}: {next}");
+                    assert_eq!(relative(at, next - 1), said, "{now}: same till {next}");
+                    assert_ne!(relative(at, next), said, "{now}: changed at {next}");
+                }
+                None => assert_eq!(relative(at, now + 10 * 365 * 86_400), said, "{now}"),
+            }
         }
     }
 }

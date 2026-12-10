@@ -697,3 +697,71 @@ fn development_items_read_again_stay_faded_till_the_new_ones_come() {
     advance(&mut rt, 1.0);
     assert!(at(&rt, 1.0));
 }
+
+/// The text of the element keyed `key`, or of its first descendant with text.
+fn text_of(rt: &Runtime<App>, key: &str) -> Option<String> {
+    let els = rt.elements();
+    let e = els.iter().find(|e| e.key.as_deref() == Some(key) && !e.exiting)?;
+    if let Some(t) = &e.text {
+        return Some(t.clone());
+    }
+    let inside = format!("{}/", e.path);
+    els.iter().filter(|d| d.path.starts_with(&inside) && !d.exiting).find_map(|d| d.text.clone())
+}
+
+#[test]
+fn the_times_on_the_list_move_on_with_the_clock_in_a_window_left_alone() {
+    let mut rt = demo();
+    let req = rt.state.inbox.req();
+    deliver(&mut rt, Ev::Inbox { req, data: Ok(Box::default()), cached: false });
+    // Read now, one of its cards changed 43 s ago: "agora", both.
+    let key = rt.state.visible_keys()[3].clone();
+    let cards = mine_with(&rt, &key, |c| c.updated_ms = testing::clock() - 43_000);
+    let req = rt.state.lists["mine"].req;
+    list_answer(&mut rt, "mine", req, cards);
+    advance(&mut rt, 1.0);
+    let age = |rt: &Runtime<App>| text_of(rt, &format!("row-{key}")).and_then(|_| {
+        let els = rt.elements();
+        let row = els.iter().find(|e| e.key.as_deref() == Some(&format!("row-{key}")) && !e.exiting)?.path.clone() + "/";
+        els.iter().filter(|e| e.path.starts_with(&row) && !e.exiting).filter_map(|e| e.text.clone()).find(|t| t == "agora" || t.ends_with(" min"))
+    });
+    assert_eq!(text_of(&rt, "list-status").as_deref(), Some("atualizado agora"));
+    assert_eq!(age(&rt).as_deref(), Some("agora"));
+    // A minute on, nothing else happening: the window wakes for them, and only for them.
+    let frames = left_alone(&mut rt, 60.0);
+    assert!(frames < 10, "a window left alone, not drawing all along: {frames} frames");
+    assert_eq!(text_of(&rt, "list-status").as_deref(), Some("atualizado há 1 min"));
+    assert_eq!(age(&rt).as_deref(), Some("1 min"));
+    // And again for the next change.
+    left_alone(&mut rt, 65.0);
+    assert_eq!(text_of(&rt, "list-status").as_deref(), Some("atualizado há 2 min"));
+    assert_eq!(age(&rt).as_deref(), Some("2 min"));
+}
+
+#[test]
+fn the_open_cards_times_move_on_with_the_clock_in_a_window_left_alone() {
+    let mut rt = demo();
+    let req = rt.state.inbox.req();
+    deliver(&mut rt, Ev::Inbox { req, data: Ok(Box::default()), cached: false });
+    let req = rt.state.lists["mine"].req;
+    let cards = rt.state.lists["mine"].cards.clone();
+    list_answer(&mut rt, "mine", req, cards);
+    // An hour on, Jira reads it changed 44 s ago, with a comment made then.
+    testing::set_clock(testing::clock() + 3_600_000);
+    let now = testing::clock();
+    let mut d = detail(&rt, TOP);
+    d.card.updated_ms = now - 44_000;
+    let mut comment = d.comments[0].clone();
+    comment.created_ms = now - 44_000;
+    d.comments = vec![comment.clone()];
+    deliver(&mut rt, from_jira(d));
+    advance(&mut rt, 1.0);
+    let said = |rt: &Runtime<App>, what: &str| rt.elements().iter().filter_map(|e| e.text.clone()).find(|t| t.contains(what));
+    let when = |rt: &Runtime<App>| rt.elements().iter().filter(|e| e.path.contains(&format!("comment-{}", comment.id))).filter_map(|e| e.text.clone()).find(|t| t == "agora" || t.ends_with(" min"));
+    assert!(said(&rt, "· atualizado").is_some_and(|t| t.ends_with("atualizado agora")), "{:?}", said(&rt, "· atualizado"));
+    assert_eq!(when(&rt).as_deref(), Some("agora"));
+    let frames = left_alone(&mut rt, 30.0);
+    assert!(frames < 10, "a window left alone, not drawing all along: {frames} frames");
+    assert!(said(&rt, "· atualizado").is_some_and(|t| t.ends_with("atualizado há 1 min")), "{:?}", said(&rt, "· atualizado"));
+    assert_eq!(when(&rt).as_deref(), Some("1 min"));
+}

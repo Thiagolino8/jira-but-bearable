@@ -48,7 +48,7 @@ pub fn view(s: &App, l: &Look, room: f32, layer: &mut Vec<El>) {
     };
     let body = match (waiting, p.tab) {
         (Some((key, words)), _) => col().w_full().px(20.0).py(16.0).child(pending::note(l, key, words)),
-        (None, PrTab::Overview) => scrolled("pr-overview", reading(p, l, |v| overview(v, l))),
+        (None, PrTab::Overview) => scrolled("pr-overview", reading(p, l, |v| overview(v, s.wall_secs(), l))),
         (None, PrTab::Checks) => scrolled("pr-checks", reading(p, l, |v| checks(v, l))),
         (None, PrTab::Files) => files(s, p, l),
     };
@@ -122,9 +122,8 @@ fn heading(l: &Look, words: &str) -> El {
     text(words.to_owned()).font(l.k.ty.small_medium).color(l.k.c.text_muted).role("heading")
 }
 
-fn overview(v: &PrView, l: &Look) -> El {
+fn overview(v: &PrView, now: i64, l: &Look) -> El {
     let k = &l.k;
-    let now = time::now();
     let files = if v.changed_files == 1 { "1 arquivo".to_owned() } else { format!("{} arquivos", v.changed_files) };
     let chips = row()
         .key("pr-chips")

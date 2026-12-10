@@ -353,7 +353,7 @@ fn head(s: &App, c: &Card, d: Option<&Detail>, l: &Look, layer: &mut Vec<El>) ->
         }
         let due = match pending("duedate") {
             Some(text) => (!text.is_empty()).then_some(text),
-            None => d.due.as_deref().map(due_label),
+            None => d.due.as_deref().map(|due| due_label(due, s.wall_secs())),
         };
         if let Some(due) = due.or_else(|| open_here("duedate").then(|| "—".to_owned())) {
             props = props.child(editing_chip("duedate", format!("Prazo: {due}"), fact("due-chip", "Prazo", due)));
@@ -365,8 +365,8 @@ fn head(s: &App, c: &Card, d: Option<&Detail>, l: &Look, layer: &mut Vec<El>) ->
         props = props.child(editing_chip("labels", format!("Rótulos: {}", c.labels.join(", ")), labels));
     }
     layer.append(&mut layer_edits);
-    let reporter = c.reporter.as_ref().map_or_else(String::new, |u| format!("Criado por {} {} · ", u.name, crate::ui::list::ago(c.created())));
-    let stamp = text(format!("{reporter}atualizado {}", crate::ui::list::ago(c.updated()))).font(k.ty.small).color(k.c.text_faint);
+    let reporter = c.reporter.as_ref().map_or_else(String::new, |u| format!("Criado por {} {} · ", u.name, crate::ui::list::ago(c.created(), s.wall_secs())));
+    let stamp = text(format!("{reporter}atualizado {}", crate::ui::list::ago(c.updated(), s.wall_secs()))).font(k.ty.small).color(k.c.text_faint);
     let triage = triage_bar(s, c, l, layer);
     let shortcuts = super::show_shortcuts(s).then(|| {
         let mut shortcuts: Vec<(&[&str], &str)> = vec![
@@ -465,16 +465,26 @@ fn format_points(p: f64) -> String {
     if p.fract() == 0.0 { format!("{p:.0}") } else { format!("{p:.1}") }
 }
 
-fn due_label(due: &str) -> String {
+/// "hoje", "amanhã", "em 3 dias", "2 d (atrasado)", "12 mar 2027": when `due` is, at `now`.
+pub fn due_label(due: &str, now: i64) -> String {
     let Some(at) = time::parse(due) else { return due.to_owned() };
-    let days = (at - time::now()).div_euclid(86_400) + 1;
+    let days = (at - now).div_euclid(86_400) + 1;
     match days {
         0 => "hoje".into(),
         1 => "amanhã".into(),
-        d if d < 0 => format!("{} (atrasado)", time::relative(at, time::now())),
+        d if d < 0 => format!("{} (atrasado)", time::relative(at, now)),
         d if d < 7 => format!("em {d} dias"),
         _ => time::absolute(at, 0).split(',').next().unwrap_or(due).to_owned(),
     }
+}
+
+/// When [`due_label`] next says something else, from `now`: the next turn of a day before the
+/// due date, and while it's overdue, the next change of how long ago it was.
+pub fn due_changes_at(due: &str, now: i64) -> Option<i64> {
+    let at = time::parse(due)?;
+    let day = now + (at - now).rem_euclid(86_400) + 1;
+    let overdue = (at - now).div_euclid(86_400) + 1 < 0;
+    Some(if overdue { time::relative_changes_at(at, now).map_or(day, |r| r.min(day)) } else { day })
 }
 
 fn section(l: &Look, key: &str, title: &str, count: Option<usize>) -> El {
@@ -775,7 +785,7 @@ fn reading(s: &App, d: &Detail, l: &Rc<Look>, layer: &mut Vec<El>) -> El {
         let name = who.map_or("Alguém".to_owned(), |u| u.name.clone());
         let av = who.map_or_else(|| theme::nobody(l, 26.0), |u| theme::avatar(l, &u.account_id, &u.name, 26.0));
         let id = cm.id.clone();
-        let when = text(format!("{}{}", time::relative(cm.created(), time::now()), if cm.edited { " · editado" } else { "" })).font(k.ty.small).color(k.c.text_faint);
+        let when = text(format!("{}{}", time::relative(cm.created(), s.wall_secs()), if cm.edited { " · editado" } else { "" })).font(k.ty.small).color(k.c.text_faint);
         page = page.child(stale(
             row()
                 .key(format!("comment-{}", cm.id))
@@ -857,7 +867,7 @@ fn development(s: &App, c: &Card, l: &Look) -> Option<El> {
                             .gap(3.0)
                             .children((kind == DevelopmentKind::Build && !d.items.is_empty())
                                 .then(|| faint("Execuções vinculadas".into())))
-                            .children(d.items.iter().enumerate().map(|(i, item)| development_item(kind, i, item, l)))
+                            .children(d.items.iter().enumerate().map(|(i, item)| development_item(kind, i, item, s.wall_secs(), l)))
                             .children(d.items.is_empty().then(|| faint("O Jira não retornou itens para esta categoria.".into())))
                             .children(d.partial.then(|| faint("O Jira retornou uma lista parcial.".into()))),
                     });
@@ -873,7 +883,7 @@ fn development(s: &App, c: &Card, l: &Look) -> Option<El> {
             ].into_iter().flatten().collect::<Vec<_>>().join(" · ");
             let rows = [
                 activity(DevelopmentKind::Branch, d.branches, "ramificação", "ramificações", None),
-                activity(DevelopmentKind::Commit, d.commits, "commit", "commits", d.last_commit.map(|at| time::relative(at, time::now()))),
+                activity(DevelopmentKind::Commit, d.commits, "commit", "commits", d.last_commit.map(|at| time::relative(at, s.wall_secs()))),
                 activity(DevelopmentKind::PullRequest, d.pull_requests, "pull request", "pull requests", pr_state.map(str::to_owned)),
                 activity(DevelopmentKind::Build, d.builds, "compilação", "compilações", (!builds.is_empty()).then_some(builds)),
             ];
@@ -919,7 +929,7 @@ fn development_state(state: &str) -> &str {
     }
 }
 
-fn development_item(kind: DevelopmentKind, i: usize, item: &DevelopmentItem, l: &Look) -> El {
+fn development_item(kind: DevelopmentKind, i: usize, item: &DevelopmentItem, now: i64, l: &Look) -> El {
     let k = &l.k;
     let reference = item.reference.as_deref().and_then(|r| match kind {
         DevelopmentKind::Branch => Some(format!("Último commit {r}")),
@@ -932,7 +942,7 @@ fn development_item(kind: DevelopmentKind, i: usize, item: &DevelopmentItem, l: 
         item.source.clone(),
         item.branches.as_ref().map(|(from, to)| format!("{from} → {to}")),
         item.author.clone(),
-        item.updated.map(|at| time::relative(at, time::now())),
+        item.updated.map(|at| time::relative(at, now)),
         item.approved.map(|(approved, total)| format!("{approved}/{total} aprovaram")),
         item.files.map(|n| format!("{n} {}", if n == 1 { "arquivo" } else { "arquivos" })),
     ].into_iter().flatten().collect::<Vec<_>>().join(" · ");
@@ -1184,5 +1194,29 @@ mod tests {
         assert_eq!(labels, ["#42 Pagamentos", "#7 Pagamentos", "Pagamentos #42", "Outro"]);
         let labels = board_labels(&[b(42, "Pagamentos"), b(7, "Pagamentos"), b(77, "#42 Pagamentos")]);
         assert_eq!(labels, ["#42 Pagamentos", "#7 Pagamentos", "#77 #42 Pagamentos"]);
+    }
+}
+
+#[cfg(test)]
+mod due_tests {
+    use super::*;
+
+    #[test]
+    fn a_due_date_s_label_changes_exactly_when_its_time_says() {
+        let due = "2027-01-20";
+        let at = time::parse(due).expect("a date");
+        // Every 7 s from ten days before to ten days after, each second near the day's turn. The
+        // labels only move on (never back to one said before): the same a second before `next`,
+        // the same all along. At `next` it may say the same still (a day's turn far off).
+        let nows = (at - 10 * 86_400..at + 10 * 86_400).step_by(7).chain(at - 86_400 - 5..at - 86_400 + 5);
+        let mut changed = 0;
+        for now in nows {
+            let said = due_label(due, now);
+            let next = due_changes_at(due, now).expect("a date");
+            assert!(next > now, "{now}: {next}");
+            assert_eq!(due_label(due, next - 1), said, "{now}: same till {next}");
+            changed += usize::from(due_label(due, next) != said);
+        }
+        assert!(changed > 0);
     }
 }
