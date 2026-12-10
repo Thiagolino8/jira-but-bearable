@@ -122,7 +122,7 @@ pub fn pane(s: &App, l: &Rc<Look>, layer: &mut Vec<El>) -> El {
         .border_sides([0.0, 1.0, 0.0, 0.0], k.c.border_weak)
         .child(header)
         .child(pending::sweep(l, "list-sweep", shown.refreshing(), "Atualizando a lista"))
-        .child(pending::of_list("list-body", &s.current, body))
+        .child(pending::of_list("list-body", &s.current, s.opening(), body))
 }
 
 /// The funnel next to the list's title: a menu of every value the list's cards have, by

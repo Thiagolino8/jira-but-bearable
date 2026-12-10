@@ -477,6 +477,8 @@ pub fn filter_view(f: &Filter) -> String {
 pub struct Development {
     pub asked: f64,
     pub jira: Option<Result<DevelopmentSummary, String>>,
+    /// Jira's summary asked for and not yet answered (`jira` holds the last one meanwhile).
+    pub jira_reading: bool,
     pub github: Option<Result<jbb_core::github::Found, String>>,
     pub expanded: Option<DevelopmentKind>,
     pub items: HashMap<DevelopmentKind, DevelopmentReading>,
@@ -723,6 +725,10 @@ pub struct App {
     kanban_early: Option<Vec<crate::kanban::Edit>>,
     /// The panel with the selected card beside the board.
     pub board_detail: bool,
+    /// A list just opened: what it shows comes in whole in the commit that opens it (see
+    /// `pending::of_list`), till the `poll` after it's drawn (`opening_drawn`).
+    opening: bool,
+    opening_drawn: std::cell::Cell<bool>,
     /// The card being dragged on the board.
     pub dragging: Option<Dragging>,
     /// Where each column of the board was last drawn, in window points: its id, left and right.
@@ -911,6 +917,8 @@ impl App {
             kanban: crate::kanban::Prefs::default(),
             kanban_early: Some(Vec::new()),
             board_detail: false,
+            opening: false,
+            opening_drawn: std::cell::Cell::new(false),
             dragging: None,
             col_spans: std::cell::RefCell::new(Vec::new()),
             board_rect: std::cell::Cell::new(None),
@@ -1267,6 +1275,17 @@ impl App {
     // -----------------------------------------------------------------------------------------
     // Navigation
 
+    /// Whether the open list was just opened (see `opening`), for the view drawing it.
+    pub fn opening(&self) -> bool {
+        self.opening_drawn.set(self.opening);
+        self.opening
+    }
+
+    /// Once the list opened is on screen, what changes in it moves as usual again.
+    pub fn opened_drawn(&mut self) -> bool {
+        self.opening_drawn.take() && std::mem::take(&mut self.opening)
+    }
+
     pub fn open_view(&mut self, id: &str, tx: &mut Tx) {
         // A view that no longer exists (a filter of the previous account) falls back to "mine".
         let Some(v) = self.view(id).or_else(|| self.view(MY_WORK)).cloned() else { return };
@@ -1274,6 +1293,7 @@ impl App {
         let narrowed_work = self.current == ALL_WORK && v.id == MY_WORK;
         if !same {
             self.engine.clear_prefetch(); // the old list's prefetching no longer helps
+            self.opening = true;
         }
         // Reopening the same list (its first content arriving) keeps the filter menu open.
         self.current = v.id.clone();
@@ -2097,7 +2117,9 @@ impl App {
             return None;
         }
         let (issue, key, project, summary) = (lookup.to_owned(), c.key.clone(), c.project_key.clone(), c.summary.clone());
-        self.development.entry(issue.clone()).or_default().asked = self.now;
+        let p = self.development.entry(issue.clone()).or_default();
+        p.asked = self.now;
+        p.jira_reading = is_issue_id(&issue); // the only ones the engine asks Jira about
         self.development_waiting = Some(issue.clone());
         self.development_asked.insert(issue.clone());
         self.engine.send(Cmd::Development { issue, key, project, summary });
@@ -3014,6 +3036,7 @@ impl App {
                 self.development_asked.remove(&issue);
                 if let Some(p) = self.development.get_mut(&issue) {
                     p.asked = f64::NEG_INFINITY;
+                    p.jira_reading = false;
                 }
             }
             Ev::DevelopmentSummary { issue, summary } => {
@@ -3025,6 +3048,7 @@ impl App {
                         p.items.clear();
                     }
                     p.jira = Some(summary);
+                    p.jira_reading = false;
                     if refreshed && let Some(kind) = p.expanded {
                         self.request_development_items(&issue, kind);
                     }
@@ -3042,6 +3066,7 @@ impl App {
                 self.development_asked.remove(&issue);
                 if let Some(p) = self.development.get_mut(&issue) {
                     p.github = found.transpose();
+                    p.jira_reading = false; // sent after the summary: none is coming any more
                 }
             }
             Ev::Inbox { req, data, cached } => {

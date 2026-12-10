@@ -2,7 +2,7 @@
 //! sweep under a header while what it shows is read again, and small loaders on the parts of a
 //! card still on their way to Jira.
 
-use rune::{Anim, El, LoopSpec, Spring, Transition, col, el, row, text};
+use rune::{Anim, El, LoopSpec, Spring, col, el, row, text};
 use rune_kit::Loader;
 
 use crate::state::{CardSync, Sync};
@@ -17,16 +17,27 @@ const LIST_ENTER: Spring = Spring::new(0.3, 0.0);
 
 /// What list `list` shows in `pane` (its rows or board, their skeleton, its empty state), as one
 /// piece of its own: another list opened takes it away at once, never left fading out under the
-/// new list's title as if it were that list's cards read again. It comes in at once too, as the
-/// pane's body always did: what's in it fades on its own (a skeleton, cards read again).
-pub fn of_list(pane: &str, list: &str, body: El) -> El {
-    col().key(format!("{pane}-of-{list}")).w_full().grow(1.0).min_h(0.0).min_w(0.0).transition_motion(Anim::INSTANT, Anim::INSTANT).child(body)
+/// new list's title as if it were that list's cards read again. It comes in at once too, whole,
+/// in the commit that opens it (`opening`): cards kept from the cache already in the tone of
+/// being read again, never at full tone nor fading in from nothing first.
+pub fn of_list(pane: &str, list: &str, opening: bool, body: El) -> El {
+    let e = col().key(format!("{pane}-of-{list}")).w_full().grow(1.0).min_h(0.0).min_w(0.0).transition_motion(Anim::INSTANT, Anim::INSTANT);
+    if opening { e.instant_changes() } else { e }.child(body)
 }
 
 /// `e` comes in with the usual fade and goes at once: a pane of cards (the list's, the board's)
 /// swapped for another never lingers, faded, beside or under what took its place.
 pub fn leaves_at_once(e: El) -> El {
     e.transition_motion(LIST_ENTER, Anim::INSTANT)
+}
+
+/// How a sign of waiting goes once the reading is over: the usual fade out (`SETTLE`'s 0.24 s).
+const SIGN_EXIT: Spring = Spring::new(0.24, 0.0);
+
+/// `e`, a sign that what's shown is read again (the sweep, the note, a loader): whole, with all
+/// it holds, the frame the reading starts, as the cards fade; it fades out once over.
+pub fn sign_at_once(e: El) -> El {
+    e.instant_changes().transition_motion(Anim::INSTANT, SIGN_EXIT)
 }
 
 /// One breath of a skeleton, in seconds.
@@ -72,8 +83,8 @@ pub fn sweep(l: &Look, key: &str, on: bool, label: &str) -> El {
         .h_full()
         .radius(1.0)
         .fill(l.accent.alpha(0.75))
-        .looping(LoopSpec::slide(1.3, [-1.0, 0.0], [3.4, 0.0]))
-        .transition(Transition::opacity());
+        .looping(LoopSpec::slide(1.3, [-1.0, 0.0], [3.4, 0.0]));
+    let run = sign_at_once(run);
     track.role("progressbar").label(label.to_owned()).child(run)
 }
 
@@ -114,15 +125,15 @@ pub fn sync_said(sync: CardSync) -> Option<String> {
 /// A faint loader and a word beside it: "atualizando", "procurando".
 pub fn note(l: &Look, key: &str, words: &str) -> El {
     let k = &l.k;
-    row()
+    let note = row()
         .key(key.to_owned())
         .gap(6.0)
         .center_y()
         .role("progressbar")
         .label(words.to_owned())
         .child(Loader::new().size(12.0).build(k).a11y_hidden())
-        .child(text(words.to_owned()).font(k.ty.small).color(k.c.text_faint).a11y_hidden())
-        .transition(Transition::opacity())
+        .child(text(words.to_owned()).font(k.ty.small).color(k.c.text_faint).a11y_hidden());
+    sign_at_once(note)
 }
 
 // ---------------------------------------------------------------------------------------------

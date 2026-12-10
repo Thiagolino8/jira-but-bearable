@@ -67,7 +67,7 @@ pub fn pane(s: &App, l: &Look, cx: &Cx<App>, layer: &mut Vec<El>) -> El {
         .fill(k.c.bg_base)
         .child(header(s, &shown, &lay, l, layer))
         .child(pending::sweep(l, "board-sweep", shown.refreshing(), "Atualizando o quadro"))
-        .child(pending::of_list("board-body", &s.current, body))
+        .child(pending::of_list("board-body", &s.current, s.opening(), body))
 }
 
 /// The switch between the list and the board, above both.
@@ -550,7 +550,7 @@ fn card_el(s: &App, c: &Card, col_id: &str, unsure: bool, l: &Look) -> El {
     match s.dragging.as_ref().filter(|g| g.key == c.key) {
         // Where it was picked up from, faded: the card itself goes with the pointer (see `pane`).
         Some(g) if g.lifted => card(s, c, col_id, selected, sync, false, l).opacity(0.35).cursor(rune::Cursor::Grabbing),
-        _ => memo(format!("bcard-{}", c.key), (c, s.display_status(c), col_id, selected, sync, compact, unsure, l.stamp), || card(s, c, col_id, selected, sync, unsure, l)),
+        _ => memo(format!("bcard-{}", c.key), (c, s.display_status(c), col_id, selected, sync, compact, unsure, &s.current, l.stamp), || card(s, c, col_id, selected, sync, unsure, l)),
     }
 }
 
@@ -610,7 +610,9 @@ fn card(s: &App, c: &Card, col_id: &str, selected: bool, sync: CardSync, unsure:
     let displayed = s.display_card(c);
     face(&displayed, selected, sync, s.kanban.compact, unsure, l)
         .key(format!("bcard-{}", c.key))
-        .matched(format!("bcard-{}", c.key))
+        // Flies between columns of one list; another list's copy, drawn whole, would fly in
+        // above the faded board it opens to (so `card_el`'s memo knows the list too).
+        .matched(format!("bcard-{}-{}", s.current, c.key))
         .hover_fill(k.c.hover)
         .cursor(rune::Cursor::Grab)
         .focusable(true)
