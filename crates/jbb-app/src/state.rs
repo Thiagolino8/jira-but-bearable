@@ -3151,6 +3151,17 @@ impl App {
             Ev::Filters(f) => {
                 self.filters = f;
                 self.rebuild_views();
+                // A filter gone from Jira (deleted, or no longer a favourite): its reading counts
+                // for nothing now (its answer is dropped), and its list, open, leaves for one that is.
+                let gone: Vec<String> = self.lists.keys().filter(|id| id.starts_with("filter-") && self.view(id).is_none()).cloned().collect();
+                for id in &gone {
+                    if let Some(l) = self.lists.get_mut(id) {
+                        l.loading = false;
+                    }
+                }
+                if self.view(&self.current).is_none() {
+                    self.open_view(MY_WORK, tx);
+                }
                 // A filter edited in Jira since: the list showing it, or reading it, runs its
                 // query now (the answer to the old one is dropped, and none would come else).
                 let edited: Vec<String> = self.lists.iter().filter(|(id, l)| (**id == self.current || l.loading) && self.view(id).is_some_and(|v| v.kind == ViewKind::Filter && !l.jql.is_empty() && v.jql != l.jql)).map(|(id, _)| id.clone()).collect();

@@ -724,3 +724,24 @@ fn a_filter_edited_in_jira_after_its_list_was_read_shows_the_old_cards_as_read_a
     let at = drawn(&rt, &row).expect("the old query's card");
     assert!((at - crate::ui::pending::STALE).abs() < 0.01, "the old query's card at {at}, the frame its new one is asked for");
 }
+
+#[test]
+fn a_favourite_filter_gone_from_jira_while_open_leaves_for_a_list_that_is() {
+    let mut rt = demo();
+    let filter = jbb_core::model::Filter { id: "10001".into(), name: "Meu filtro".into(), jql: "project = PAG".into() };
+    let id = crate::state::filter_view(&filter);
+    deliver(&mut rt, Ev::Filters(vec![filter]));
+    rt.update(|s, tx| s.open_view(&id, tx));
+    advance(&mut rt, TICK);
+    let req = rt.state.lists[&id].req;
+    assert!(rt.state.lists[&id].loading);
+    // Unstarred (or deleted) in Jira while read: its answer counts for nothing now.
+    deliver(&mut rt, Ev::Filters(Vec::new()));
+    let cards = rt.state.lists["mine"].cards.clone();
+    deliver(&mut rt, Ev::List { id: id.clone(), jql: "project = PAG".into(), req, cards: Ok(cards), projects: None });
+    assert!(rt.state.view(&rt.state.current).is_some(), "showing {:?}, a list gone", rt.state.current);
+    assert!(rt.state.lists.get(&id).is_none_or(|l| !l.loading), "read for ever");
+    let before = rt.state.current.clone();
+    typed(&mut rt, "]");
+    assert_ne!(rt.state.current, before, "] walks the lists");
+}
