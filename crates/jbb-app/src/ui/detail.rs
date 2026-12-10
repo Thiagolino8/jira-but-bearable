@@ -839,11 +839,15 @@ fn development(s: &App, c: &Card, l: &Look) -> Option<El> {
                         .child(icon(if expanded { &theme::CHEVRON_DOWN } else { &theme::CHEVRON_RIGHT }, 12.0).color(k.c.icon_faint).a11y_hidden())
                         .child(text(label).font(k.ty.ui).color(k.c.text_base))
                         .children(detail.map(faint));
-                    let items = expanded.then(|| match p.items.get(&kind).map(|r| &r.answer) {
+                    let items = expanded.then(|| match p.items.get(&kind).map(|r| (&r.answer, r.reading)) {
                         None => faint("O Jira não indicou uma integração para listar esses itens.".into()),
-                        Some(None) => pending::note(l, "development-loading", "Carregando itens"),
-                        Some(Some(Err(e))) => faint(e.clone()),
-                        Some(Some(Ok(d))) => col()
+                        Some((None, _)) => pending::note(l, "development-loading", "Carregando itens"),
+                        Some((Some(Err(e)), _)) => faint(e.clone()),
+                        // The last list, faded while it's read again, like the summary above.
+                        Some((Some(Ok(d)), reading)) => col()
+                            .key(format!("development-{kind:?}-items"))
+                            .opacity(if reading { pending::STALE } else { 1.0 })
+                            .transition(Transition::opacity())
                             .w_full()
                             .gap(3.0)
                             .children((kind == DevelopmentKind::Build && !d.items.is_empty())

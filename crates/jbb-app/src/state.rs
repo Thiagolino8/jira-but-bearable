@@ -490,7 +490,10 @@ pub struct Development {
 pub struct DevelopmentReading {
     pub req: u64,
     pub asked: f64,
+    /// The last answer: a list stays (faded) while it's read again, till the new one comes.
     pub answer: Option<Result<DevelopmentItems, String>>,
+    /// Asked for and not answered yet.
+    pub reading: bool,
 }
 
 impl Development {
@@ -2106,14 +2109,16 @@ impl App {
     fn request_development_items(&mut self, issue: &str, kind: DevelopmentKind) {
         let Some(p) = self.development.get_mut(issue) else { return };
         if p.items.get(&kind).is_some_and(|reading| {
-            reading.answer.is_none() || (reading.answer.as_ref().is_some_and(Result::is_ok) && self.now - reading.asked < DEVELOPMENT_KEPT)
+            reading.reading || (reading.answer.as_ref().is_some_and(Result::is_ok) && self.now - reading.asked < DEVELOPMENT_KEPT)
         }) {
             return;
         }
         let Some(providers) = p.jira.as_ref().and_then(|r| r.as_ref().ok()).and_then(|d| d.providers.get(&kind)) else { return };
         self.development_req += 1;
         let req = self.development_req;
-        p.items.insert(kind, DevelopmentReading { req, asked: self.now, answer: None });
+        // The last list stays till the new one comes; a failure doesn't (the loader says it's read).
+        let answer = p.items.remove(&kind).and_then(|r| r.answer).filter(Result::is_ok);
+        p.items.insert(kind, DevelopmentReading { req, asked: self.now, answer, reading: true });
         self.engine.send(Cmd::DevelopmentItems { issue: issue.to_owned(), kind, req, providers: providers.clone() });
     }
 
@@ -3078,6 +3083,7 @@ impl App {
             Ev::DevelopmentItems { issue, kind, req, result } => {
                 if let Some(reading) = self.development.get_mut(&issue).and_then(|p| p.items.get_mut(&kind)).filter(|r| r.req == req) {
                     reading.answer = Some(result);
+                    reading.reading = false;
                 }
             }
             Ev::PullRequest { url, req, result } => self.pr_arrived(&url, req, result),
