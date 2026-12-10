@@ -2366,6 +2366,9 @@ impl App {
         if l.jql != jql {
             l.jql.clone_from(&jql);
             l.fetched_ms = 0;
+            // Another query's cards under the new one's title: already faded, as when the
+            // search is opened from another list (`open_view`).
+            self.opening = true;
         }
         let reconcile = self.reconcile();
         self.search_stale = false; // asked now, as it is
