@@ -745,3 +745,36 @@ fn a_favourite_filter_gone_from_jira_while_open_leaves_for_a_list_that_is() {
     typed(&mut rt, "]");
     assert_ne!(rt.state.current, before, "] walks the lists");
 }
+
+#[test]
+fn a_list_filtered_to_nothing_says_so_still_when_read_again_fails() {
+    use crate::filters::Dim;
+    let mut rt = demo();
+    go_to(&mut rt, "sprint");
+    let at = rt.state.filter_at();
+    let mut picked = false;
+    'outer: for s in rt.state.filter_choices(Dim::Status).to_vec() {
+        let mut f = crate::filters::Filters::default();
+        f.apply(&f.toggle_edit(Dim::Status, &s));
+        for a in rt.state.filter_choices(Dim::Assignee).to_vec() {
+            let mut both = f.clone();
+            both.apply(&both.toggle_edit(Dim::Assignee, &a));
+            if rt.state.cards().iter().all(|c| !both.matches(c)) {
+                rt.state.toggle_filter(&at, Dim::Status, &s);
+                rt.state.toggle_filter(&at, Dim::Assignee, &a);
+                picked = true;
+                break 'outer;
+            }
+        }
+    }
+    assert!(picked);
+    rt.invalidate();
+    rt.frame(TICK);
+    assert!(rt.state.rows.is_empty() && !rt.state.cards().is_empty());
+    rt.state.refresh();
+    let l = rt.state.list().unwrap();
+    let (jql, req) = (l.jql.clone(), l.req);
+    deliver(&mut rt, Ev::List { id: "sprint".into(), jql, req, cards: Err("sem rede".into()), projects: None });
+    let said: Vec<String> = rt.elements().into_iter().filter(|e| e.path.contains("list-empty")).filter_map(|e| e.text).collect();
+    assert!(said.iter().any(|t| t == "Nenhum card com estes filtros"), "{} cards kept, said {said:?}", rt.state.cards().len());
+}

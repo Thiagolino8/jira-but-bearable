@@ -530,7 +530,8 @@ fn empty(s: &App, l: &Look) -> El {
     let k = &l.k;
     let list = s.list();
     let (title, body) = match list {
-        Some(x) if x.error.is_some() => ("Não deu para carregar", x.error.clone().unwrap_or_default()),
+        // Cards kept from before the failure, all filtered out: the filters are what hides them.
+        Some(x) if x.error.is_some() && s.cards().is_empty() => ("Não deu para carregar", x.error.clone().unwrap_or_default()),
         Some(x) if x.loading && x.fetched_ms == 0 => ("Carregando…", String::new()),
         None => ("Carregando…", String::new()),
         _ if s.filter().is_some() && !s.cards().is_empty() => ("Nenhum card com estes filtros", "Mude os filtros (F) ou limpe-os para ver a lista toda.".to_owned()),
