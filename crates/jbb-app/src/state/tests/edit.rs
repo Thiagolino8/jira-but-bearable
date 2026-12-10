@@ -694,3 +694,25 @@ fn a_name_typed_in_the_person_picker_never_reads_nothing_found_before_jira_answe
     deliver(&mut rt, Ev::People { seq, result: Ok(Vec::new()) });
     assert!(said(&rt).iter().any(|t| t == "Nada encontrado."));
 }
+
+#[test]
+fn the_fields_read_again_say_so_without_fading_what_they_hold() {
+    let mut rt = demo_read();
+    fields_read(&mut rt, with_basics(vec![priority()]));
+    advance(&mut rt, 1.0);
+    assert_eq!(drawn(&rt, "fields-rereading"), None);
+    // Someone changed the card in Jira: a newer reading of it, and its fields read again. The
+    // last reading stays, whole, the heading saying it's read again.
+    let mut newer = detail(&rt, TOP);
+    newer.card.updated_ms += 1_000;
+    deliver(&mut rt, from_jira(newer));
+    advance(&mut rt, 1.0);
+    let req = editables_asked(&rt, TOP).expect("read again");
+    assert!(rt.state.editables_of(TOP).is_some_and(|e| e.reading()));
+    assert_eq!(drawn(&rt, "fields-rereading"), Some(1.0));
+    assert!(drawn(&rt, "field-priority").is_some_and(|o| o > 0.99), "the fields, whole");
+    // Jira answers: the note goes.
+    answer_fields(&mut rt, req, with_basics(vec![priority()]));
+    advance(&mut rt, 1.0);
+    assert_eq!(drawn(&rt, "fields-rereading"), None);
+}
