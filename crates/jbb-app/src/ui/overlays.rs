@@ -53,7 +53,8 @@ pub fn palette(s: &App, l: &Look, layer: &mut Vec<El>) {
         .build(k)
         .key("palette-input");
 
-    let busy = p.remote_pending || selectable < items.len();
+    // The cache's answer on its way (a short query asks Jira nothing) counts as searching too.
+    let busy = p.local_seq != p.seq || p.remote_pending || selectable < items.len();
     let field = row()
         .key("palette-field")
         .w_full()

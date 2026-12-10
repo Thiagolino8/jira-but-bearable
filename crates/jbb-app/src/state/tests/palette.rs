@@ -143,3 +143,13 @@ fn a_bare_colon_offers_nothing() {
     typed(&mut rt, "x");
     assert!(matches!(rt.state.palette_items(false)[..], [PaletteItem::Jql(ref q)] if q == "x"));
 }
+
+#[test]
+fn a_short_query_says_it_searches_till_the_cache_answers() {
+    let mut rt = demo();
+    palette(&mut rt, "zz");
+    let p = rt.state.palette.as_ref().expect("palette open");
+    assert!(p.local_seq != p.seq, "the cache's answer on its way");
+    assert!(rt.find("palette-busy").is_some(), "no sign of the search");
+    assert!(rt.find("pal-empty").is_none(), "\"Continue digitando…\" before the cache answered");
+}
