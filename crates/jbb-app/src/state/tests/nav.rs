@@ -629,3 +629,51 @@ fn the_development_summary_read_again_shows_faded_till_it_comes() {
     assert!(rt.state.development_reading(&issue));
     assert_eq!(drawn(&rt, "detail-development"), Some(1.0));
 }
+
+/// A saved filter as Jira has it, under the id the demo's tests give it.
+fn saved_filter(jql: &str) -> jbb_core::model::Filter {
+    jbb_core::model::Filter { id: "10001".into(), name: "Meu filtro".into(), jql: jql.into() }
+}
+
+const FILTER_KEPT: &str = "project = PAG ORDER BY rank";
+const FILTER_EDITED: &str = "project = PAG AND status = Done ORDER BY rank";
+
+/// Whether Jira is asked for list `id` with `jql`.
+fn list_asked(rt: &Runtime<App>, id: &str, jql: &str) -> bool {
+    rt.state.engine.waits(|c| matches!(c, crate::engine::Cmd::List { id: i, jql: j, .. } if i == id && j == jql))
+}
+
+#[test]
+fn a_filter_edited_in_jira_while_its_list_is_read_is_read_with_its_new_query() {
+    let mut rt = demo();
+    // The filters as the cache kept them; the filter opened, read with its query as kept.
+    deliver(&mut rt, Ev::Filters(vec![saved_filter(FILTER_KEPT)]));
+    let id = crate::state::filter_view(&saved_filter(FILTER_KEPT));
+    rt.update(|s, tx| s.open_view(&id, tx));
+    advance(&mut rt, TICK);
+    let req = rt.state.lists[&id].req;
+    // Jira's filters come, this one edited on the web meanwhile; then the old query's answer.
+    deliver(&mut rt, Ev::Filters(vec![saved_filter(FILTER_EDITED)]));
+    let cards = rt.state.lists[MY_WORK].cards.clone();
+    deliver(&mut rt, Ev::List { id: id.clone(), jql: FILTER_KEPT.into(), req, cards: Ok(cards), projects: None });
+    let l = &rt.state.lists[&id];
+    assert!(l.loading && l.jql == FILTER_EDITED && list_asked(&rt, &id, FILTER_EDITED), "left waiting for an answer that never comes: loading {}, query {:?}", l.loading, l.jql);
+}
+
+#[test]
+fn a_filter_edited_in_jira_after_its_list_was_read_shows_the_old_cards_as_read_again() {
+    let mut rt = demo();
+    deliver(&mut rt, Ev::Filters(vec![saved_filter(FILTER_KEPT)]));
+    let id = crate::state::filter_view(&saved_filter(FILTER_KEPT));
+    rt.update(|s, tx| s.open_view(&id, tx));
+    advance(&mut rt, TICK);
+    let cards = rt.state.lists[MY_WORK].cards.clone();
+    let req = rt.state.lists[&id].req;
+    list_answer(&mut rt, &id, req, cards);
+    assert!(!rt.state.lists[&id].loading);
+    // Jira's filters come with this one edited: its old query's cards are not its answer.
+    deliver(&mut rt, Ev::Filters(vec![saved_filter(FILTER_EDITED)]));
+    assert!(list_asked(&rt, &id, FILTER_EDITED), "the edited query asked for");
+    assert_eq!(rt.state.shown().cards, crate::state::ShownCards::Previous);
+    assert!(rt.state.shown().refreshing());
+}
