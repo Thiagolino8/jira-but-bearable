@@ -36,6 +36,21 @@ pub fn find(id: &str) -> Option<&'static View> {
     VIEWS.iter().find(|v| v.id == id)
 }
 
+/// Every built-in list the desktop opens: [`VIEWS`] and its own [`ALL_WORK`]. What reads them all
+/// (the cache at launch) goes through here, so none is left out.
+pub fn desktop() -> impl Iterator<Item = &'static View> {
+    VIEWS.iter().chain(std::iter::once(&ALL_WORK))
+}
+
+/// The projects that scope the lists, as one canonical set: sorted, each once. The same projects
+/// always make the same JQL (the cache's key for a list's answer), whatever order they came in.
+pub fn scope(keys: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut keys: Vec<String> = keys.into_iter().collect();
+    keys.sort_unstable();
+    keys.dedup();
+    keys
+}
+
 /// The view's JQL with `{projects}` filled in. Without known projects, the project clause becomes
 /// the view's `unscoped` clause, or is removed when the clause is empty.
 pub fn jql_for(view: &View, projects: &[String]) -> String {
@@ -69,5 +84,23 @@ mod tests {
             let projects: Vec<_> = projects.iter().map(|p| (*p).to_owned()).collect();
             assert_eq!(jql_for(find(view).unwrap(), &projects), expected, "{view}: {projects:?}");
         }
+    }
+
+    #[test]
+    fn the_same_projects_in_any_order_make_the_same_jql() {
+        let keys = |ks: &[&str]| ks.iter().map(|k| (*k).to_owned()).collect::<Vec<_>>();
+        let a = scope(keys(&["VUL", "ACC", "PROD", "ACC"]));
+        let b = scope(keys(&["ACC", "PROD", "VUL"]));
+        assert_eq!(a, keys(&["ACC", "PROD", "VUL"]));
+        for view in desktop().filter(|v| v.jql.contains("{projects}")) {
+            assert_eq!(jql_for(view, &a), jql_for(view, &b), "{}", view.id);
+        }
+    }
+
+    #[test]
+    fn the_desktop_reads_every_view_and_all_work() {
+        let ids: Vec<_> = desktop().map(|v| v.id).collect();
+        assert!(ids.contains(&ALL_WORK.id));
+        assert!(VIEWS.iter().all(|v| ids.contains(&v.id)));
     }
 }

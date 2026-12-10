@@ -204,7 +204,8 @@ fn a_new_query_asks_once_even_with_the_search_stale() {
     assert_eq!(rt.state.jql_seq(), before + 1);
     assert_eq!(rt.state.cards().len(), cards.len());
     assert!(rt.state.selected.is_none(), "the previous query's list doesn't take the selection");
-    advance(&mut rt, 0.25);
+    // Past the list's entrance: it comes in as a list of its own (see `pending::of_list`).
+    advance(&mut rt, 0.5);
     let row = rt.presented(&format!("row-{}", cards[0].key));
     assert!(row.is_some_and(|(_, o)| (o - 0.55).abs() < 0.01), "list row presentation: {row:?}");
     assert!(rt.find("list-skeleton").is_none());

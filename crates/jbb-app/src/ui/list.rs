@@ -114,8 +114,7 @@ pub fn pane(s: &App, l: &Rc<Look>, layer: &mut Vec<El>) -> El {
             )
             .scroll_bar(k)
     };
-    col()
-        .key("list-pane")
+    pending::leaves_at_once(col().key("list-pane"))
         .w(WIDTH)
         .h_full()
         .min_h(0.0)
@@ -123,7 +122,7 @@ pub fn pane(s: &App, l: &Rc<Look>, layer: &mut Vec<El>) -> El {
         .border_sides([0.0, 1.0, 0.0, 0.0], k.c.border_weak)
         .child(header)
         .child(pending::sweep(l, "list-sweep", shown.refreshing(), "Atualizando a lista"))
-        .child(body)
+        .child(pending::of_list("list-body", &s.current, body))
 }
 
 /// The funnel next to the list's title: a menu of every value the list's cards have, by

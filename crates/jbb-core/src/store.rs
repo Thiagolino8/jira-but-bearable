@@ -290,8 +290,26 @@ impl Store {
     pub fn list(&self, name: &str, jql: &str) -> Option<(Vec<Card>, i64)> {
         let (keys, at): (String, i64) =
             self.conn.prepare_cached("SELECT keys, fetched_ms FROM list WHERE name = ?1 AND jql = ?2").ok()?.query_row([name, jql], |r| Ok((r.get(0)?, r.get(1)?))).ok()?;
-        let entries: Vec<(String, String)> = serde_json::from_str(&keys).ok()?;
-        Some((self.cards_for(entries.iter().map(|(key, id)| (key.as_str(), Some(id.as_str()).filter(|id| !id.is_empty())))), at))
+        Some((self.list_cards(&keys)?, at))
+    }
+
+    /// A list's answer to `jql`, else its latest answer to another query (the list rescoped, or
+    /// its JQL written another way by an older version): the cards, when they were fetched (ms),
+    /// and whether they answered `jql` itself.
+    pub fn list_or_latest(&self, name: &str, jql: &str) -> Option<(Vec<Card>, i64, bool)> {
+        let (keys, at, exact): (String, i64, bool) = self
+            .conn
+            .prepare_cached("SELECT keys, fetched_ms, jql = ?2 FROM list WHERE name = ?1 ORDER BY jql = ?2 DESC, fetched_ms DESC LIMIT 1")
+            .ok()?
+            .query_row([name, jql], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .ok()?;
+        Some((self.list_cards(&keys)?, at, exact))
+    }
+
+    /// The cards of a list's stored `keys` (JSON [[key, issue id], ...]), in order.
+    fn list_cards(&self, keys: &str) -> Option<Vec<Card>> {
+        let entries: Vec<(String, String)> = serde_json::from_str(keys).ok()?;
+        Some(self.cards_for(entries.iter().map(|(key, id)| (key.as_str(), Some(id.as_str()).filter(|id| !id.is_empty())))))
     }
 
     /// Full-text search: every word must match (as a prefix), key and summary weigh most, and
@@ -362,8 +380,9 @@ const DETAIL_AT_KEY: &str = "SELECT detail, card FROM issue WHERE key = ?1 AND d
 fn read_projects(conn: &Connection) -> Scope {
     let Ok(v) = conn.prepare_cached("SELECT v FROM kv WHERE k = 'projects'")
         .and_then(|mut stmt| stmt.query_row([], |r| r.get::<_, String>(0))) else { return Scope::default() };
-    // Caches from before the revision kept the bare list.
-    serde_json::from_str(&v).or_else(|_| serde_json::from_str(&v).map(|keys| (0, keys))).unwrap_or_default()
+    // Caches from before the revision kept the bare list; older versions kept it in any order.
+    let (rev, keys): Scope = serde_json::from_str(&v).or_else(|_| serde_json::from_str(&v).map(|keys| (0, keys))).unwrap_or_default();
+    (rev, crate::views::scope(keys))
 }
 
 /// The projects that scope the sprint lists, with the revision of the write that set them:
@@ -1041,6 +1060,33 @@ mod tests {
         let other_fetched = s.list("mine", "other").unwrap().1;
         assert_eq!(s.list("mine", "other"), Some((vec![other], other_fetched)));
         assert_eq!(s.list("mine", "q"), Some((vec![card("PROD-4", "Novo", 1)], fetched)));
+    }
+
+    #[test]
+    fn a_list_s_answer_to_another_query_stands_in_only_without_its_own() {
+        let mut s = Store::memory().unwrap();
+        assert!(s.list_or_latest("sprint", "nova").is_none(), "never answered");
+        let old = card("PROD-1", "Ordem antiga", 1);
+        s.put_list("sprint", "velha", std::slice::from_ref(&old), 10, |_| None).unwrap();
+        let (cards, at, exact) = s.list_or_latest("sprint", "nova").expect("the other query's answer");
+        assert_eq!((cards, exact), (vec![old.clone()], false));
+        assert_eq!(at, s.list("sprint", "velha").unwrap().1);
+        let own = card("PROD-2", "Ordem nova", 2);
+        s.put_list("sprint", "nova", std::slice::from_ref(&own), 20, |_| None).unwrap();
+        // Another query answered later still loses to the list's own answer.
+        let later = card("PROD-3", "Outra", 3);
+        s.put_list("sprint", "outra", std::slice::from_ref(&later), 30, |_| None).unwrap();
+        let (cards, at, exact) = s.list_or_latest("sprint", "nova").unwrap();
+        assert_eq!((cards, exact), (vec![own], true));
+        assert_eq!(at, s.list("sprint", "nova").unwrap().1);
+        assert!(s.list_or_latest("mine", "nova").is_none(), "another list's answers never stand in");
+    }
+
+    #[test]
+    fn a_project_scope_kept_in_any_order_reads_sorted() {
+        let s = Store::memory().unwrap();
+        s.set("projects", &(3, vec!["VUL", "ACC", "PROD"])).unwrap();
+        assert_eq!(s.projects(), (3, vec!["ACC".into(), "PROD".into(), "VUL".into()]));
     }
 
     #[test]

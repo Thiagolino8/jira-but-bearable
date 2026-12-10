@@ -33,6 +33,8 @@ mod tests;
 pub use appearance::{Draft, Role, ThemesScreen};
 pub use board::{BOARD_PAD, BoardCatalog, Dragging, Move, MoveChoice};
 pub use shown::{Columns as ShownColumns, Note, Shown};
+#[cfg(test)]
+pub use shown::Cards as ShownCards;
 pub use bulk::{Bulk, cards};
 pub use capture::Capture;
 pub use delete::Deleting;
@@ -3077,7 +3079,10 @@ impl App {
                         for other in ["sprint", "up-for-grabs"] {
                             self.fetch_list(other);
                         }
-                        if self.lists.contains_key(ALL_WORK) {
+                        // Todos once asked for this session: only kept from the cache at
+                        // launch (never asked, `req` 0), it's read when opened, its old cards
+                        // shown faded meanwhile (another query's).
+                        if self.lists.get(ALL_WORK).is_some_and(|l| l.req != 0) {
                             self.fetch_list(ALL_WORK);
                         }
                     }
