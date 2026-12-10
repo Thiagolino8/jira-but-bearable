@@ -716,3 +716,18 @@ fn the_fields_read_again_say_so_without_fading_what_they_hold() {
     advance(&mut rt, 1.0);
     assert_eq!(drawn(&rt, "fields-rereading"), None);
 }
+
+#[test]
+fn a_person_field_with_no_name_typed_asks_for_one_not_searching() {
+    let mut rt = demo_read();
+    let reviewer = Editable { field: Meta { id: "customfield_2".into(), name: "Revisor".into(), input: Input::User, required: false, default: false }, value: Value::Null, lossy: None };
+    fields_read(&mut rt, with_basics(vec![reviewer]));
+    rt.state.empty_fields = true;
+    rt.update(|s, tx| s.edit("customfield_2", Place::Fields, tx));
+    advance(&mut rt, 1.0);
+    // Anyone, by name: nothing is asked for till a name is typed, so nothing says it's searching.
+    assert!(rt.state.editing.as_ref().is_some_and(|e| !e.people_searching()));
+    assert_eq!(people_asked(&rt), None);
+    let texts: Vec<String> = rt.elements().iter().filter(|e| e.path.contains("edit-choices") && !e.exiting).filter_map(|e| e.text.clone()).collect();
+    assert!(!texts.is_empty() && !texts.iter().any(|t| t == "Buscando pessoas…"), "{texts:?}");
+}
