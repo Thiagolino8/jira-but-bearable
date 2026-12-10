@@ -153,3 +153,21 @@ fn a_short_query_says_it_searches_till_the_cache_answers() {
     assert!(rt.find("palette-busy").is_some(), "no sign of the search");
     assert!(rt.find("pal-empty").is_none(), "\"Continue digitando…\" before the cache answered");
 }
+
+#[test]
+fn enter_opens_the_item_lit_after_the_palette_s_items_shrank() {
+    let mut rt = demo();
+    let f1 = jbb_core::model::Filter { id: "1".into(), name: "Filtro A".into(), jql: "project = PAG".into() };
+    let f2 = jbb_core::model::Filter { id: "2".into(), name: "Filtro B".into(), jql: "project = OPS".into() };
+    deliver(&mut rt, Ev::Filters(vec![f1, f2]));
+    press(&mut rt, Key::Command('k'), ctrl());
+    let total = rt.state.palette_items(false).len();
+    for _ in 0..total {
+        press(&mut rt, Key::Down, Mods::default());
+    }
+    assert_eq!(rt.state.palette.as_ref().unwrap().sel, total - 1);
+    deliver(&mut rt, Ev::Filters(Vec::new()));
+    assert!(rt.state.palette_items(false).len() < total);
+    press(&mut rt, Key::Enter, Mods::default());
+    assert!(rt.state.palette.is_none(), "Enter did nothing");
+}

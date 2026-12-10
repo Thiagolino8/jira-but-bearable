@@ -35,6 +35,8 @@ pub fn palette(s: &App, l: &Look, layer: &mut Vec<El>) {
             let items = s.palette_items(false);
             let n = items.len();
             let Some(p) = s.palette.as_mut() else { return false };
+            // From the item lit: the last, when the list shrank under the one chosen.
+            p.sel = p.sel.min(n.saturating_sub(1));
             match &ev.key {
                 Key::Down => p.sel = (p.sel + 1).min(n.saturating_sub(1)),
                 Key::Up => p.sel = p.sel.saturating_sub(1),

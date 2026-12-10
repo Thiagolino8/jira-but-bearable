@@ -2388,7 +2388,10 @@ impl App {
     }
 
     pub fn palette_choose(&mut self, i: usize, tx: &mut Tx) {
-        if let Some(item) = self.palette_items(false).into_iter().nth(i) {
+        let items = self.palette_items(false);
+        // The item lit: the last, when the list shrank under the one chosen (as drawn).
+        let i = i.min(items.len().saturating_sub(1));
+        if let Some(item) = items.into_iter().nth(i) {
             self.palette_open(item, tx);
         }
     }
