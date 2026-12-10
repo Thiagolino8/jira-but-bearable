@@ -610,6 +610,8 @@ fn the_development_summary_read_again_shows_faded_till_it_comes() {
     let summary = || Ev::DevelopmentSummary { issue: issue.clone(), summary: Ok(DevelopmentSummary { commits: 8, ..Default::default() }) };
     deliver(&mut rt, summary());
     deliver(&mut rt, Ev::Development { issue: issue.clone(), found: Ok(None) });
+    // Settled: the card's fields, asked for as it rests, say so in the frame they're asked for.
+    advance(&mut rt, 1.0);
     advance(&mut rt, 1.0);
     assert_eq!(drawn(&rt, "detail-development"), Some(1.0));
     // The first lookup taken off the idle engine's queue, as if it had run: or asking again

@@ -2077,20 +2077,22 @@ impl App {
         self.toast(format!("Branch {branch} copiada"), false);
     }
 
-    /// What is being read again with its last answer on screen, faded: a timer's tick that
-    /// starts a reading changes it, and the window redraws for it.
+    /// What is being read with a sign of it on screen (faded, a loader, a note): a timer's tick
+    /// that starts a reading changes it, and the window redraws for it. Every list loading has
+    /// its loader in the sidebar, the open one or not (the inbox read in the background).
     /// The board's filter asks count by their sequence: each fades its own cards.
-    pub fn reading_shown(&self) -> ([bool; 5], u64) {
-        let loading = |id: &str| self.lists.get(id).is_some_and(|l| l.loading);
+    pub fn reading_shown(&self) -> ([bool; 5], Vec<String>, u64) {
         let selected = self.selected.as_deref().unwrap_or_default();
         let shown = [
-            loading(&self.current),
             self.shown().columns_reading(),
             self.card(selected).is_some_and(|c| self.development_reading(Development::lookup_key(c))),
             self.rereading(selected),
             self.palette.as_ref().is_some_and(|p| p.remote_pending),
+            self.editables_of(selected).is_some_and(Editables::reading),
         ];
-        (shown, self.members_seq)
+        let mut loading: Vec<String> = self.lists.iter().filter(|(_, l)| l.loading).map(|(id, _)| id.clone()).collect();
+        loading.sort_unstable();
+        (shown, loading, self.members_seq)
     }
 
     pub fn development_reading(&self, issue: &str) -> bool {
