@@ -3138,6 +3138,9 @@ impl App {
                     self.fetch_list(id);
                 }
                 if edited.contains(&self.current) {
+                    // Its old query's cards under the edited one: already faded, as when a new
+                    // search runs over the open one (`run_jql`).
+                    self.opening = true;
                     self.rebuild_rows();
                 }
             }

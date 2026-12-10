@@ -669,11 +669,16 @@ fn a_filter_edited_in_jira_after_its_list_was_read_shows_the_old_cards_as_read_a
     advance(&mut rt, TICK);
     let cards = rt.state.lists[MY_WORK].cards.clone();
     let req = rt.state.lists[&id].req;
+    let row = format!("row-{}", cards[0].key);
     list_answer(&mut rt, &id, req, cards);
     assert!(!rt.state.lists[&id].loading);
+    advance(&mut rt, 1.0);
+    assert_eq!(drawn(&rt, &row), Some(1.0));
     // Jira's filters come with this one edited: its old query's cards are not its answer.
     deliver(&mut rt, Ev::Filters(vec![saved_filter(FILTER_EDITED)]));
     assert!(list_asked(&rt, &id, FILTER_EDITED), "the edited query asked for");
     assert_eq!(rt.state.shown().cards, crate::state::ShownCards::Previous);
     assert!(rt.state.shown().refreshing());
+    let at = drawn(&rt, &row).expect("the old query's card");
+    assert!((at - crate::ui::pending::STALE).abs() < 0.01, "the old query's card at {at}, the frame its new one is asked for");
 }
