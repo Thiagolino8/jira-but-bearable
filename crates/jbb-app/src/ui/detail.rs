@@ -1206,7 +1206,8 @@ mod due_tests {
         let at = time::parse(due).expect("a date");
         // Every 7 s from ten days before to ten days after, each second near the day's turn. The
         // labels only move on (never back to one said before): the same a second before `next`,
-        // the same all along. At `next` it may say the same still (a day's turn far off).
+        // the same all along. At `next` it says something else, or `next` is the turn of a day
+        // counted from the date (where a label far off may still say the same).
         let nows = (at - 10 * 86_400..at + 10 * 86_400).step_by(7).chain(at - 86_400 - 5..at - 86_400 + 5);
         let mut changed = 0;
         for now in nows {
@@ -1214,7 +1215,9 @@ mod due_tests {
             let next = due_changes_at(due, now).expect("a date");
             assert!(next > now, "{now}: {next}");
             assert_eq!(due_label(due, next - 1), said, "{now}: same till {next}");
-            changed += usize::from(due_label(due, next) != said);
+            let moved = due_label(due, next) != said;
+            assert!(moved || (at - next).rem_euclid(86_400) == 86_399, "{now}: nothing turns at {next}");
+            changed += usize::from(moved);
         }
         assert!(changed > 0);
     }
