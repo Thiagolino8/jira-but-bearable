@@ -178,16 +178,21 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
 
 /// Redraws once a time the window shows says something else ("atualizado agora" turning "há 1
 /// min"), and wakes the window for the next one: nothing else would, a window left alone.
-/// Asked for once per change of that moment (wakes stay asked for till they're due).
+/// Asked for once per change of that moment (wakes stay asked for till they're due), and again
+/// once that wake came: the frame it brought may come a little before the wall clock's second
+/// turns.
 fn labels_tick(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     let wall_ms = (s.clock)();
     let wall = wall_ms.div_euclid(1000);
     let changed = s.labels_due.is_some_and(|due| wall >= due);
     let due = crate::ui::labels_change_at(s, wall);
-    if due != s.labels_due || changed {
-        if let Some(due) = due {
-            tx.wake_at(now + (due * 1000 - wall_ms) as f64 / 1000.0);
-        }
+    let woken = s.labels_wake.is_some_and(|at| now >= at);
+    if due != s.labels_due || changed || woken {
+        s.labels_wake = due.map(|due| {
+            let at = now + ((due * 1000 - wall_ms) as f64 / 1000.0).max(0.001);
+            tx.wake_at(at);
+            at
+        });
         s.labels_due = due;
     }
     changed

@@ -735,6 +735,8 @@ pub struct App {
     /// When a time the window shows ("atualizado há 5 min") next says something else, in Unix
     /// seconds: the wake `poll` asked for it, and the redraw then (see `shell::poll`).
     pub labels_due: Option<i64>,
+    /// When, on the window's clock, `poll` asked to be woken for `labels_due`.
+    pub labels_wake: Option<f64>,
     /// A card just selected: what the detail pane shows of it comes in whole in that commit (see
     /// `pending::of_card`), till the `poll` after it's drawn, as `opening` for a list.
     card_opening: bool,
@@ -930,6 +932,7 @@ impl App {
             opening: false,
             opening_drawn: std::cell::Cell::new(false),
             labels_due: None,
+            labels_wake: None,
             card_opening: false,
             card_opening_drawn: std::cell::Cell::new(false),
             dragging: None,

@@ -765,3 +765,29 @@ fn the_open_cards_times_move_on_with_the_clock_in_a_window_left_alone() {
     assert!(said(&rt, "· atualizado").is_some_and(|t| t.ends_with("atualizado há 1 min")), "{:?}", said(&rt, "· atualizado"));
     assert_eq!(when(&rt).as_deref(), Some("1 min"));
 }
+
+#[test]
+fn a_time_shown_woken_for_a_little_early_is_woken_for_again() {
+    let mut rt = demo();
+    let req = rt.state.inbox.req();
+    deliver(&mut rt, Ev::Inbox { req, data: Ok(Box::default()), cached: false });
+    let req = rt.state.lists["mine"].req;
+    let cards = rt.state.lists["mine"].cards.clone();
+    list_answer(&mut rt, "mine", req, cards);
+    advance(&mut rt, 1.0);
+    assert_eq!(text_of(&rt, "list-status").as_deref(), Some("atualizado agora"));
+    // Left alone till the wake for the next time shown: its frame comes a millisecond before
+    // the wall clock's second turns.
+    let due = rt.state.labels_due.expect("a time shown");
+    let woken = rt.state.now + (due * 1000 - testing::clock()) as f64 / 1000.0;
+    let before = woken - rt.state.now - 0.01;
+    left_alone(&mut rt, before);
+    testing::set_clock(due * 1000 - 1);
+    rt.frame(woken - rt.state.now);
+    assert_eq!(rt.state.labels_due, Some(due));
+    let now = rt.state.now;
+    assert!(rt.wake_deadline().is_some_and(|at| at <= now + 0.1), "woken for again: {:?} at {now}", rt.wake_deadline());
+    testing::set_clock(due * 1000);
+    left_alone(&mut rt, 0.1);
+    assert_ne!(text_of(&rt, "list-status").as_deref(), Some("atualizado agora"));
+}
