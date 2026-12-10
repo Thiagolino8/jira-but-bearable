@@ -86,6 +86,7 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         }
     }
     changed |= s.mark_drawn_read();
+    changed |= s.opened_drawn();
     changed |= s.inbox_tick(tx);
     if let Some(at) = s.development_tick() {
         tx.wake_at(at); // refresh the open card's development data

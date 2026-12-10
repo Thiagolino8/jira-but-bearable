@@ -535,3 +535,95 @@ fn filter_choices_update_after_an_edit_and_a_list_refresh() {
     assert!(rt.state.filter_choices(Dim::Status)[0].checked);
     assert_eq!(rt.state.rows.iter().filter(|row| matches!(row, crate::state::Row::Card(_))).count(), status.count);
 }
+
+#[test]
+fn a_list_opened_from_the_cache_shows_its_reading_from_the_first_frame() {
+    let mut rt = demo();
+    let todos: Vec<_> = rt.state.lists["sprint"].cards.clone();
+    let mine = rt.state.lists[MY_WORK].cards.clone();
+    rt.state.lists.clear();
+    rt.state.known.clear();
+    let lists = vec![(MY_WORK.to_owned(), mine, crate::testing::NOW), (ALL_WORK.to_owned(), todos.clone(), crate::testing::NOW)];
+    deliver(&mut rt, Ev::Booted { me: None, lists, filters: Vec::new(), projects: (0, vec!["PAG".into()]), capture_project: None, boards: Default::default() });
+    let faded = |o: Option<f32>| o.is_some_and(|o| (o - crate::ui::pending::STALE).abs() < 0.01);
+    for board in [false, true] {
+        if board {
+            no_boards(&mut rt);
+            typed(&mut rt, "v");
+        }
+        pick_scope(&mut rt, 0);
+        let req = rt.state.lists[MY_WORK].req;
+        let mine = rt.state.lists[MY_WORK].cards.clone();
+        list_answer(&mut rt, MY_WORK, req, mine);
+        advance(&mut rt, 1.0);
+        // One frame after the click: the cached cards already faded, the sweep and the sidebar's
+        // loader whole. Nothing shows at full tone, nor fades in, before saying it's read again.
+        let indicator = |rt: &Runtime<App>| rt.elements().iter().find(|e| e.path.ends_with("work-scope/indicator")).map(|e| e.rect[0]).expect("the scope's indicator");
+        let from = indicator(&rt);
+        pick_scope(&mut rt, 1);
+        assert!(rt.state.shown().refreshing());
+        let (card, sweep) = if board { (format!("bcard-{}", todos[0].key), "board-sweep-run") } else { (format!("row-{}", todos[0].key), "list-sweep-run") };
+        assert!(faded(drawn(&rt, &card)), "{card} at {:?}, board: {board}", drawn(&rt, &card));
+        assert_eq!(drawn(&rt, sweep), Some(1.0), "board: {board}");
+        assert_eq!(drawn(&rt, &format!("nav-loading-{MY_WORK}")), Some(1.0), "board: {board}");
+        // Only what the list shows: the rest of the window moves as usual (the scope's indicator
+        // slides to Todos), and so does the list once on screen.
+        let at = indicator(&rt);
+        advance(&mut rt, TICK);
+        assert!(!rt.state.opening);
+        advance(&mut rt, 1.0);
+        let to = indicator(&rt);
+        assert!(from < at && at < to, "the indicator on its way: {from} → {at} → {to}");
+    }
+}
+
+#[test]
+fn a_list_read_again_in_place_says_so_at_once() {
+    let mut rt = demo();
+    let req = rt.state.lists[MY_WORK].req;
+    let mine = rt.state.lists[MY_WORK].cards.clone();
+    list_answer(&mut rt, MY_WORK, req, mine);
+    advance(&mut rt, 1.0);
+    assert_eq!(drawn(&rt, "list-sweep-run"), None);
+    typed(&mut rt, "r");
+    assert!(rt.state.shown().refreshing());
+    assert_eq!(drawn(&rt, "list-sweep-run"), Some(1.0));
+    assert_eq!(drawn(&rt, &format!("nav-loading-{MY_WORK}")), Some(1.0));
+    let words = rt.elements().iter().find(|e| e.path.contains("/list-status/") && e.text.as_deref() == Some("atualizando")).map(|e| e.opacity);
+    assert_eq!(words, Some(1.0), "the header's note, whole");
+    // Whole, and the sweep going across.
+    let phase = |rt: &Runtime<App>, key: &str| rt.elements().iter().find(|e| e.key.as_deref() == Some(key)).and_then(|e| e.loop_phase);
+    let before = phase(&rt, "list-sweep-run");
+    advance(&mut rt, 0.2);
+    assert_ne!(phase(&rt, "list-sweep-run"), before);
+}
+
+#[test]
+fn the_development_summary_read_again_shows_faded_till_it_comes() {
+    use jbb_core::jira::DevelopmentSummary;
+
+    let mut rt = runtime_with_size(scene_demo, (1320.0, 1440.0));
+    let issue = "10042".to_owned();
+    let mut d = detail(&rt, TOP);
+    d.card.id.clone_from(&issue);
+    deliver(&mut rt, from_jira(d));
+    let summary = || Ev::DevelopmentSummary { issue: issue.clone(), summary: Ok(DevelopmentSummary { commits: 8, ..Default::default() }) };
+    deliver(&mut rt, summary());
+    deliver(&mut rt, Ev::Development { issue: issue.clone(), found: Ok(None) });
+    advance(&mut rt, 1.0);
+    assert_eq!(drawn(&rt, "detail-development"), Some(1.0));
+    // The first lookup taken off the idle engine's queue, as if it had run: or asking again
+    // would drop it, and its card's data be asked for at every frame.
+    rt.state.engine.send(crate::engine::Cmd::KeepDevelopment { issue: None });
+    assert!(matches!(&rt.state.engine.drain()[..], [Ev::DevelopmentSkipped { .. }]));
+    // Five minutes on, asked again: the last summary stays, faded, till Jira answers.
+    advance(&mut rt, 300.0);
+    assert!(rt.state.development_reading(&issue));
+    advance(&mut rt, 1.0);
+    assert_eq!(drawn(&rt, "detail-development"), Some(crate::ui::pending::STALE));
+    // Jira's answer comes first; GitHub's, still on its way, doesn't keep it faded.
+    deliver(&mut rt, summary());
+    advance(&mut rt, 1.0);
+    assert!(rt.state.development_reading(&issue));
+    assert_eq!(drawn(&rt, "detail-development"), Some(1.0));
+}

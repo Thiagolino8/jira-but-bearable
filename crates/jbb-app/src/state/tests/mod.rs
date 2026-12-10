@@ -114,6 +114,11 @@ pub fn no_boards(rt: &mut Runtime<App>) {
     deliver(rt, Ev::ProjectBoards { project: "PAG".into(), boards: Ok(Vec::new()), statuses: Vec::new(), epoch, read_at: std::time::Instant::now(), complete: true });
 }
 
+/// The opacity `key` is drawn at (its ancestors' included), if on screen.
+pub fn drawn(rt: &Runtime<App>, key: &str) -> Option<f32> {
+    rt.elements().iter().find(|e| e.key.as_deref() == Some(key) && !e.exiting).map(|e| e.opacity)
+}
+
 /// Lets `secs` go by on the window's clock, in one frame.
 pub fn advance(rt: &mut Runtime<App>, secs: f64) {
     rt.frame(secs);

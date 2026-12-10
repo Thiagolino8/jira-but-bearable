@@ -207,9 +207,11 @@ fn sidebar(s: &App, l: &Look) -> El {
         let loading = s.lists.get(shown(id).unwrap_or(id)).is_some_and(|x| x.loading);
         let shortcut = reveal && index < 9;
         if loading || shortcut {
-            r = r.trailing(row().gap(6.0).center_y()
+            let trailing = row().gap(6.0).center_y()
                 .children(loading.then(|| rune_kit::Loader::new().size(12.0).build(k).key(format!("nav-loading-{id}")).a11y_hidden()))
-                .children(shortcut.then(|| Keybind::new(&[(index + 1).to_string()]).build(k).key(format!("list-shortcut-{id}")))));
+                .children(shortcut.then(|| Keybind::new(&[(index + 1).to_string()]).build(k).key(format!("list-shortcut-{id}"))));
+            // The list's reading shows the frame it starts, beside its row as on the list.
+            r = r.trailing(if loading { pending::sign_at_once(trailing) } else { trailing });
         }
         let target = id.to_owned();
         r.build(k).key(format!("nav-{id}")).on_secondary_press(move |s: &mut App, at, tx| s.open_context(Target::View(target.clone()), Some(at), tx))
