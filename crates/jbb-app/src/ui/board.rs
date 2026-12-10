@@ -8,7 +8,7 @@ use rune_kit::{ControlSize, IconButton, IconButtonVariant, Loader, Menu, MenuIte
 use super::{list, pending};
 use crate::filters::{Dim, Key};
 use crate::kanban::{Col, Columns, Lane, Lanes, Layout};
-use crate::state::{App, BOARD_PAD, BoardCatalog, CardSync, Menu as Open, Sync, Target};
+use crate::state::{App, BOARD_PAD, BoardCatalog, CardSync, Menu as Open, Shown, ShownColumns, Sync, Target};
 use crate::theme::{self, Look};
 
 pub const COL_W: f32 = 280.0;
@@ -28,19 +28,17 @@ pub fn pane(s: &App, l: &Look, cx: &Cx<App>, layer: &mut Vec<El>) -> El {
         s.board_rect.set(cx.window_layout("board-scroll"));
         *s.col_spans.borrow_mut() = lay.cols.iter().filter_map(|c| cx.window_layout(&format!("kcol-{}", c.id)).map(|[x, _, w, _]| (c.id.clone(), x, x + w))).collect();
     }
-    // A Jira board's columns show empty too, once the list is read.
-    let unread = s.list().is_none_or(|x| x.cards.is_empty() && x.fetched_ms == 0);
+    // Every waiting sign below reads this one value: they never tell different stories.
+    let shown = s.shown();
     // Nothing read yet, or the Jira board's columns on their way: the skeleton of a board stands
-    // in (not columns by status, swapped for the board's once they arrive).
-    let first = s.list().is_none_or(super::list::first_reading) || s.board_columns_pending();
-    // The list, or the board's columns, read again: what's shown stays, faded.
-    let loading = s.list().is_some_and(|x| x.loading) || s.boards_reading();
-    let body = if first {
-        skeleton(s, &lay, l)
-    } else if lay.cols.is_empty() || unread || (s.cards().is_empty() && lay.board.is_none()) {
+    // in (not columns by status, swapped for the board's once they arrive). What's shown read
+    // again stays, faded.
+    let body = if shown.skeleton() {
+        skeleton(s, &shown, &lay, l)
+    } else if lay.cols.is_empty() || shown.failed() || (s.cards().is_empty() && lay.board.is_none()) {
         empty(s, l)
     } else {
-        board(s, &lay, l).opacity(if loading || s.showing_previous_query() { pending::STALE } else { 1.0 }).transition(Transition::opacity())
+        board(s, &shown, &lay, l).opacity(if shown.refreshing() { pending::STALE } else { 1.0 }).transition(Transition::opacity())
     };
     // The card carried, over everything (the columns' viewports would clip it in place), held
     // where the pointer took it, whatever scrolls under it.
@@ -68,8 +66,8 @@ pub fn pane(s: &App, l: &Look, cx: &Cx<App>, layer: &mut Vec<El>) -> El {
         .min_w(0.0)
         .min_h(0.0)
         .fill(k.c.bg_base)
-        .child(header(s, &lay, l, layer))
-        .child(pending::sweep(l, "board-sweep", loading && !first, "Atualizando o quadro"))
+        .child(header(s, &shown, &lay, l, layer))
+        .child(pending::sweep(l, "board-sweep", shown.refreshing(), "Atualizando o quadro"))
         .child(body)
 }
 
@@ -92,27 +90,21 @@ pub fn switch(s: &App, l: &Look) -> El {
         .key("view-switch")
 }
 
-fn header(s: &App, lay: &Layout, l: &Look, layer: &mut Vec<El>) -> El {
+fn header(s: &App, shown: &Shown, lay: &Layout, l: &Look, layer: &mut Vec<El>) -> El {
     let k = &l.k;
     let view = s.view(&s.current);
     let total = s.cards().len();
-    let pending = s.board_columns_pending();
-    let shown: usize = lay.cols.iter().map(|c| c.count).sum();
-    let list = s.list();
+    let on_board: usize = lay.cols.iter().map(|c| c.count).sum();
     // Not read yet: how many isn't known, not zero. No columns yet to count the cards in: the
     // list's.
-    let count = if list.is_none_or(list::first_reading) {
+    let count = if !shown.count_known() {
         pending::bone(l, 9.0, 0).w(18.0)
     } else {
-        text(if shown == total || pending { total.to_string() } else { format!("{shown} de {total}") }).font(l.mono(11.0)).color(k.c.text_faint)
+        let columns_waiting = shown.columns == Some(ShownColumns::Waiting);
+        text(if on_board == total || columns_waiting { total.to_string() } else { format!("{on_board} de {total}") }).font(l.mono(11.0)).color(k.c.text_faint)
     }
     .key("board-count");
-    let status = match list {
-        Some(x) if x.loading => pending::note(l, "board-status", if list::first_reading(x) { "carregando" } else { "atualizando" }),
-        Some(x) if x.error.is_some() => text("Falhou ao atualizar").font(k.ty.small).color(k.c.danger.fg).key("board-status"),
-        Some(x) if x.fetched_ms > 0 => text(format!("atualizado {}", list::ago(x.fetched_ms.div_euclid(1000)))).font(k.ty.small).color(k.c.text_faint).key("board-status"),
-        _ => el().key("board-status"),
-    };
+    let status = list::status_note(shown, l, "board-status");
     let top = row()
         .w_full()
         .gap(8.0)
@@ -139,18 +131,11 @@ fn header(s: &App, lay: &Layout, l: &Look, layer: &mut Vec<El>) -> El {
                 .child(text("Mostrar").font(k.ty.small_medium).color(l.accent)),
         );
     }
-    let prefs = s.view_prefs();
-    // Without the board's columns: on their way, or the board picked unread (shown by status). A
-    // project with no board shows by status, unremarked.
-    let board_notice = if prefs.columns != Columns::Board {
-        None
-    } else if lay.board.is_some() {
-        (prefs.picked.is_some() && s.board_filter_unknown()).then_some("Filtro do board indisponível")
-    } else if pending {
-        Some("Carregando colunas…")
-    } else {
-        prefs.picked.map(|_| "Colunas indisponíveis")
-    };
+    // Without the board's columns: on their way, or the board picked out of reach (shown by
+    // status, read again now and then). A project with no board shows by status, unremarked.
+    let board_notice = shown.notice().map(|(words, reading)| {
+        if reading { pending::note(l, "board-notice", words) } else { text(words).font(k.ty.small).color(k.c.text_muted).truncate().shrink().min_w(0.0).key("board-notice") }
+    });
     // As tall as the faces, with them or not yet: the columns don't move down when they come.
     let under = row()
         .w_full()
@@ -161,7 +146,7 @@ fn header(s: &App, lay: &Layout, l: &Look, layer: &mut Vec<El>) -> El {
         .child(who)
         .child(el().grow(1.0))
         .child(status)
-        .children(board_notice.map(|label| text(label).font(k.ty.small).color(k.c.text_muted).truncate().shrink().min_w(0.0).key("board-notice")))
+        .children(board_notice)
         .child(columns_menu(s, lay, l, layer))
         .child(lanes_menu(s, l, layer))
         .child(auto_menu(s, l, layer))
@@ -388,14 +373,14 @@ fn auto_menu(s: &App, l: &Look, layer: &mut Vec<El>) -> El {
 // ---------------------------------------------------------------------------------------------
 // The columns
 
-fn board(s: &App, lay: &Layout, l: &Look) -> El {
+fn board(s: &App, shown: &Shown, lay: &Layout, l: &Look) -> El {
     let k = &l.k;
     let lanes = s.view_prefs().lanes != Lanes::None;
     if !lanes {
         // Each column scrolls on its own, the row of them sideways.
         let cols = lay.cols.iter().enumerate().map(|(c, x)| {
             let cards = lay.lanes.first().map_or(&[][..], |ln| ln.cells[c].as_slice());
-            column(s, lay, x, false, l, |w| if s.folded(x) { w } else { w.child(cell(s, lay, x, cards, l).key(format!("kbody-{}", x.id)).grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k)) }).h_full()
+            column(s, lay, x, false, l, |w| if s.folded(x) { w } else { w.child(cell(s, shown, lay, x, cards, l).key(format!("kbody-{}", x.id)).grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).scroll_bar(k)) }).h_full()
         });
         return row()
             .key("board-scroll")
@@ -407,7 +392,7 @@ fn board(s: &App, lay: &Layout, l: &Look) -> El {
     }
     // With lanes: the heads, then a band of cells per lane, all scrolling together.
     let heads = lay.cols.iter().map(|x| column(s, lay, x, false, l, |w| w));
-    let bands = lay.lanes.iter().map(|ln| lane(s, lay, ln, l));
+    let bands = lay.lanes.iter().map(|ln| lane(s, shown, lay, ln, l));
     col()
         .key("board-scroll")
         .w_full()
@@ -420,8 +405,8 @@ fn board(s: &App, lay: &Layout, l: &Look) -> El {
 
 /// The board before its first cards: its own columns, as they'll be, holding the shape of
 /// cards; columns made up while not even they are known.
-fn skeleton(s: &App, lay: &Layout, l: &Look) -> El {
-    if !s.board_columns_known(lay) {
+fn skeleton(s: &App, shown: &Shown, lay: &Layout, l: &Look) -> El {
+    if !shown.columns_known() {
         return pending::board(l, COL_W, GAP, BOARD_PAD).clip_fade(0.0, 0.0, 48.0, 64.0);
     }
     let k = &l.k;
@@ -502,7 +487,7 @@ fn column(s: &App, lay: &Layout, c: &Col, reading: bool, l: &Look, body: impl Fn
 }
 
 /// A lane: its title, then its cells under the columns.
-fn lane(s: &App, lay: &Layout, ln: &Lane, l: &Look) -> El {
+fn lane(s: &App, shown: &Shown, lay: &Layout, ln: &Lane, l: &Look) -> El {
     let k = &l.k;
     let who = ln.who.as_ref().map(|u| theme::avatar(l, &u.account_id, &u.name, 20.0));
     let head = row()
@@ -519,7 +504,7 @@ fn lane(s: &App, lay: &Layout, ln: &Lane, l: &Look) -> El {
         let inner = if s.folded(c) {
             col().w(w).items_center().pt(6.0).children((!cards.is_empty()).then(|| text(cards.len().to_string()).font(l.mono(11.0)).color(k.c.text_faint)))
         } else {
-            cell(s, lay, c, cards, l).w(w)
+            cell(s, shown, lay, c, cards, l).w(w)
         };
         inner.key(format!("kcell-{}-{}", ln.id, c.id)).radius(k.radius.lg).fill(k.c.layer_01).min_h(56.0)
     });
@@ -527,7 +512,7 @@ fn lane(s: &App, lay: &Layout, ln: &Lane, l: &Look) -> El {
 }
 
 /// The cards of column `c` in one lane, with where a card carried over it would land.
-fn cell(s: &App, lay: &Layout, c: &Col, cards: &[usize], l: &Look) -> El {
+fn cell(s: &App, shown: &Shown, lay: &Layout, c: &Col, cards: &[usize], l: &Look) -> El {
     let k = &l.k;
     let g = s.dragging.as_ref().filter(|g| g.lifted && g.over.as_deref() == Some(&c.id) && g.from != c.id);
     let drop = g.map(|g| {
@@ -552,9 +537,9 @@ fn cell(s: &App, lay: &Layout, c: &Col, cards: &[usize], l: &Look) -> El {
             .child(text(t).font(k.ty.small_medium).color(color))
     });
     let all = s.cards();
-    // Cards the filter is asked about again fade, unless the whole board already does.
-    let loading = s.list().is_some_and(|x| x.loading) || s.boards_reading();
-    let items = cards.iter().filter_map(|&i| Some((all.get(i)?, !loading && lay.unsure.contains(&i)))).map(|(card, unsure)| card_el(s, card, &c.id, unsure, l));
+    // Cards placed by a guess, the filter asked, fade, unless the whole board already does.
+    let faded = shown.refreshing();
+    let items = cards.iter().filter_map(|&i| Some((all.get(i)?, !faded && lay.unsure.contains(&i)))).map(|(card, unsure)| card_el(s, card, &c.id, unsure, l));
     let empty = (cards.is_empty() && drop.is_none()).then(|| row().w_full().h(36.0).center().child(text("—").font(k.ty.small).color(k.c.text_faint)));
     col().w_full().px(8.0).pb(8.0).pt(2.0).gap(8.0).children(drop).children(items).children(empty)
 }

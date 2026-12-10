@@ -171,7 +171,7 @@ fn a_board_with_lanes_not_read_yet_shows_its_own_columns_waiting() {
 fn a_board_whose_columns_aren_t_known_yet_shows_made_up_ones() {
     // No card to tell the project, no board picked: no telling which board's columns come.
     let rt = board_not_read_yet(crate::shell::scene_board, false);
-    assert!(!rt.state.board_columns_known(&rt.state.board_layout()));
+    assert!(!rt.state.shown().columns_known());
     assert!(rt.find("sk-col-0").is_some(), "the shape of a board stands in");
 }
 
@@ -187,7 +187,7 @@ fn a_board_by_status_not_read_yet_shows_made_up_columns() {
     rt.state.rebuild_rows();
     rt.state.fetch_list(&id);
     redraw(&mut rt);
-    assert!(!rt.state.board_columns_known(&rt.state.board_layout()));
+    assert!(!rt.state.shown().columns_known());
     assert!(rt.find("sk-col-0").is_some(), "not the categories standing in for the statuses");
 }
 

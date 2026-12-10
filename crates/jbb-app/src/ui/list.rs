@@ -12,7 +12,7 @@ use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant
 
 use super::pending;
 use crate::filters::{self, Dim};
-use crate::state::{App, CardSync, Menu as Open, Row, Target, cards};
+use crate::state::{App, CardSync, Menu as Open, Note, Row, Shown, Target, cards};
 use crate::theme::{self, Look};
 
 pub const WIDTH: f32 = 392.0;
@@ -23,7 +23,6 @@ const GROUP_H: f32 = 32.0;
 
 pub fn pane(s: &App, l: &Rc<Look>, layer: &mut Vec<El>) -> El {
     let k = &l.k;
-    let list = s.list();
     let view = s.view(&s.current);
     let total = s.cards().len();
     let count = if s.filter().is_some() {
@@ -39,15 +38,10 @@ pub fn pane(s: &App, l: &Rc<Look>, layer: &mut Vec<El>) -> El {
     } else {
         total.to_string()
     };
-    let loading = list.is_some_and(|x| x.loading);
-    // Nothing to show yet (the skeleton stands in), or cards shown while they're read again.
-    let first = list.is_none_or(first_reading);
-    let status = match list {
-        Some(_) if loading => pending::note(l, "list-status", if first { "carregando" } else { "atualizando" }),
-        Some(x) if x.error.is_some() => text("Falhou ao atualizar").font(k.ty.small).color(k.c.danger.fg).key("list-status"),
-        Some(x) if x.fetched_ms > 0 => text(format!("atualizado {}", ago(x.fetched_ms.div_euclid(1000)))).font(k.ty.small).color(k.c.text_faint).key("list-status"),
-        _ => text("").font(k.ty.small).key("list-status"),
-    };
+    // Every waiting sign below reads this one value: nothing to show yet (the skeleton stands
+    // in), or cards shown while they're read again (faded, under a sweep).
+    let shown = s.shown();
+    let status = status_note(&shown, l, "list-status");
     let shortcuts = super::show_shortcuts(s).then(|| {
         let mut shortcuts: Vec<(&[&str], &str)> = vec![
             (&["J / ↓"], "Próximo card"),
@@ -93,7 +87,7 @@ pub fn pane(s: &App, l: &Rc<Look>, layer: &mut Vec<El>) -> El {
         .children(shortcuts)
         .children(active_filters(s, l));
 
-    let body = if s.rows.is_empty() && first {
+    let body = if s.rows.is_empty() && shown.skeleton() {
         pending::list(l, s.grouped() || s.in_inbox(), CARD_H, GROUP_H).grow(1.0).min_h(0.0).clip_fade(0.0, 0.0, 0.0, 64.0)
     } else if s.rows.is_empty() {
         empty(s, l)
@@ -108,7 +102,7 @@ pub fn pane(s: &App, l: &Rc<Look>, layer: &mut Vec<El>) -> El {
                 col()
                     .key("list-rows")
                     .w_full()
-                    .opacity(if loading || s.showing_previous_query() { pending::STALE } else { 1.0 })
+                    .opacity(if shown.refreshing() { pending::STALE } else { 1.0 })
                     .transition(Transition::opacity())
                     .pb(24.0)
                     .growth(GrowthSpec::default())
@@ -128,7 +122,7 @@ pub fn pane(s: &App, l: &Rc<Look>, layer: &mut Vec<El>) -> El {
         .fill(k.c.bg_base)
         .border_sides([0.0, 1.0, 0.0, 0.0], k.c.border_weak)
         .child(header)
-        .child(pending::sweep(l, "list-sweep", loading && !first, "Atualizando a lista"))
+        .child(pending::sweep(l, "list-sweep", shown.refreshing(), "Atualizando a lista"))
         .child(body)
 }
 
@@ -516,11 +510,17 @@ pub fn card_row(c: &Card, selected: bool, marked: bool, me: Option<&str>, why: &
         .child(trailing)
 }
 
-/// Whether list `x` has nothing to show yet, its skeleton standing in: never read (`fetched_ms`
-/// is set by readings that worked), on its way or asked again after failing. One read empty
-/// keeps saying so while it's read again.
-pub fn first_reading(x: &crate::state::ListState) -> bool {
-    x.cards.is_empty() && x.fetched_ms == 0 && (x.loading || x.error.is_none())
+/// The header's word on the reading of what's shown (see [`Shown::note`]), keyed `key`.
+pub fn status_note(shown: &Shown, l: &Look, key: &str) -> El {
+    let k = &l.k;
+    match shown.note() {
+        Note::Loading => pending::note(l, key, "carregando"),
+        Note::Refreshing => pending::note(l, key, "atualizando"),
+        Note::Failed => text("Falhou ao atualizar").font(k.ty.small).color(k.c.danger.fg).key(key.to_owned()),
+        Note::Fresh(ms) => text(format!("atualizado {}", ago(ms.div_euclid(1000)))).font(k.ty.small).color(k.c.text_faint).key(key.to_owned()),
+        // As tall as the words it stands for: the header doesn't jump when they come.
+        Note::Nothing => text("").font(k.ty.small).key(key.to_owned()),
+    }
 }
 
 fn empty(s: &App, l: &Look) -> El {
