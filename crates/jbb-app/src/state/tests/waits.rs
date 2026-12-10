@@ -660,3 +660,40 @@ fn a_card_not_read_yet_shows_its_shape_from_the_first_frame() {
     assert_eq!(rt.state.selected.as_deref(), Some(next.as_str()));
     assert_eq!(drawn(&rt, "reading-skeleton"), Some(1.0), "the shape of what's coming, whole");
 }
+
+#[test]
+fn development_items_read_again_stay_faded_till_the_new_ones_come() {
+    use jbb_core::jira::{DevelopmentItem, DevelopmentItems, DevelopmentKind, DevelopmentSummary};
+
+    let mut rt = runtime_with_size(crate::shell::scene_demo, (1320.0, 1440.0));
+    let issue = "10042".to_owned();
+    let mut d = detail(&rt, TOP);
+    d.card.id.clone_from(&issue);
+    deliver(&mut rt, from_jira(d));
+    let providers: std::collections::HashMap<_, _> = [(DevelopmentKind::Commit, vec!["github".to_owned()])].into();
+    let summary = DevelopmentSummary { commits: 1, providers, ..Default::default() };
+    deliver(&mut rt, Ev::DevelopmentSummary { issue: issue.clone(), summary: Ok(summary.clone()) });
+    deliver(&mut rt, Ev::Development { issue: issue.clone(), found: Ok(None) });
+    // The first lookup taken off the idle engine's queue, as if it had run.
+    rt.state.engine.send(crate::engine::Cmd::KeepDevelopment { issue: None });
+    let _ = rt.state.engine.drain();
+    rt.update(|s, _| s.toggle_development_items(&issue, DevelopmentKind::Commit));
+    let req = rt.state.development[&issue].items[&DevelopmentKind::Commit].req;
+    let items = || Ok(DevelopmentItems { items: vec![DevelopmentItem { title: "Corrige o QR code".into(), ..Default::default() }], partial: false });
+    deliver(&mut rt, Ev::DevelopmentItems { issue: issue.clone(), kind: DevelopmentKind::Commit, req, result: items() });
+    advance(&mut rt, 1.0);
+    let at = |rt: &Runtime<App>, o: f32| drawn(rt, "development-Commit-0").is_some_and(|d| (d - o).abs() < 0.01);
+    assert!(at(&rt, 1.0), "the commit listed");
+    // Five minutes on, the summary read again and answered: its items asked for again.
+    advance(&mut rt, 300.0);
+    deliver(&mut rt, Ev::DevelopmentSummary { issue: issue.clone(), summary: Ok(summary) });
+    advance(&mut rt, 1.0);
+    let again = rt.state.development[&issue].items[&DevelopmentKind::Commit].req;
+    assert!(again > req, "asked again");
+    // The last list stays, faded; no loader in its place.
+    assert_eq!(drawn(&rt, "development-loading"), None);
+    assert!(at(&rt, crate::ui::pending::STALE), "the last list at {:?}", drawn(&rt, "development-Commit-0"));
+    deliver(&mut rt, Ev::DevelopmentItems { issue: issue.clone(), kind: DevelopmentKind::Commit, req: again, result: items() });
+    advance(&mut rt, 1.0);
+    assert!(at(&rt, 1.0));
+}
