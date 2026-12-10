@@ -284,6 +284,11 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.signin.is_some() {
         return false;
     }
+    // The composer focused takes its own Escape: one that comes here finds it out of focus (not
+    // on screen yet, after `c` on a card still read), and drops the focus it was waiting for.
+    if ev.key == Key::Escape {
+        s.composer.focused = false;
+    }
     if ev.is_command('k') || ev.is_command('p') {
         s.open_palette("");
         return true;

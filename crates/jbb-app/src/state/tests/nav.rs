@@ -778,3 +778,58 @@ fn a_list_filtered_to_nothing_says_so_still_when_read_again_fails() {
     let said: Vec<String> = rt.elements().into_iter().filter(|e| e.path.contains("list-empty")).filter_map(|e| e.text).collect();
     assert!(said.iter().any(|t| t == "Nenhum card com estes filtros"), "{} cards kept, said {said:?}", rt.state.cards().len());
 }
+
+#[test]
+fn pressing_c_on_a_card_not_read_yet_leaves_the_shortcuts_shown() {
+    let mut rt = demo();
+    let next = rt.state.visible_keys()[1].clone();
+    assert!(!rt.state.details.contains_key(&next));
+    typed(&mut rt, "j");
+    assert!(rt.find("composer").is_none());
+    typed(&mut rt, "c");
+    press(&mut rt, Key::Escape, Mods::default());
+    let mods = ctrl();
+    rt.physical_input(rune::PhysicalInput::Modifiers(mods));
+    rt.update(|s, tx| crate::shell::on_modifiers(s, mods, tx));
+    advance(&mut rt, 1.05);
+    assert!(rt.find("global-shortcuts").is_some(), "the shortcuts held back by a composer never shown");
+}
+
+#[test]
+fn escape_unmarking_cards_after_c_on_a_card_not_read_yet_leaves_the_shortcuts_shown() {
+    let shortcuts = |rt: &mut Runtime<App>| {
+        let mods = ctrl();
+        rt.physical_input(rune::PhysicalInput::Modifiers(mods));
+        rt.update(|s, tx| crate::shell::on_modifiers(s, mods, tx));
+        advance(rt, 1.05);
+        let shown = rt.find("global-shortcuts").is_some();
+        let none = Mods::default();
+        rt.physical_input(rune::PhysicalInput::Modifiers(none));
+        rt.update(|s, tx| crate::shell::on_modifiers(s, none, tx));
+        advance(rt, 0.5);
+        shown
+    };
+    let mut rt = demo();
+    typed(&mut rt, "j");
+    typed(&mut rt, "x");
+    assert!(rt.state.bulk_on());
+    typed(&mut rt, "c");
+    press(&mut rt, Key::Escape, Mods::default());
+    assert!(!rt.state.bulk_on());
+    assert!(shortcuts(&mut rt), "held back after Escape unmarked the cards");
+}
+
+#[test]
+fn escape_closing_the_board_s_panel_after_c_on_a_card_not_read_yet_drops_the_composer_s_focus() {
+    // `c` opens the card's panel, Escape closes it.
+    let mut rt = runtime(crate::shell::scene_board);
+    let key = rt.state.selected.clone().expect("a card");
+    rt.state.details.remove(&key);
+    typed(&mut rt, "c");
+    assert!(rt.state.board_detail && rt.find("composer").is_none());
+    press(&mut rt, Key::Escape, Mods::default());
+    assert!(!rt.state.board_detail);
+    // (The board shows no hints of its own here: what holds them back is said instead.)
+    assert!(!rt.state.composer.focused, "the composer still waits for the focus, holding the hints back");
+}
+
