@@ -911,7 +911,8 @@ fn development(s: &App, c: &Card, l: &Look) -> Option<El> {
     // pull requests below.
     let stale = s.development_summary_stale(c);
     let body = body.key("detail-development").opacity(if stale { pending::STALE } else { 1.0 }).transition(Transition::opacity());
-    Some(col().w_full().child(section(l, "sec-development", "Desenvolvimento", None)).child(body).children(browser))
+    // Keyed: a section showing up above (the fields, read later) doesn't draw it again from nothing.
+    Some(col().key("development-section").w_full().child(section(l, "sec-development", "Desenvolvimento", None)).child(body).children(browser))
 }
 
 fn development_state(state: &str) -> &str {
@@ -1047,7 +1048,8 @@ fn prs(s: &App, c: &Card, l: &Look) -> Option<El> {
     };
     // The last answer (or why there's none), while they're looked up again: faded.
     let stale = s.pull_requests_stale(c);
-    Some(col().w_full().child(section(l, "sec-prs", "Pull requests do GitHub", count)).child(body.key("detail-prs").opacity(if stale { pending::STALE } else { 1.0 }).transition(Transition::opacity())))
+    // Keyed, as Desenvolvimento above.
+    Some(col().key("prs-section").w_full().child(section(l, "sec-prs", "Pull requests do GitHub", count)).child(body.key("detail-prs").opacity(if stale { pending::STALE } else { 1.0 }).transition(Transition::opacity())))
 }
 
 /// One PR: its state, number and title, its review and its checks; a press shows it here.

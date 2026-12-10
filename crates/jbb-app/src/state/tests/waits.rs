@@ -813,3 +813,25 @@ fn development_and_prs_read_again_after_failing_say_they_are_read() {
     assert!(drawn(&rt, "development-skeleton").is_some() || dev.is_some_and(|o| o < 0.9), "development at {dev:?}");
     assert!(prs.is_some_and(|o| o < 0.9), "prs at {prs:?}");
 }
+
+#[test]
+fn the_card_s_sections_stay_put_when_one_shows_up_above_them() {
+    use jbb_core::jira::DevelopmentSummary;
+    let mut rt = runtime_with_size(crate::shell::scene_demo, (1320.0, 1440.0));
+    let issue = "10042".to_owned();
+    let mut d = detail(&rt, TOP);
+    d.card.id.clone_from(&issue);
+    deliver(&mut rt, from_jira(d));
+    deliver(&mut rt, Ev::DevelopmentSummary { issue: issue.clone(), summary: Ok(DevelopmentSummary { commits: 8, ..Default::default() }) });
+    deliver(&mut rt, Ev::Development { issue, found: Ok(Some(jbb_core::github::Found::default())) });
+    // The fields, read on a timer, come in above Desenvolvimento and the pull requests: these
+    // keep fading in as they were, never drawn again from nothing.
+    let mut last = (0.0, 0.0);
+    for _ in 0..20 {
+        rt.frame(0.05);
+        let now = (drawn(&rt, "detail-development").unwrap_or(0.0), drawn(&rt, "detail-prs").unwrap_or(0.0));
+        assert!(now.0 >= last.0 && now.1 >= last.1, "faded in again: {last:?} then {now:?}");
+        last = now;
+    }
+    assert!(drawn(&rt, "fields-reading").is_some(), "the fields came in above");
+}
