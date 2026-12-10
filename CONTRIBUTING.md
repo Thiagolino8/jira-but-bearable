@@ -9,8 +9,8 @@ Abra uma [issue](https://github.com/Thiagolino8/jira-but-bearable/issues) para r
 3. Rode as verificações do workspace antes de abrir o pull request.
 
    ```sh
-   cargo test --workspace --locked
-   cargo clippy --workspace --all-targets --locked -- -D warnings
+   forge test --workspace --locked --no-llvm-fallback
+   forge clippy --workspace --all-targets --locked -- -D warnings
    ```
 
 4. No pull request, explique o problema, o que muda e como você validou a solução. Vincule a issue, se houver. Inclua uma captura antes e depois se a mudança for visual.

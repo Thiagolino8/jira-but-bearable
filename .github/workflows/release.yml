@@ -49,12 +49,28 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - uses: ./.github/actions/setup-forge
+
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-packager,cargo-generate-rpm
 
       - name: Build
-        run: cargo build --workspace --release --locked
+        # Os binários levam a std compilada pelo Forge, não a pré-compilada pelo LLVM.
+        env:
+          FORGE_BUILD_STD: 1
+        run: |
+          forge build --workspace --release --locked
+          # Com a std compilada (-Zbuild-std), os binários saem em target/<triple>/release;
+          # os empacotadores e os tar.gz os procuram em target/release.
+          triple=$(rustc -vV | sed -n 's/^host: //p')
+          mkdir -p target/release
+          for bin in jbb jbb-mcp; do
+            for file in "$bin" "$bin.exe"; do
+              if [[ -f "target/$triple/release/$file" ]]; then cp "target/$triple/release/$file" target/release/; fi
+            done
+          done
+          ls -la target/release/jbb*
 
       - name: Pacotes Linux (deb, AppImage, rpm, tar.gz)
         if: runner.os == 'Linux'

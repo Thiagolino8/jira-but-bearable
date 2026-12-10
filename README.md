@@ -127,15 +127,24 @@ Não é necessário um serviço adicional de atualização: os pacotes e o `SHA2
 
 ## Compilar
 
-Requisitos: Rust 1.99.1, instalado automaticamente pelo `rust-toolchain.toml` via rustup. No Linux também são necessários os headers de Wayland/X11:
+O projeto compila com o [Forge](https://github.com/0xtlt/forge), um backend do rustc que gera código sem LLVM. Requisitos: rustup e, no Linux, os headers de Wayland/X11:
 
 ```sh
 sudo apt install pkg-config libxkbcommon-dev libwayland-dev
 ```
 
+Instale o Forge uma vez (Linux, macOS ou Git Bash no Windows; no Windows, defina antes `FORGE_EXPERIMENTAL_WINDOWS=1`). O script também instala o toolchain do `rust-toolchain.toml`:
+
 ```sh
-cargo build --release
+scripts/install-forge.sh
+export PATH="$HOME/.forge/bin:$PATH"
 ```
+
+```sh
+FORGE_BUILD_STD=1 forge build --release
+```
+
+`FORGE_BUILD_STD=1` compila também a std com o Forge, como nos pacotes publicados.
 
 Os binários ficam em `target/release/jbb` e `target/release/jbb-mcp`.
 
@@ -221,14 +230,14 @@ Ou, num `.mcp.json`:
 Veja o [guia de contribuição](CONTRIBUTING.md) para preparar um pull request e gerar uma prévia do changelog.
 
 ```sh
-cargo test --workspace
-cargo clippy --workspace --all-targets
+forge test --workspace
+forge clippy --workspace --all-targets
 ```
 
 Builds de debug renderizam cenas com dados fictícios sem precisar de conta no Jira:
 
 ```sh
-cargo run -p jbb-app -- --snap /tmp/demo.png --scene demo --size 1320x840 --theme dark
+forge run -p jbb-app -- --snap /tmp/demo.png --scene demo --size 1320x840 --theme dark
 ```
 
 Cenas disponíveis: `demo`, `epic` (épico aberto com a coluna de cada filho), `epic-menu`, `light`, `palette`, `menu`, `bulk`, `help`, `pr`, `pr-checks`, `pr-files` (as abas do pull request), `themes`, `theme-draft`, `signin` e `update` (atualização pronta para instalar).

@@ -48,8 +48,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: ./.github/actions/setup-forge
       - name: Testes
-        run: cargo test --workspace --locked
+        run: forge test --workspace --locked
 
   clippy:
     name: Clippy
@@ -61,8 +62,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: ./.github/actions/setup-forge
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: forge clippy --workspace --all-targets --locked -- -D warnings
 
   build:
     name: Build ${{ matrix.name }}
@@ -80,7 +82,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: ./.github/actions/setup-forge
       - name: Build
-        run: cargo build --workspace --release --locked
+        # A std compilada pelo Forge, não a pré-compilada pelo LLVM.
+        env:
+          FORGE_BUILD_STD: 1
+        run: forge build --workspace --release --locked
       - name: Testar atualização no sistema nativo
-        run: cargo test -p jbb-app --release --locked updater::tests
+        run: forge test -p jbb-app --release --locked updater::tests

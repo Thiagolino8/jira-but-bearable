@@ -1,3 +1,5 @@
 [toolchain]
-channel = "1.99.1"
-components = ["clippy", "rustfmt"]
+# O nightly com que o Forge é desenvolvido: só nele o Forge compila também a std (FORGE_BUILD_STD).
+# Ao trocar, confira se o Forge de scripts/install-forge.sh tem plugin para o novo toolchain.
+channel = "nightly-2026-11-13"
+components = ["clippy", "rustfmt", "rust-src"]
