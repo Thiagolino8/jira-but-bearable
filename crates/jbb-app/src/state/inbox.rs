@@ -74,10 +74,11 @@ pub struct Inbox {
 /// Whether `now`, a copy of the card of `row`, is out of the column the reading placed it in:
 /// another status the column doesn't map, or another project (another board, whatever its
 /// status ids). A board's column also holds no change but the status: its filter may leave
-/// the card out (another assignee, a label gone) until a reading confirms it.
+/// the card out (another assignee, a label gone) until a reading confirms it. The impediment
+/// flag is no filter of a column: one copy may not have asked for it.
 fn out_of_column(row: &inbox::Row, now: &Card) -> bool {
     let Some(t) = &row.facts.column else { return true };
-    let unconfirmed = t.board && row.card != Card { status: row.card.status.clone(), updated_ms: row.card.updated_ms, ..now.clone() };
+    let unconfirmed = t.board && row.card != Card { status: row.card.status.clone(), updated_ms: row.card.updated_ms, flagged: row.card.flagged, ..now.clone() };
     unconfirmed || now.project_key != row.card.project_key || (now.status.id != row.card.status.id && !t.statuses.contains(&now.status.id))
 }
 
@@ -784,6 +785,9 @@ mod tests {
         relabeled.updated_ms = NOW + 1;
         i.recompute("me", NOW, None, &HashMap::from([("8".to_owned(), relabeled)]));
         assert!(!i.scored["8"].0.has(inbox::Signal::Column), "the board's filter may leave it out: unknown until a reading");
+        let flagged = Card { flagged: Some(true), updated_ms: NOW + 1, ..c.clone() };
+        i.recompute("me", NOW, None, &HashMap::from([("8".to_owned(), flagged)]));
+        assert!(i.scored["8"].0.has(inbox::Signal::Column), "the impediment flag is no filter of the column");
     }
 
     #[test]

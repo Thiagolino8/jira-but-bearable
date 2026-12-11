@@ -464,7 +464,7 @@ pub fn card_row(c: &Card, selected: bool, marked: bool, me: Option<&str>, why: &
         .gap(5.0)
         .items_end()
         .child(text(age.to_owned()).font(k.ty.small).color(k.c.text_faint))
-        .child(row().gap(6.0).center_y().children(c.priority.as_deref().and_then(|p| theme::priority_mark(l, p))).children(assigning).children(who));
+        .child(row().gap(6.0).center_y().children(c.is_flagged().then(|| theme::flag_mark(l, 12.0).key("card-flag"))).children(c.priority.as_deref().and_then(|p| theme::priority_mark(l, p))).children(assigning).children(who));
     let h = if tall { NOW_H } else { CARD_H };
     let bar = el().absolute(0.0, 10.0).w(2.5).h(h - 20.0).radius(1.25).fill(if selected { l.accent } else { l.accent.alpha(0.0) });
     let fill = match (selected, marked) {
@@ -487,6 +487,9 @@ pub fn card_row(c: &Card, selected: bool, marked: bool, me: Option<&str>, why: &
         .checked(selected)
         .label({
             let mut said = format!("{} {}", c.key, c.summary);
+            if c.is_flagged() {
+                said.push_str(", com impedimento");
+            }
             if marked {
                 said.push_str(", marcado");
             }

@@ -1640,8 +1640,14 @@ impl Engine {
             };
             if current.as_ref().is_none_or(|(at, ..)| *at != id) {
                 current = client.map(|client| (id, client, Store::open_for(&cfg).ok()));
-            } else if let Some((_, _, store @ None)) = current.as_mut() {
+                if let Some((_, client, Some(store))) = current.as_ref() {
+                    seed_flag_field(client, store);
+                }
+            } else if let Some((_, client, store @ None)) = current.as_mut() {
                 *store = Store::open_for(&cfg).ok(); // busy or locked last time: tried again
+                if let Some(store) = store.as_ref() {
+                    seed_flag_field(client, store);
+                }
             }
             let Some((_, client, store)) = current.as_mut() else { continue };
             if role == Role::Account
@@ -1721,6 +1727,7 @@ impl Engine {
             *v = Found::Running(id);
         }
         let Some(cfg) = self.session.read().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|s| s.id == id).map(|s| s.cfg.clone()) else { return };
+        let _ = self.fields(id, client, store); // the cards it reads carry the flag
         let mut changed = false;
         let outcome = self.find_visited(&cfg, client, store, &mut changed);
         // What came is shown, even if the rest waits; a pass that found everything already on disk
@@ -1882,6 +1889,7 @@ impl Engine {
     /// Jira asked for fails it, so the caller sends nothing more; any other failure reads as none.
     fn fields(&self, id: u64, client: &Client, store: &Option<Store>) -> Result<FieldIds, String> {
         if let Some(f) = self.session.read().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|s| s.id == id).and_then(|s| s.fields.clone()) {
+            client.set_flag_field(f.flagged.clone());
             return Ok(f);
         }
         // "fields.v2": the earlier entry predates `flagged`, which it would read as absent.
@@ -1900,6 +1908,7 @@ impl Engine {
             },
         };
         let ids = ids.unwrap_or_default();
+        client.set_flag_field(ids.flagged.clone());
         if let Some(s) = self.session.write().unwrap_or_else(|e| e.into_inner()).as_mut().filter(|s| s.id == id) {
             s.fields = Some(ids.clone());
         }
@@ -1956,6 +1965,7 @@ impl Engine {
                 self.emit_in(id, Ev::Inbox { req, data, cached: false });
             }
             Cmd::List { id: list, jql, req, reconcile } => {
+                let _ = self.fields(id, client, store); // the flag's field, so the cards read it
                 let cards = client.search_all(&jql, 300, &reconcile).map(|(c, _)| c).map_err(|e| e.to_string());
                 // The projects of the person's own work (or, with none assigned and no scope yet,
                 // of what they've been looking at) scope the sprint lists. Decided in the same
@@ -2307,6 +2317,7 @@ impl Engine {
                 self.emit_in(id, Ev::Captured { draft, project, sent });
             }
             Cmd::CaptureParent { key } => {
+                let _ = self.fields(id, client, store);
                 let card = client.card(&key).map(Box::new).map_err(|e| e.to_string());
                 self.emit_in(id, Ev::CaptureParent { key, card });
             }
@@ -2315,6 +2326,7 @@ impl Engine {
                 self.emit_in(id, Ev::Local { seq, cards });
             }
             Cmd::Remote { seq, query } => {
+                let _ = self.fields(id, client, store);
                 let cards = client.text_search(&query, 30).map_err(|e| e.to_string());
                 if let (Ok(c), Some(s)) = (&cards, store.as_mut()) {
                     let _ = s.put_cards(c);
@@ -2322,6 +2334,7 @@ impl Engine {
                 self.emit_in(id, Ev::Remote { seq, cards });
             }
             Cmd::Jql { seq, jql, reconcile } => {
+                let _ = self.fields(id, client, store);
                 let cards = client.search_all(&jql, 200, &reconcile).map(|(c, _)| c).map_err(|e| e.to_string());
                 if let (Ok(c), Some(s)) = (&cards, store.as_mut()) {
                     let _ = s.put_cards(c);
@@ -2347,6 +2360,15 @@ impl Engine {
 /// The configuration of session `id`, if still current.
 /// Looks among the cards I created in `project` since `sent_ms` for the one of draft `draft`
 /// (see `capture::PROPERTY`).
+/// The impediment field the cache knows for this site (see `Engine::fields`), told to `client`
+/// before its first reading: the cards read then come flagged or not. Left as is when the cache
+/// doesn't know the field yet (the session's first `fields` tells it).
+fn seed_flag_field(client: &Client, store: &Store) {
+    if let Some(ids) = store.get::<FieldIds>("fields.v2") {
+        client.set_flag_field(ids.flagged);
+    }
+}
+
 fn confirm(client: &Client, draft: &str, project: &str, sent_ms: i64) -> capture::Sent {
     let unsure = |e: jbb_core::jira::Error| capture::Sent::Unsure(format!("Não deu para confirmar se o card foi criado: {e}"));
     let cards = match client.search(&capture::recent(project, sent_ms, time::now_ms()), 100) {

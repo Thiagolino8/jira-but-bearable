@@ -24,6 +24,7 @@ pub fn card(key: &str) -> Card {
         project_name: String::new(),
         parent: None,
         labels: vec![],
+        flagged: None,
         created_ms: 0,
         updated_ms: 0,
     }
