@@ -71,6 +71,9 @@ jobs:
             cp "target/$triple/release/$bin$ext" target/release/
           done
           ls -la target/release/jbb*
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            scripts/conferir-linker.sh target/release/{jbb,jbb-mcp}.exe
+          fi
 
       - name: Pacotes Linux (deb, AppImage, rpm, tar.gz)
         if: runner.os == 'Linux'

@@ -154,7 +154,10 @@ No Windows, o assembly passa pelo `as` das binutils do MinGW, não pelo do LLVM.
 
 `FORGE_BUILD_STD=1` compila também a std com o Forge. Os binários ficam em `target/<triple>/release/`, por exemplo `target/x86_64-unknown-linux-gnu/release/jbb` e `target/x86_64-unknown-linux-gnu/release/jbb-mcp`. Sem `FORGE_BUILD_STD`, ficam em `target/release/` e levam a std pré-compilada pelo LLVM.
 
-Ficam fora do Forge: o próprio `forge` e o plugin, compilados com o LLVM porque só rodam no build, e o código C das dependências (SQLite, BLAKE3), compilado pelo compilador C do sistema. No macOS, esse compilador é o Apple clang, que também monta o assembly (`asm!` da std e das dependências): lá não há assembler fora do LLVM.
+Ficam fora do Forge:
+
+- o que só roda durante o build e não vai para os binários: o próprio `forge` e o plugin, os build scripts e, no Windows, os proc-macros, todos compilados com o LLVM;
+- o código C das dependências (SQLite, BLAKE3), compilado pelo compilador C do sistema. No macOS, esse compilador é o Apple clang, que também monta o assembly (`asm!` da std e das dependências): lá não há assembler fora do LLVM.
 
 ## Entrar
 
