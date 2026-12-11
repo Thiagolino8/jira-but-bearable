@@ -150,9 +150,11 @@ export FORGE_NO_LLD=1            # Linux: liga com o ld do sistema, não com o l
 FORGE_BUILD_STD=1 forge build --release
 ```
 
+No Windows, o assembly passa pelo `as` das binutils do MinGW, não pelo do LLVM. No MSYS2, instale com `pacman -S mingw-w64-x86_64-binutils` e aponte `FORGE_AS` para ele, por exemplo `FORGE_AS='C:\msys64\mingw64\bin\as.exe'`. Sem esse `as`, o build falha com `FORGE_NO_LLVM_FALLBACK=1`.
+
 `FORGE_BUILD_STD=1` compila também a std com o Forge. Os binários ficam em `target/<triple>/release/`, por exemplo `target/x86_64-unknown-linux-gnu/release/jbb` e `target/x86_64-unknown-linux-gnu/release/jbb-mcp`. Sem `FORGE_BUILD_STD`, ficam em `target/release/` e levam a std pré-compilada pelo LLVM.
 
-Ficam fora do Forge: o próprio `forge` e o plugin, compilados com o LLVM porque só rodam no build, e o código C das dependências (SQLite, BLAKE3), compilado pelo compilador C do sistema, que no macOS é o Apple clang.
+Ficam fora do Forge: o próprio `forge` e o plugin, compilados com o LLVM porque só rodam no build, e o código C das dependências (SQLite, BLAKE3), compilado pelo compilador C do sistema. No macOS, esse compilador é o Apple clang, que também monta o assembly (`asm!` da std e das dependências): lá não há assembler fora do LLVM.
 
 ## Entrar
 

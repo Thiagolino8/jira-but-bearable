@@ -89,6 +89,18 @@ jobs:
         env:
           FORGE_BUILD_STD: 1
         run: scripts/sem-llvm.sh forge build --workspace --release --locked
+      - name: Conferir o linker
+        if: runner.os == 'Windows'
+        # O link.exe do MSVC grava o cabeçalho Rich antes do cabeçalho PE; o lld-link (LLVM), não.
+        shell: bash
+        run: |
+          for bin in jbb jbb-mcp; do
+            exe="target/x86_64-pc-windows-msvc/release/$bin.exe"
+            if ! head -c 1024 "$exe" | grep -aq Rich; then
+              echo "::error::$exe não foi ligado pelo link.exe do MSVC"
+              exit 1
+            fi
+          done
       - name: Testar atualização no sistema nativo
         shell: bash
         run: scripts/sem-llvm.sh forge test -p jbb-app --release --locked updater::tests

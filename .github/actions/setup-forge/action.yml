@@ -22,6 +22,15 @@ runs:
           fi
         } >> "$GITHUB_ENV"
 
+    # O Forge monta o assembly do Windows com o as das binutils do MinGW (GNU), não com o do LLVM (clang ou rustc).
+    - name: Assembler GNU
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        C:\msys64\usr\bin\pacman.exe -Sy --noconfirm --needed mingw-w64-x86_64-binutils
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        "FORGE_AS=C:\msys64\mingw64\bin\as.exe" >> $env:GITHUB_ENV
+
     - uses: actions/cache@v4
       with:
         path: |
