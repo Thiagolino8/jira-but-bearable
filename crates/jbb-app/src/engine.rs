@@ -282,6 +282,9 @@ pub enum Cmd {
     /// `issue`: the id it goes to (empty: whatever is under `key`).
     Comment { key: String, issue: String, body: String },
     Assign { key: String, issue: String, to: Option<User> },
+    /// Flags card `key` (`issue`: its id, empty when not known) as an impediment, or takes the
+    /// flag off (see `Client::set_flag`).
+    Flag { key: String, issue: String, on: bool },
     /// Deletes issue `issue` (shown as `key`) for good, never its subtasks (see
     /// `Client::delete_issue`). Answers with an [`Ev::Deleted`].
     Delete { key: String, issue: String },
@@ -1131,7 +1134,7 @@ impl Engine {
                 eprintln!("jbb: avanço de {key} até {column} parou: {error}");
                 Ev::Changed { key, change: Change::Card, what: String::new(), result: Err(error) }
             }
-            Cmd::Transition { key, .. } | Cmd::Assign { key, .. } | Cmd::SetField { key, .. } => Ev::Changed { key, change: Change::Card, what: String::new(), result: Err(error) },
+            Cmd::Transition { key, .. } | Cmd::Assign { key, .. } | Cmd::Flag { key, .. } | Cmd::SetField { key, .. } => Ev::Changed { key, change: Change::Card, what: String::new(), result: Err(error) },
             Cmd::Comment { key, .. } => Ev::Changed { key, change: Change::Comment(None), what: String::new(), result: Err(error) },
             Cmd::Remote { seq, .. } => Ev::Remote { seq, cards: Err(error) },
             Cmd::Editables { key, req, .. } => Ev::Editables { key, req, result: Err(error), points: None, missed: false },
@@ -2219,6 +2222,13 @@ impl Engine {
                 let result = self.write(id, || client.assign(target, to.as_ref().map(|u| u.account_id.as_str())).map_err(|e| e.to_string()));
                 let who = to.map_or_else(|| "ninguém".to_owned(), |u| u.name);
                 self.emit_in(id, Ev::Changed { key: key.clone(), change: Change::Card, what: format!("{key} atribuído a {who}"), result });
+            }
+            Cmd::Flag { key, issue, on } => {
+                let target = if issue.is_empty() { &key } else { &issue };
+                let field = self.fields(id, client, store).and_then(|ids| ids.flagged.ok_or_else(|| jbb_core::jira::NO_FLAG_FIELD.to_owned()));
+                let result = field.and_then(|field| self.write(id, || client.set_flag(target, &field, on).map_err(|e| e.to_string())));
+                let what = if on { format!("Impedimento adicionado em {key}") } else { format!("Impedimento removido de {key}") };
+                self.emit_in(id, Ev::Changed { key: key.clone(), change: Change::Card, what, result });
             }
             Cmd::Delete { key, issue } => {
                 let result = self.write(id, || client.delete_issue(&issue).map_err(|e| e.to_string()));

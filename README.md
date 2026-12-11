@@ -19,10 +19,11 @@ O repositório tem três crates:
 - Ler descrição e comentários renderizados em Markdown, com filhos, vínculos e anexos. Links para `/browse/CHAVE` abrem dentro do app.
 - Ver no próprio app o pull request ligado ao card, em três abas: visão geral (estado, revisões, tamanho, branches e descrição), checks (falhas primeiro, com duração e link para o log) e arquivos alterados (o diff). Vale para os PRs no `github.com` da seção Desenvolvimento e da seção de PRs do GitHub, lidos pelo GitHub CLI (`gh`) já autenticado. **Abrir no GitHub** leva ao navegador. PRs em outros serviços abrem direto no navegador.
 - Mudar status, pegar para si, trocar responsável e comentar em Markdown. A mudança aparece na hora e o app confirma com o Jira em seguida.
+- Sinalizar um card com impedimento, ou tirar a sinalização, com `!`, pelo menu de contexto ou, no card aberto, clicando no chip **Impedimento**. O card ganha a bandeira do Jira na hora. Se o campo de impedimento estiver fora da tela de edição do projeto, o app usa a mesma sinalização dos boards do Jira.
 - Editar o card no lugar: título (`F2`), descrição em Markdown (`Shift E`) e, na seção Campos, qualquer campo que o Jira deixa mudar (prioridade, rótulos, datas, pontos, sprint ativa ou futura, componentes, versões, pai, pessoas e campos próprios). Os chips do cabeçalho também abrem o editor do campo. O responsável (`a`) busca pessoas no Jira enquanto você digita. Antes de gravar, o app confere se o campo mudou no Jira desde que você começou; se mudou, ou se o Jira recusar, o editor volta com o motivo e com o que você escreveu. Texto longo com conteúdo que o Markdown não preserva (menções, imagens, células coloridas) só é editado no Jira.
 - Excluir um card pelo menu de contexto (**Excluir card…**). O app pede confirmação e exclui pelo id do item. Nunca leva subtarefas junto: um card com subtarefas é recusado pelo Jira, e o diálogo diz quais excluir antes.
 - Ver qualquer lista como quadro (`v`), com as colunas do board do Jira (e seus limites de WIP), por status ou por categoria, e raias por pessoa, pai, prioridade ou tipo. Arrastar um card para outra coluna, ou `Shift L`/`Shift H`, faz a transição no Jira. Sem transição direta para uma coluna mais à direita do board do Jira, o card avança pelas colunas do caminho. Começar um card sem responsável (levá-lo para "em andamento" de outra categoria) o atribui a você, se ninguém o tiver assumido no Jira. As automações ficam no menu do raio e valem para todos os quadros, assim como os cards compactos; colunas, raias, colunas dobradas e o board escolhido ficam guardados por lista.
-- Agir em vários cards de uma vez na lista: marque com `x` (ou `Ctrl`/`Cmd` + clique, `Shift` + clique para um intervalo, `Shift X` para todos) e use a barra que aparece sob o título. Com cards marcados, `s`, `a`, `i`, `y`, `Shift Y` e `o` valem para todos eles: o menu de status mostra os destinos que cada card alcança, cada card segue pela própria transição, e um único aviso diz quantos foram e quais falharam.
+- Agir em vários cards de uma vez na lista: marque com `x` (ou `Ctrl`/`Cmd` + clique, `Shift` + clique para um intervalo, `Shift X` para todos) e use a barra que aparece sob o título. Com cards marcados, `s`, `a`, `i`, `!`, `y`, `Shift Y` e `o` valem para todos eles: o menu de status mostra os destinos que cada card alcança, cada card segue pela própria transição, e um único aviso diz quantos foram e quais falharam.
 - Clicar com o botão direito (ou usar a tecla Menu ou `Shift F10`) num card da lista ou do quadro, numa lista da barra lateral, numa coluna do quadro ou, no card aberto, em filhos, vínculos, pull requests, anexos e comentários abre um menu com as ações do item. Num card marcado, o menu age sobre todos os marcados.
 - Escolher o tema. Além do Clássico, vêm os temas do T3 Code (T3 Code, T3 Chat, Grove, Ocean, Ember e Iris) e versões próprias de Dracula, Monokai, Tokyo Night e Ayu, todos adaptados ao app, com texto secundário e destaque legíveis e versão clara e escura. O modo claro e o escuro usam temas escolhidos à parte, então dá para combinar o claro de um com o escuro de outro. O modo segue o do sistema, e `t` inverte. A tela de temas abre pelo ícone de paleta no rodapé da barra lateral ou por "Tema — Escolher ou criar temas" no `Ctrl K`, e também cria, edita e exclui temas próprios.
 - Fazer tudo pelo teclado. `?` mostra todos os atalhos.
@@ -35,6 +36,7 @@ O repositório tem três crates:
 | `s` | Mudar status |
 | `i` | Pegar para mim |
 | `a` | Mudar responsável (busca pessoas) |
+| `!` | Adicionar ou remover impedimento |
 | `F2` / `Shift E` | Editar título / descrição |
 | `c`, depois `Ctrl Enter` | Comentar |
 | `x` / `Shift X` | Marcar o card e ir ao próximo / marcar ou desmarcar todos |
@@ -188,6 +190,7 @@ Ferramentas expostas:
 | `jira_transitions` / `jira_transition` | Lista e aplica transições, por id, nome ou status de destino |
 | `jira_comment` | Comenta em Markdown |
 | `jira_assign` | Atribui a mim, a ninguém, a um `accountId` ou a um nome |
+| `jira_flag` | Sinaliza o card com impedimento ou remove a sinalização |
 | `jira_update_issue` | Edita título e descrição. A descrição é substituída inteira, e a ferramenta recusa a troca quando a descrição atual tem conteúdo que o Markdown não representa (menções, imagens, painéis, cores) ou uma estrutura que voltaria diferente, como uma tabela sem linha de cabeçalho |
 | `jira_create_issue` | Cria card |
 | `jbb_open` | Abre o card na janela do app. Com o app fechado, inicia o `jbb` que está na mesma pasta do `jbb-mcp` |

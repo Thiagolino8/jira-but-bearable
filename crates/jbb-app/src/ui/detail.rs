@@ -308,8 +308,20 @@ fn head(s: &App, c: &Card, d: Option<&Detail>, l: &Look, layer: &mut Vec<El>) ->
     };
     let mut props = row().key("props").w_full().gap(6.0).flex_wrap().child(status).child(assignee);
     if c.is_flagged() {
-        let flag = chip(l, "flag-chip").border(1.0, theme::flagged_edge(l)).fill(theme::flagged_fill(l, k.c.layer_01));
-        props = props.child(flag.label("Com impedimento no Jira").child(theme::flag_mark(l, 13.0)).child(text("Impedimento").font(k.ty.small_medium).color(k.c.text_base)));
+        // Pressed, the flag comes off (`!` too).
+        let flag = chip(l, "flag-chip")
+            .border(1.0, theme::flagged_edge(l))
+            .fill(theme::flagged_fill(l, k.c.layer_01))
+            .focusable(true)
+            .press_on_return()
+            .focus_ring(2.0, 1.0, k.c.border_focus)
+            .cursor(rune::Cursor::Pointer)
+            .hover_fill(k.c.hover)
+            .role("button")
+            .help("Remover impedimento (!)")
+            .label("Com impedimento no Jira. Remover (!)")
+            .on_press(|s: &mut App| s.toggle_flag());
+        props = props.child(flag.child(theme::flag_mark(l, 13.0)).child(text("Impedimento").font(k.ty.small_medium).color(k.c.text_base)));
     }
     props = props.child(chip(l, "kind-chip").child(theme::kind_mark(l, c.kind.kind(), 13.0)).child(text(c.kind.name.clone()).font(k.ty.small_medium).color(k.c.text_base)));
     if let Some(p) = &c.priority {
@@ -386,6 +398,7 @@ fn head(s: &App, c: &Card, d: Option<&Detail>, l: &Look, layer: &mut Vec<El>) ->
         if s.me.is_some() && !mine {
             shortcuts.push((&["I"], "Pegar para mim"));
         }
+        shortcuts.push((&["!"], if c.is_flagged() { "Remover impedimento" } else { "Adicionar impedimento" }));
         if d.is_some() {
             shortcuts.push((&["C"], "Comentar"));
         }

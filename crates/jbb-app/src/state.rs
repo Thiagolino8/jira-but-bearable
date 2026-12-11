@@ -288,6 +288,8 @@ pub enum Source {
 enum Field {
     Status(Status),
     Assignee(Option<User>),
+    /// The impediment flag: on or off (see `Card::flagged`).
+    Flag(bool),
     /// Any other field, by id (see `state::edit`): the value sent, and what it shows. The row
     /// shows it too where it has the field (title, priority, labels).
     Other { id: String, to: serde_json::Value, text: String },
@@ -298,6 +300,7 @@ impl Field {
         match self {
             Field::Status(s) => c.status = s.clone(),
             Field::Assignee(u) => c.assignee = u.clone(),
+            Field::Flag(on) => c.flagged = Some(*on),
             Field::Other { id, to, text } => match id.as_str() {
                 "summary" => c.summary.clone_from(text),
                 "priority" => {
@@ -2057,6 +2060,22 @@ impl App {
         let Some(key) = self.change_card_of(key, Field::Assignee(to.clone())) else { return false };
         let issue = self.pending[&key].shown.id.clone();
         self.engine.send(Cmd::Assign { key, issue, to });
+        true
+    }
+
+    /// `!`: flags the selected card as an impediment, or takes the flag off.
+    pub fn toggle_flag(&mut self) {
+        let Some(key) = self.selected.clone() else { return };
+        let on = !self.card(&key).is_some_and(Card::is_flagged);
+        self.flag_of(&key, on);
+    }
+
+    /// Flags card `key` as an impediment (`on`) or takes the flag off; whether it went (none
+    /// while another change settles).
+    pub fn flag_of(&mut self, key: &str, on: bool) -> bool {
+        let Some(key) = self.change_card_of(key, Field::Flag(on)) else { return false };
+        let issue = self.pending[&key].shown.id.clone();
+        self.engine.send(Cmd::Flag { key, issue, on });
         true
     }
 

@@ -211,6 +211,8 @@ fn tools() -> Value {
         { "name": "jira_comment", "description": "Adiciona um comentário (Markdown).", "inputSchema": schema(json!({ "key": key, "body": { "type": "string" } }), &["key", "body"]) },
         { "name": "jira_assign", "description": "Atribui o card. `assignee` é \"me\", \"none\", um accountId ou parte do nome de uma pessoa. Com `account_id`, atribui a essa conta exata, sem busca por nome.",
           "inputSchema": schema(json!({ "key": key, "assignee": { "type": "string" }, "account_id": { "type": "string", "description": "accountId exato do Jira" } }), &["key"]) },
+        { "name": "jira_flag", "description": "Sinaliza o card com impedimento (`flagged` true) ou remove a sinalização (`flagged` false), como a bandeira do Jira.",
+          "inputSchema": schema(json!({ "key": key, "flagged": { "type": "boolean" } }), &["key", "flagged"]) },
         { "name": "jira_update_issue", "description": "Muda o título e/ou a descrição (Markdown; substitui a descrição inteira). Recusa trocar uma descrição que tenha conteúdo que o Markdown não representa (menções, imagens, painéis, cores…), para não apagá-lo.",
           "inputSchema": schema(json!({ "key": key, "summary": { "type": "string" }, "description": { "type": "string" } }), &["key"]) },
         { "name": "jira_create_issue", "description": "Cria um card. `type` é o nome do tipo de item no projeto (por exemplo História, Tarefa, Bug, Subtarefa).",
@@ -534,6 +536,14 @@ fn jira_tool(cx: &mut Ctx, name: &str, args: &Value) -> ToolResult {
             cx.client()?.assign(&key, account.as_deref()).map_err(|e| e.to_string())?;
             let _ = cx.detail(&key, true);
             Ok(format!("{key} atribuído a {label}."))
+        }
+        "jira_flag" => {
+            let key = key_arg(args, "key")?;
+            let on = args["flagged"].as_bool().ok_or_else(|| "Informe `flagged` (true ou false).".to_owned())?;
+            let field = cx.field_ids()?.flagged.ok_or_else(|| jira::NO_FLAG_FIELD.to_owned())?;
+            cx.client()?.set_flag(&key, &field, on).map_err(|e| e.to_string())?;
+            let _ = cx.detail(&key, true);
+            Ok(if on { format!("{key} sinalizado com impedimento.") } else { format!("Impedimento removido de {key}.") })
         }
         "jira_update_issue" => {
             let key = key_arg(args, "key")?;

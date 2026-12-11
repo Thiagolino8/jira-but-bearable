@@ -335,7 +335,7 @@ impl App {
         let sets = |f: &Field| match f {
             Field::Other { id: other, .. } => other == id,
             Field::Assignee(_) => id == ASSIGNEE,
-            Field::Status(_) => false,
+            Field::Status(_) | Field::Flag(_) => false,
         };
         Some((text, p.sync(&sets, &checking)))
     }

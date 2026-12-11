@@ -254,3 +254,24 @@ fn lists_and_searches_ask_for_the_flag_field_the_cache_knows() {
         assert_eq!(jira.requests().len(), 1, "{tool}: the field came from the cache");
     }
 }
+
+#[test]
+fn jira_flag_sets_or_takes_off_the_flag_and_says_when_the_site_has_no_such_field() {
+    use jbb_core::test_support::FakeJira;
+    let (client, jira) = FakeJira::start(vec![("PUT", "/rest/api/3/issue/A-1".into(), vec![(204, Value::Null)])]);
+    let store = Store::memory().unwrap();
+    store.set("fields.v2", &FieldIds { flagged: Some("customfield_9".into()), ..FieldIds::default() }).unwrap();
+    let mut cx = Ctx { client: Some(client), store: Some(store), checked: true, ..Ctx::default() };
+    assert_eq!(jira_tool(&mut cx, "jira_flag", &serde_json::json!({ "key": "a-1", "flagged": true })).unwrap(), "A-1 sinalizado com impedimento.");
+    assert_eq!(jira_tool(&mut cx, "jira_flag", &serde_json::json!({ "key": "A-1", "flagged": false })).unwrap(), "Impedimento removido de A-1.");
+    assert!(jira_tool(&mut cx, "jira_flag", &serde_json::json!({ "key": "A-1" })).unwrap_err().contains("flagged"));
+    let puts = jira.requests().into_iter().filter(|(m, _)| m == "PUT").count();
+    assert_eq!(puts, 2);
+
+    let (client, jira) = FakeJira::start(Vec::new());
+    let store = Store::memory().unwrap();
+    store.set("fields.v2", &FieldIds::default()).unwrap();
+    let mut cx = Ctx { client: Some(client), store: Some(store), checked: true, ..Ctx::default() };
+    assert_eq!(jira_tool(&mut cx, "jira_flag", &serde_json::json!({ "key": "A-1", "flagged": true })).unwrap_err(), jbb_core::jira::NO_FLAG_FIELD);
+    assert!(jira.requests().is_empty(), "nothing sent");
+}
