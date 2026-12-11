@@ -835,3 +835,29 @@ fn the_card_s_sections_stay_put_when_one_shows_up_above_them() {
     }
     assert!(drawn(&rt, "fields-reading").is_some(), "the fields came in above");
 }
+
+/// The reading over, the sweep goes in the frame the cards start back to full tone, the list's
+/// and the board's: never left running, fading, over cards already whole.
+#[test]
+fn the_sweep_goes_with_the_reading_not_after_the_cards() {
+    for scene in [crate::shell::scene_demo as fn(&mut App), crate::shell::scene_board] {
+        let mut rt = runtime(scene);
+        let id = rt.state.current.clone();
+        let board = rt.state.on_board();
+        let (sweep, cards) = if board { ("board-sweep-run", "board-scroll") } else { ("list-sweep-run", "list-rows") };
+        let req = rt.state.lists[&id].req;
+        let read = rt.state.lists[&id].cards.clone();
+        list_answer(&mut rt, &id, req, read.clone());
+        advance(&mut rt, 1.0);
+        rt.state.fetch_list(&id);
+        redraw(&mut rt);
+        advance(&mut rt, 1.0);
+        assert!(rt.find(sweep).is_some(), "read again (board: {board})");
+        let req = rt.state.lists[&id].req;
+        list_answer(&mut rt, &id, req, read);
+        let tone = drawn(&rt, cards).expect("the cards");
+        assert!(tone < 1.0, "the cards on their way back to full tone, at {tone} (board: {board})");
+        let left = rt.elements().iter().find(|e| e.key.as_deref() == Some(sweep)).map(|e| e.opacity);
+        assert_eq!(left, None, "the sweep gone with the reading (board: {board})");
+    }
+}
