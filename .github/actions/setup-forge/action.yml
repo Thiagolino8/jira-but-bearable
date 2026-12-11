@@ -1,0 +1,55 @@
+name: Forge
+description: Instala o Forge de scripts/install-forge.sh, põe no PATH e proíbe o LLVM no código do app.
+
+runs:
+  using: composite
+  steps:
+    - name: Ambiente do Forge
+      shell: bash
+      run: |
+        {
+          # O build falha em vez de compilar um crate com o LLVM.
+          echo "FORGE_NO_LLVM_FALLBACK=1"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            echo "FORGE_EXPERIMENTAL_WINDOWS=1"
+          else
+            # Proc-macros e bibliotecas do host também pelo Forge (só macOS e Linux glibc).
+            echo "FORGE_HOST_MACROS=1"
+          fi
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            # Liga com o ld do sistema, não com o rust-lld (LLVM) que o Forge e o rustc usam por padrão.
+            echo "FORGE_NO_LLD=1"
+          fi
+        } >> "$GITHUB_ENV"
+
+    # O Forge monta o assembly do Windows com o as das binutils do MinGW (GNU), não com o do LLVM (clang ou rustc).
+    - name: Assembler GNU
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        C:\msys64\usr\bin\pacman.exe -Sy --noconfirm --needed mingw-w64-x86_64-binutils
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        "FORGE_AS=C:\msys64\mingw64\bin\as.exe" >> $env:GITHUB_ENV
+
+    - uses: actions/cache@v4
+      with:
+        path: |
+          ~/.forge/bin
+          ~/.forge/backend
+          ~/.forge/jbb-forge-ref
+        key: forge-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/install-forge.sh', 'rust-toolchain.toml') }}
+
+    - name: Instalar o Forge
+      shell: bash
+      run: scripts/install-forge.sh
+
+    - name: PATH
+      shell: bash
+      run: |
+        bin="$HOME/.forge/bin"
+        if command -v cygpath > /dev/null; then bin=$(cygpath -w "$bin"); fi
+        echo "$bin" >> "$GITHUB_PATH"
+
+    - name: Conferir a instalação
+      shell: bash
+      run: forge doctor

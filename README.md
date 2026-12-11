@@ -129,17 +129,37 @@ Não é necessário um serviço adicional de atualização: os pacotes e o `SHA2
 
 ## Compilar
 
-Requisitos: Rust 1.99.1, instalado automaticamente pelo `rust-toolchain.toml` via rustup. No Linux também são necessários os headers de Wayland/X11:
+O projeto compila com o [Forge](https://github.com/0xtlt/forge), um backend do rustc que gera código sem LLVM. Requisitos: rustup e, no Linux, os headers de Wayland/X11:
 
 ```sh
 sudo apt install pkg-config libxkbcommon-dev libwayland-dev
 ```
 
+Instale o Forge uma vez (Linux, macOS ou Git Bash no Windows). O script também instala o toolchain do `rust-toolchain.toml`:
+
 ```sh
-cargo build --release
+scripts/install-forge.sh
+export PATH="$HOME/.forge/bin:$PATH"
 ```
 
-Os binários ficam em `target/release/jbb` e `target/release/jbb-mcp`.
+Para compilar sem LLVM, como nos pacotes publicados:
+
+```sh
+export FORGE_NO_LLVM_FALLBACK=1  # falha em vez de compilar um crate com o LLVM
+export FORGE_HOST_MACROS=1       # Linux e macOS: proc-macros também pelo Forge
+export FORGE_NO_LLD=1            # Linux: liga com o ld do sistema, não com o lld do LLVM
+# No Windows, use FORGE_EXPERIMENTAL_WINDOWS=1 no lugar de FORGE_HOST_MACROS e FORGE_NO_LLD.
+FORGE_BUILD_STD=1 forge build --release
+```
+
+No Windows, o assembly passa pelo `as` das binutils do MinGW, não pelo do LLVM. No MSYS2, instale com `pacman -S mingw-w64-x86_64-binutils` e aponte `FORGE_AS` para ele, por exemplo `FORGE_AS='C:\msys64\mingw64\bin\as.exe'`. Sem esse `as`, o build falha com `FORGE_NO_LLVM_FALLBACK=1`.
+
+`FORGE_BUILD_STD=1` compila também a std com o Forge. Os binários ficam em `target/<triple>/release/`, por exemplo `target/x86_64-unknown-linux-gnu/release/jbb` e `target/x86_64-unknown-linux-gnu/release/jbb-mcp`. Sem `FORGE_BUILD_STD`, ficam em `target/release/` e levam a std pré-compilada pelo LLVM.
+
+Ficam fora do Forge:
+
+- o que só roda durante o build e não vai para os binários: o próprio `forge` e o plugin, os build scripts e, no Windows, os proc-macros, todos compilados com o LLVM;
+- o código C das dependências (SQLite, BLAKE3), compilado pelo compilador C do sistema. No macOS, esse compilador é o Apple clang, que também monta o assembly (`asm!` da std e das dependências): lá não há assembler fora do LLVM.
 
 ## Entrar
 
@@ -203,8 +223,10 @@ Os temas criados ficam em `~/.config/jira-but-bearable/themes/<id>.toml` e a esc
 
 ### T3 Code / Claude Code
 
+Use o `jbb-mcp` instalado com o app ou o compilado (veja [Compilar](#compilar)).
+
 ```sh
-claude mcp add --scope user jira -- /caminho/para/jira-but-bearable/target/release/jbb-mcp
+claude mcp add --scope user jira -- /caminho/para/jbb-mcp
 ```
 
 Ou, num `.mcp.json`:
@@ -213,7 +235,7 @@ Ou, num `.mcp.json`:
 {
   "mcpServers": {
     "jira": {
-      "command": "/caminho/para/jira-but-bearable/target/release/jbb-mcp"
+      "command": "/caminho/para/jbb-mcp"
     }
   }
 }
@@ -224,14 +246,14 @@ Ou, num `.mcp.json`:
 Veja o [guia de contribuição](CONTRIBUTING.md) para preparar um pull request e gerar uma prévia do changelog.
 
 ```sh
-cargo test --workspace
-cargo clippy --workspace --all-targets
+forge test --workspace
+forge clippy --workspace --all-targets
 ```
 
 Builds de debug renderizam cenas com dados fictícios sem precisar de conta no Jira:
 
 ```sh
-cargo run -p jbb-app -- --snap /tmp/demo.png --scene demo --size 1320x840 --theme dark
+forge run -p jbb-app -- --snap /tmp/demo.png --scene demo --size 1320x840 --theme dark
 ```
 
 Cenas disponíveis: `demo`, `epic` (épico aberto com a coluna de cada filho), `epic-menu`, `light`, `palette`, `menu`, `bulk`, `help`, `pr`, `pr-checks`, `pr-files` (as abas do pull request), `themes`, `theme-draft`, `signin` e `update` (atualização pronta para instalar).

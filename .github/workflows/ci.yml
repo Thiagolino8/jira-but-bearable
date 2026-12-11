@@ -48,8 +48,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: ./.github/actions/setup-forge
       - name: Testes
-        run: cargo test --workspace --locked
+        run: scripts/sem-llvm.sh forge test --workspace --locked
 
   clippy:
     name: Clippy
@@ -61,8 +62,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: ./.github/actions/setup-forge
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: scripts/sem-llvm.sh forge clippy --workspace --all-targets --locked -- -D warnings
 
   build:
     name: Build ${{ matrix.name }}
@@ -80,7 +82,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: ./.github/actions/setup-forge
       - name: Build
-        run: cargo build --workspace --release --locked
+        # A std compilada pelo Forge, não a pré-compilada pelo LLVM.
+        shell: bash
+        env:
+          FORGE_BUILD_STD: 1
+        run: scripts/sem-llvm.sh forge build --workspace --release --locked
+      - name: Conferir o linker
+        if: runner.os == 'Windows'
+        shell: bash
+        run: scripts/conferir-linker.sh target/x86_64-pc-windows-msvc/release/{jbb,jbb-mcp}.exe
       - name: Testar atualização no sistema nativo
-        run: cargo test -p jbb-app --release --locked updater::tests
+        shell: bash
+        run: scripts/sem-llvm.sh forge test -p jbb-app --release --locked updater::tests

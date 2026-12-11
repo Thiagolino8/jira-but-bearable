@@ -6,11 +6,11 @@ Abra uma [issue](https://github.com/Thiagolino8/jira-but-bearable/issues) para r
 
 1. Faça um fork e crie uma branch a partir de `main`.
 2. Siga os [requisitos de compilação](README.md#compilar) do README. Para conferir a interface sem uma conta no Jira, use as [cenas de demonstração](README.md#desenvolvimento).
-3. Rode as verificações do workspace antes de abrir o pull request.
+3. Com as variáveis do Forge de [Compilar](README.md#compilar) definidas, rode as verificações do workspace antes de abrir o pull request.
 
    ```sh
-   cargo test --workspace --locked
-   cargo clippy --workspace --all-targets --locked -- -D warnings
+   forge test --workspace --locked
+   forge clippy --workspace --all-targets --locked -- -D warnings
    ```
 
 4. No pull request, explique o problema, o que muda e como você validou a solução. Vincule a issue, se houver. Inclua uma captura antes e depois se a mudança for visual.
