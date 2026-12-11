@@ -43,8 +43,8 @@ pub fn leaves_at_once(e: El) -> El {
 /// How a sign of waiting goes once the reading is over: the usual fade out (`SETTLE`'s 0.24 s).
 const SIGN_EXIT: Spring = Spring::new(0.24, 0.0);
 
-/// `e`, a sign that what's shown is read again (the sweep, the note, a loader): whole, with all
-/// it holds, the frame the reading starts, as the cards fade; it fades out once over.
+/// `e`, a sign that what's shown is read again (the note, a loader): whole, with all it holds,
+/// the frame the reading starts, as the cards fade; it fades out once over.
 pub fn sign_at_once(e: El) -> El {
     e.instant_changes().transition_motion(Anim::INSTANT, SIGN_EXIT)
 }
@@ -81,6 +81,8 @@ fn region(key: &str, label: &str) -> El {
 
 /// A thin bar under a header, an accent run sweeping across it while `on`: what's shown is
 /// being read again. Takes its height either way, so nothing below moves when it comes or goes.
+/// The run comes and goes at once, with the reading: fading out, it would keep sweeping, faint,
+/// over cards already back to full tone.
 pub fn sweep(l: &Look, key: &str, on: bool, label: &str) -> El {
     let track = row().key(key.to_owned()).w_full().h(2.0).clip_soft(0.0);
     if !on {
@@ -92,8 +94,9 @@ pub fn sweep(l: &Look, key: &str, on: bool, label: &str) -> El {
         .h_full()
         .radius(1.0)
         .fill(l.accent.alpha(0.75))
-        .looping(LoopSpec::slide(1.3, [-1.0, 0.0], [3.4, 0.0]));
-    let run = sign_at_once(run);
+        .looping(LoopSpec::slide(1.3, [-1.0, 0.0], [3.4, 0.0]))
+        .instant_changes()
+        .transition_motion(Anim::INSTANT, Anim::INSTANT);
     track.role("progressbar").label(label.to_owned()).child(run)
 }
 
