@@ -784,6 +784,21 @@ mod tests {
     }
 
     #[test]
+    fn a_reading_that_didnt_ask_for_the_flag_keeps_it_and_one_that_did_decides() {
+        let mut s = Store::memory().unwrap();
+        s.put_cards(&[Card { flagged: Some(true), ..card("PROD-3", "Travado", 5) }]).unwrap();
+        // The same version, read before the site's flag field was known: it says nothing.
+        s.put_cards(&[card("PROD-3", "Travado", 5)]).unwrap();
+        assert_eq!(s.card("PROD-3").unwrap().flagged, Some(true));
+        s.put_detail(&detail(card("PROD-3", "Travado", 5), "corpo")).unwrap();
+        assert_eq!(s.card("PROD-3").unwrap().flagged, Some(true), "nor does a detail of it");
+        assert_eq!(s.detail("PROD-3").unwrap().card.flagged, Some(true));
+        // A reading that asked: the flag came off in Jira without a new version.
+        s.put_cards(&[Card { flagged: Some(false), ..card("PROD-3", "Travado", 5) }]).unwrap();
+        assert_eq!(s.card("PROD-3").unwrap().flagged, Some(false));
+    }
+
+    #[test]
     fn a_detail_cached_without_ids_gets_them_from_the_card() {
         let mut s = Store::memory().unwrap();
         s.put_cards(&[card("PROD-8", "Com ids", 5)]).unwrap();

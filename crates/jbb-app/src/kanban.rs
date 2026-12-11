@@ -509,6 +509,7 @@ mod tests {
             project_name: "A".into(),
             parent: None,
             labels: Vec::new(),
+            flagged: None,
             created_ms: 0,
             updated_ms: jbb_core::time::now() * 1000,
         }

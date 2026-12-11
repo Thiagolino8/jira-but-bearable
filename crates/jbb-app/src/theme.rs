@@ -365,6 +365,23 @@ pub fn avatar(l: &Look, id: &str, name: &str, size: f32) -> El {
         .label(name.to_owned())
 }
 
+/// The impediment flag (see [`jbb_core::Card::flagged`]), in the danger color. Says nothing to
+/// a screen reader: the card's label says it.
+pub fn flag_mark(l: &Look, size: f32) -> El {
+    icon(&FLAG, size).color(l.k.c.danger.icon).a11y_hidden()
+}
+
+/// The amber of a flagged card's edge (see [`flagged_fill`]).
+pub fn flagged_edge(l: &Look) -> Color {
+    if l.dark { oklch(0.72, 0.13, 80.0).alpha(0.7) } else { oklch(0.80, 0.14, 88.0) }
+}
+
+/// A flagged card's ground: `paper` turned amber, as Jira paints it, pale enough (dark enough
+/// in a dark theme) that the text over it reads as on `paper`.
+pub fn flagged_fill(l: &Look, paper: Color) -> Color {
+    if l.dark { paper.mix(oklch(0.72, 0.13, 80.0), 0.12) } else { paper.mix(oklch(0.96, 0.08, 95.0), 0.8) }
+}
+
 /// A dashed ring for "nobody".
 pub fn nobody(l: &Look, size: f32) -> El {
     icon(&NOBODY, size).color(l.k.c.icon_faint).label("Sem responsável")
@@ -411,6 +428,8 @@ glyph!(
     "jbb-priority-urgent",
     r#"<rect x="2" y="2" width="12" height="12" rx="3" fill="currentColor"/><path d="M8 4.6V8.8" stroke="white" stroke-width="1.8" stroke-linecap="round"/><circle cx="8" cy="11.2" r="1.05" fill="white"/>"#
 );
+// A card flagged in Jira as an impediment.
+glyph!(FLAG, "jbb-flag", r#"<path d="M4 14.2V2.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><path d="M4.6 2.6H12.6L10.8 5.8L12.6 9H4.6Z" fill="currentColor"/>"#);
 glyph!(NOBODY, "jbb-nobody", r#"<circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="1.3" stroke-dasharray="2.2 2"/>"#);
 glyph!(
     SEARCH,

@@ -363,12 +363,16 @@ impl Ctx {
     }
 
     /// The site's custom field ids: from the cache, else Jira. A pause Jira asked for fails it
-    /// (nothing else may go out); any other failure reads as none.
+    /// (nothing else may go out); any other failure reads as none. Once known, the client asks
+    /// for the impediment field with every card.
     fn field_ids(&mut self) -> Result<FieldIds, String> {
         if let Some(ids) = &self.fields {
             return Ok(ids.clone());
         }
         if let Some(ids) = self.store.as_ref().and_then(|s| s.get::<FieldIds>("fields.v2")) {
+            if let Some(c) = &self.client {
+                c.set_flag_field(ids.flagged.clone()); // the cards read from now on come flagged or not
+            }
             self.fields = Some(ids.clone());
             return Ok(ids);
         }
@@ -414,6 +418,11 @@ fn call(cx: &mut Ctx, name: &str, args: &Value) -> ToolResult {
         _ => {}
     }
     cx.reload();
+    jira_tool(cx, name, args)
+}
+
+/// The tools that go to Jira or its cache, under the credentials `cx` holds now.
+fn jira_tool(cx: &mut Ctx, name: &str, args: &Value) -> ToolResult {
     match name {
         "jira_whoami" => {
             // Asked of Jira on every call: a revoked token or another account is reported here.
@@ -430,12 +439,14 @@ fn call(cx: &mut Ctx, name: &str, args: &Value) -> ToolResult {
             } else {
                 view.jql.to_owned()
             };
+            cx.field_ids()?;
             let cards = cx.client()?.search(&jql, limit(args)).map_err(|e| e.to_string())?;
             cx.remember(&cards); // the app's lists stay the app's: only the cards are shared
             Ok(list_text(&format!("{} — {}", view.title, view.hint), &cards))
         }
         "jira_search" => {
             let n = limit(args);
+            cx.field_ids()?; // the cards come flagged or not
             if let Ok(jql) = arg(args, "jql") {
                 let cards = cx.client()?.search(jql, n).map_err(|e| e.to_string())?;
                 cx.remember(&cards);

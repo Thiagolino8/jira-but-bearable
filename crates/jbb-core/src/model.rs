@@ -123,6 +123,11 @@ pub struct Card {
     pub project_name: String,
     pub parent: Option<ParentRef>,
     pub labels: Vec<String>,
+    /// Flagged in Jira as an impediment (see [`Card::is_flagged`]). `None`: this reading didn't
+    /// ask (the site has no such field, it wasn't known yet, or the card was cached before it
+    /// was kept); it says nothing, so it never clears a stored `Some` of the same version.
+    #[serde(default)]
+    pub flagged: Option<bool>,
     /// When the card was created, in Unix milliseconds.
     pub created_ms: i64,
     /// Last change in Unix milliseconds: the version of the card. The cache never lets a lower
@@ -137,8 +142,14 @@ impl Card {
         if self.id.is_empty() || other.id.is_empty() { self.key == other.key } else { self.id == other.id }
     }
 
+    /// Whether Jira has it flagged as an impediment, as far as this copy knows.
+    pub fn is_flagged(&self) -> bool {
+        self.flagged == Some(true)
+    }
+
     /// Takes the ids (type, status, priority, project) this copy lacks from `other`, a copy of
-    /// the same version, where the names agree. Whether any was missing.
+    /// the same version, where the names agree; and the impediment flag, when this reading
+    /// didn't ask for it. Whether any was missing.
     pub fn fill_ids(&mut self, other: &Card) -> bool {
         let fill = |to: &mut String, from: &str, same: bool| {
             let gap = same && to.is_empty() && !from.is_empty();
@@ -159,6 +170,10 @@ impl Card {
         changed |= fill(&mut self.status.id, &other.status.id, self.status.name == other.status.name);
         changed |= fill(&mut self.priority_id, &other.priority_id, self.priority == other.priority);
         changed |= fill(&mut self.project_id, &other.project_id, self.project_key == other.project_key);
+        if self.flagged.is_none() && other.flagged.is_some() {
+            self.flagged = other.flagged;
+            changed = true;
+        }
         changed
     }
 

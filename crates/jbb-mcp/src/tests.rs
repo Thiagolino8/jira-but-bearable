@@ -233,3 +233,24 @@ fn theme_arguments_of_the_wrong_type_are_refused_before_anything_is_written() {
     let ok = theme_args::<SaveArgs>(&json!({ "name": "Noite", "dark": dark, "use": false })).unwrap();
     assert_eq!(ok.use_it, Some(false));
 }
+
+#[test]
+fn lists_and_searches_ask_for_the_flag_field_the_cache_knows() {
+    use jbb_core::test_support::FakeJira;
+    let issue = serde_json::json!({ "issues": [{ "id": "1", "key": "A-1", "fields": {
+        "summary": "Travado", "updated": "2026-01-01T00:00:00.000+0000",
+        "status": { "id": "1", "name": "To Do", "statusCategory": { "key": "new" } },
+        "issuetype": { "id": "1", "name": "Tarefa" }, "project": { "id": "1", "key": "A", "name": "A" },
+        "customfield_9": [{ "value": "Impediment" }],
+    } }] });
+    for (tool, args) in [("jira_list", serde_json::json!({ "view": "mine" })), ("jira_search", serde_json::json!({ "jql": "project = A" }))] {
+        let (client, jira) = FakeJira::start(vec![("POST", "/rest/api/3/search/jql".into(), vec![(200, issue.clone())])]);
+        let store = Store::memory().unwrap();
+        store.set("fields.v2", &FieldIds { flagged: Some("customfield_9".into()), ..FieldIds::default() }).unwrap();
+        let mut cx = Ctx { client: Some(client), store: Some(store), checked: true, ..Ctx::default() };
+        let text = jira_tool(&mut cx, tool, &args).unwrap();
+        assert!(text.contains("com impedimento"), "{tool}: {text}");
+        assert_eq!(cx.store.as_ref().unwrap().card("A-1").unwrap().flagged, Some(true), "{tool}");
+        assert_eq!(jira.requests().len(), 1, "{tool}: the field came from the cache");
+    }
+}

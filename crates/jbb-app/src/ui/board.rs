@@ -572,7 +572,8 @@ fn face(c: &Card, selected: bool, sync: CardSync, compact: bool, unsure: bool, l
     };
     let moving = sync.status.map(|st| pending::syncing(l, st, 13.0).key("bcard-moving"));
     let assigning = sync.assignee.map(|st| pending::syncing(l, st, 12.0).key("bcard-assigning"));
-    let tail = row().gap(6.0).center_y().children(moving).children(c.priority.as_deref().and_then(|p| theme::priority_mark(l, p))).children(assigning).child(who);
+    let flag = c.is_flagged().then(|| theme::flag_mark(l, 13.0).key("bcard-flag"));
+    let tail = row().gap(6.0).center_y().children(moving).children(flag).children(c.priority.as_deref().and_then(|p| theme::priority_mark(l, p))).children(assigning).child(who);
     let key_text = text(c.key.clone()).font(l.mono(11.0)).color(if done { k.c.text_faint } else { k.c.text_muted });
     let summary = text(c.summary.clone()).font(k.ty.ui).color(if done { k.c.text_muted } else { k.c.text_base });
     let body = if compact {
@@ -592,8 +593,20 @@ fn face(c: &Card, selected: bool, sync: CardSync, compact: bool, unsure: bool, l
         .w_full()
         .padding(if compact { 8.0 } else { 12.0 })
         .radius(k.radius.md)
-        .fill(l.paper)
-        .border(1.0, if selected { l.accent } else if sync.status == Some(Sync::Saving) { l.accent.alpha(0.45) } else { k.c.border_weak })
+        // Flagged: warmed, with a warning edge, as Jira paints it.
+        .fill(if c.is_flagged() { theme::flagged_fill(l, l.paper) } else { l.paper })
+        .border(
+            1.0,
+            if selected {
+                l.accent
+            } else if sync.status == Some(Sync::Saving) {
+                l.accent.alpha(0.45)
+            } else if c.is_flagged() {
+                theme::flagged_edge(l)
+            } else {
+                k.c.border_weak
+            },
+        )
         .shadow(1.0, 2.0, rune::oklcha(0.0, 0.0, 0.0, if l.dark { 0.25 } else { 0.06 }))
         .opacity(if unsure { pending::STALE } else if sync.status == Some(Sync::Saving) { 0.75 } else { 1.0 })
         .busy(unsure || sync != CardSync::default())
@@ -621,9 +634,15 @@ fn card(s: &App, c: &Card, col_id: &str, selected: bool, sync: CardSync, unsure:
         .focus_ring(2.0, 1.0, k.c.border_focus)
         .role("option")
         .checked(selected)
-        .label(match pending::sync_said(sync) {
-            Some(sync) => format!("{} {}, {}, {sync}", c.key, c.summary, displayed.status.name),
-            None => format!("{} {}, {}", c.key, c.summary, displayed.status.name),
+        .label({
+            let mut said = format!("{} {}, {}", c.key, c.summary, displayed.status.name);
+            if displayed.is_flagged() {
+                said.push_str(", com impedimento");
+            }
+            if let Some(sync) = pending::sync_said(sync) {
+                said.push_str(&format!(", {sync}"));
+            }
+            said
         })
         .transition(Transition::offset(0.0, 8.0).combined(Transition::opacity()))
         .on_press_tx(move |s: &mut App, tx| s.open_board_detail(&key, tx))
