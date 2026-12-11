@@ -84,6 +84,8 @@ fn card(s: &App, key: &str, id: &str, mut menu: Menu) -> Menu {
     if s.me.is_some() && !mine {
         menu = menu.item(card_act(&hold, "take", "Pegar para mim", |s, _| s.take_it()).shortcut("I"));
     }
+    let flagged = s.card(key).is_some_and(jbb_core::model::Card::is_flagged);
+    menu = menu.item(card_act(&hold, "flag", if flagged { "Remover impedimento" } else { "Adicionar impedimento" }, |s, _| s.toggle_flag()).shortcut("!"));
     menu = menu.item(card_act(&hold, "comment", "Comentar", move |s, _| {
         s.board_detail |= board;
         s.composer.focused = true;
@@ -141,6 +143,9 @@ fn marked(s: &App, key: &str, mut menu: Menu) -> Menu {
     if s.me.is_some() {
         menu = menu.item(act("bulk-take", "Pegar para mim", |s, _| s.bulk_take()).shortcut("I"));
     }
+    menu = menu
+        .item(act("bulk-flag", "Adicionar impedimento", |s, _| s.bulk_flag(true)))
+        .item(act("bulk-unflag", "Remover impedimento", |s, _| s.bulk_flag(false)));
     let k = key.to_owned();
     menu.separator()
         .item(act("bulk-copy-keys", "Copiar chaves", |s, tx| s.bulk_copy(false, tx)).shortcut("Y"))
@@ -187,7 +192,7 @@ fn column(s: &App, id: &str, menu: Menu) -> Menu {
     let fold = id.to_owned();
     let mut menu = menu.item(act("fold-column", if collapsed.contains(id) { "Abrir a coluna" } else { "Dobrar a coluna" }, move |s, tx| {
         tx.animated();
-        s.toggle_fold(&fold);
+        s.fold_column(&fold, tx);
     }));
     if collapsed.iter().any(|c| c != id) {
         let folded: Vec<String> = collapsed.into_iter().collect();

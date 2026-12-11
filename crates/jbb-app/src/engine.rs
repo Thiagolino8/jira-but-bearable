@@ -282,6 +282,9 @@ pub enum Cmd {
     /// `issue`: the id it goes to (empty: whatever is under `key`).
     Comment { key: String, issue: String, body: String },
     Assign { key: String, issue: String, to: Option<User> },
+    /// Flags card `key` (`issue`: its id, empty when not known) as an impediment, or takes the
+    /// flag off (see `Client::set_flag`).
+    Flag { key: String, issue: String, on: bool },
     /// Deletes issue `issue` (shown as `key`) for good, never its subtasks (see
     /// `Client::delete_issue`). Answers with an [`Ev::Deleted`].
     Delete { key: String, issue: String },
@@ -531,8 +534,8 @@ struct Queues {
     marks_lost: usize,
     /// The latest board discovery asked for, run by one worker at a time.
     columns: Option<Job>,
-    /// Projects' boards (one reading per project) and boards' cards asked for by the board view,
-    /// run in the same slot after the open card's discovery.
+    /// Projects' boards (one reading per project) asked for by the board view, run in the same
+    /// slot after the open card's discovery.
     projects: VecDeque<Job>,
     discovering: bool,
     /// The latest inbox reading asked for, and whether one is running.
@@ -563,6 +566,11 @@ struct Queues {
 
 /// A project's boards and when they were read.
 type Boards = (std::time::Instant, Vec<Board>);
+
+/// Whether `cmd` runs in the board discovery slot (see `Queues::discovering`): one at a time.
+fn discovers(cmd: &Cmd) -> bool {
+    matches!(cmd, Cmd::Columns { .. } | Cmd::ProjectBoards { .. })
+}
 
 /// Frees the board discovery slot when dropped (see `Queues::discovering`).
 struct Discovery<'a>(&'a Engine);
@@ -810,8 +818,8 @@ impl Engine {
                 q.projects.retain(|j| !matches!(&j.cmd, Cmd::ProjectBoards { project } if *project == p));
                 q.projects.push_back(job);
             }
-            Cmd::BoardMembers { .. } => q.projects.push_back(job),
-            Cmd::BoardCatalog | Cmd::BoardConfig { .. } => q.now.push_back(job),
+            // What the board shown waits on, faded: never behind another project's discovery.
+            Cmd::BoardMembers { .. } | Cmd::BoardCatalog | Cmd::BoardConfig { .. } => q.now.push_back(job),
             Cmd::Inbox { .. } => q.gather = Some(job),
             // The window waits only on the latest: the one it replaces is never answered.
             Cmd::PullRequest { .. } => q.pull_request = Some(job),
@@ -1126,7 +1134,7 @@ impl Engine {
                 eprintln!("jbb: avanço de {key} até {column} parou: {error}");
                 Ev::Changed { key, change: Change::Card, what: String::new(), result: Err(error) }
             }
-            Cmd::Transition { key, .. } | Cmd::Assign { key, .. } | Cmd::SetField { key, .. } => Ev::Changed { key, change: Change::Card, what: String::new(), result: Err(error) },
+            Cmd::Transition { key, .. } | Cmd::Assign { key, .. } | Cmd::Flag { key, .. } | Cmd::SetField { key, .. } => Ev::Changed { key, change: Change::Card, what: String::new(), result: Err(error) },
             Cmd::Comment { key, .. } => Ev::Changed { key, change: Change::Comment(None), what: String::new(), result: Err(error) },
             Cmd::Remote { seq, .. } => Ev::Remote { seq, cards: Err(error) },
             Cmd::Editables { key, req, .. } => Ev::Editables { key, req, result: Err(error), points: None, missed: false },
@@ -1534,7 +1542,7 @@ impl Engine {
                         return q.later.pop_front();
                     }
                     let job = q.columns.take().or_else(|| q.projects.pop_front()).or_else(|| q.later.pop_front());
-                    q.discovering = job.as_ref().is_some_and(|j| matches!(j.cmd, Cmd::Columns { .. } | Cmd::ProjectBoards { .. } | Cmd::BoardMembers { .. }));
+                    q.discovering = job.as_ref().is_some_and(|j| discovers(&j.cmd));
                     job
                 }),
             };
@@ -1619,7 +1627,7 @@ impl Engine {
                 }
             };
             // A discovery frees its slot however it ends (run, or dropped with its session).
-            let _slot = matches!(cmd, Cmd::Columns { .. } | Cmd::ProjectBoards { .. } | Cmd::BoardMembers { .. }).then(|| Discovery(&self));
+            let _slot = discovers(&cmd).then(|| Discovery(&self));
             let _gathering = matches!(cmd, Cmd::Inbox { .. }).then(|| Gathering(&self));
             let _searching = matches!(cmd, Cmd::Development { .. }).then(|| ReadingDevelopment(&self));
             let _reading_pr = matches!(cmd, Cmd::PullRequest { .. }).then(|| ReadingPr(&self));
@@ -1635,8 +1643,14 @@ impl Engine {
             };
             if current.as_ref().is_none_or(|(at, ..)| *at != id) {
                 current = client.map(|client| (id, client, Store::open_for(&cfg).ok()));
-            } else if let Some((_, _, store @ None)) = current.as_mut() {
+                if let Some((_, client, Some(store))) = current.as_ref() {
+                    seed_flag_field(client, store);
+                }
+            } else if let Some((_, client, store @ None)) = current.as_mut() {
                 *store = Store::open_for(&cfg).ok(); // busy or locked last time: tried again
+                if let Some(store) = store.as_ref() {
+                    seed_flag_field(client, store);
+                }
             }
             let Some((_, client, store)) = current.as_mut() else { continue };
             if role == Role::Account
@@ -1716,6 +1730,7 @@ impl Engine {
             *v = Found::Running(id);
         }
         let Some(cfg) = self.session.read().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|s| s.id == id).map(|s| s.cfg.clone()) else { return };
+        let _ = self.fields(id, client, store); // the cards it reads carry the flag
         let mut changed = false;
         let outcome = self.find_visited(&cfg, client, store, &mut changed);
         // What came is shown, even if the rest waits; a pass that found everything already on disk
@@ -1877,6 +1892,7 @@ impl Engine {
     /// Jira asked for fails it, so the caller sends nothing more; any other failure reads as none.
     fn fields(&self, id: u64, client: &Client, store: &Option<Store>) -> Result<FieldIds, String> {
         if let Some(f) = self.session.read().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|s| s.id == id).and_then(|s| s.fields.clone()) {
+            client.set_flag_field(f.flagged.clone());
             return Ok(f);
         }
         // "fields.v2": the earlier entry predates `flagged`, which it would read as absent.
@@ -1895,6 +1911,7 @@ impl Engine {
             },
         };
         let ids = ids.unwrap_or_default();
+        client.set_flag_field(ids.flagged.clone());
         if let Some(s) = self.session.write().unwrap_or_else(|e| e.into_inner()).as_mut().filter(|s| s.id == id) {
             s.fields = Some(ids.clone());
         }
@@ -1951,6 +1968,7 @@ impl Engine {
                 self.emit_in(id, Ev::Inbox { req, data, cached: false });
             }
             Cmd::List { id: list, jql, req, reconcile } => {
+                let _ = self.fields(id, client, store); // the flag's field, so the cards read it
                 let cards = client.search_all(&jql, 300, &reconcile).map(|(c, _)| c).map_err(|e| e.to_string());
                 // The projects of the person's own work (or, with none assigned and no scope yet,
                 // of what they've been looking at) scope the sprint lists. Decided in the same
@@ -2205,6 +2223,13 @@ impl Engine {
                 let who = to.map_or_else(|| "ninguém".to_owned(), |u| u.name);
                 self.emit_in(id, Ev::Changed { key: key.clone(), change: Change::Card, what: format!("{key} atribuído a {who}"), result });
             }
+            Cmd::Flag { key, issue, on } => {
+                let target = if issue.is_empty() { &key } else { &issue };
+                let field = self.fields(id, client, store).and_then(|ids| ids.flagged.ok_or_else(|| jbb_core::jira::NO_FLAG_FIELD.to_owned()));
+                let result = field.and_then(|field| self.write(id, || client.set_flag(target, &field, on).map_err(|e| e.to_string())));
+                let what = if on { format!("Impedimento adicionado em {key}") } else { format!("Impedimento removido de {key}") };
+                self.emit_in(id, Ev::Changed { key: key.clone(), change: Change::Card, what, result });
+            }
             Cmd::Delete { key, issue } => {
                 let result = self.write(id, || client.delete_issue(&issue).map_err(|e| e.to_string()));
                 self.emit_in(id, Ev::Deleted { key, issue, result });
@@ -2302,6 +2327,7 @@ impl Engine {
                 self.emit_in(id, Ev::Captured { draft, project, sent });
             }
             Cmd::CaptureParent { key } => {
+                let _ = self.fields(id, client, store);
                 let card = client.card(&key).map(Box::new).map_err(|e| e.to_string());
                 self.emit_in(id, Ev::CaptureParent { key, card });
             }
@@ -2310,6 +2336,7 @@ impl Engine {
                 self.emit_in(id, Ev::Local { seq, cards });
             }
             Cmd::Remote { seq, query } => {
+                let _ = self.fields(id, client, store);
                 let cards = client.text_search(&query, 30).map_err(|e| e.to_string());
                 if let (Ok(c), Some(s)) = (&cards, store.as_mut()) {
                     let _ = s.put_cards(c);
@@ -2317,6 +2344,7 @@ impl Engine {
                 self.emit_in(id, Ev::Remote { seq, cards });
             }
             Cmd::Jql { seq, jql, reconcile } => {
+                let _ = self.fields(id, client, store);
                 let cards = client.search_all(&jql, 200, &reconcile).map(|(c, _)| c).map_err(|e| e.to_string());
                 if let (Ok(c), Some(s)) = (&cards, store.as_mut()) {
                     let _ = s.put_cards(c);
@@ -2342,6 +2370,15 @@ impl Engine {
 /// The configuration of session `id`, if still current.
 /// Looks among the cards I created in `project` since `sent_ms` for the one of draft `draft`
 /// (see `capture::PROPERTY`).
+/// The impediment field the cache knows for this site (see `Engine::fields`), told to `client`
+/// before its first reading: the cards read then come flagged or not. Left as is when the cache
+/// doesn't know the field yet (the session's first `fields` tells it).
+fn seed_flag_field(client: &Client, store: &Store) {
+    if let Some(ids) = store.get::<FieldIds>("fields.v2") {
+        client.set_flag_field(ids.flagged);
+    }
+}
+
 fn confirm(client: &Client, draft: &str, project: &str, sent_ms: i64) -> capture::Sent {
     let unsure = |e: jbb_core::jira::Error| capture::Sent::Unsure(format!("Não deu para confirmar se o card foi criado: {e}"));
     let cards = match client.search(&capture::recent(project, sent_ms, time::now_ms()), 100) {
@@ -2589,6 +2626,23 @@ mod tests {
         e.send(list("mine", 3));
         let reqs: Vec<(String, u64)> = lock(&e.queues).now.iter().filter_map(|j| if let Cmd::List { id, req, .. } = &j.cmd { Some((id.clone(), *req)) } else { None }).collect();
         assert_eq!(reqs, [("sprint".to_owned(), 2), ("mine".to_owned(), 3)]);
+    }
+
+    /// The recording: another project's boards read in the discovery slot, the board shown asks
+    /// its filter about the list's cards. The ask doesn't wait for that reading, nor frees the
+    /// slot it doesn't hold when done.
+    #[test]
+    fn the_board_shown_asks_its_filter_without_waiting_for_another_project_s_boards() {
+        let e = Engine::idle();
+        e.send(Cmd::ProjectBoards { project: "OUT".into() });
+        assert!(matches!(e.next(Role::Any).map(|j| j.cmd), Ok(Cmd::ProjectBoards { .. })));
+        assert!(lock(&e.queues).discovering, "the slot taken");
+        e.send(Cmd::BoardMembers { board: 7, predicate: "filter = 10".into(), ids: vec![("1".into(), 1)], seq: 1 });
+        assert!(lock(&e.queues).now.iter().any(|j| matches!(j.cmd, Cmd::BoardMembers { .. })), "in the line of what's asked for now");
+        assert!(matches!(e.next(Role::Now).map(|j| j.cmd), Ok(Cmd::BoardMembers { .. })), "taken at once, beside the reading");
+        assert!(!discovers(&Cmd::BoardMembers { board: 7, predicate: String::new(), ids: Vec::new(), seq: 1 }), "its end frees no slot");
+        assert!(discovers(&Cmd::ProjectBoards { project: "OUT".into() }));
+        assert!(lock(&e.queues).discovering, "still the other project's");
     }
 
     #[test]

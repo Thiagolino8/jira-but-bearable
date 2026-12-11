@@ -124,6 +124,7 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
     }
     s.palette_tick(now, tx);
     s.boards_tick(now, tx);
+    changed |= labels_tick(s, now, tx);
     // A reading a tick started: its data shows faded from now.
     changed |= s.reading_shown() != reading;
     // Its time counts from the frame that shows it, however late that comes.
@@ -171,6 +172,28 @@ pub fn poll(s: &mut App, now: f64, tx: &mut Tx) -> bool {
         if let Some(e) = c.problem.clone() {
             tx.announce(e, rune::LiveRegion::Assertive);
         }
+    }
+    changed
+}
+
+/// Redraws once a time the window shows says something else ("atualizado agora" turning "há 1
+/// min"), and wakes the window for the next one: nothing else would, a window left alone.
+/// Asked for once per change of that moment (wakes stay asked for till they're due), and again
+/// once that wake came: the frame it brought may come a little before the wall clock's second
+/// turns.
+fn labels_tick(s: &mut App, now: f64, tx: &mut Tx) -> bool {
+    let wall_ms = (s.clock)();
+    let wall = wall_ms.div_euclid(1000);
+    let changed = s.labels_due.is_some_and(|due| wall >= due);
+    let due = crate::ui::labels_change_at(s, wall);
+    let woken = s.labels_wake.is_some_and(|at| now >= at);
+    if due != s.labels_due || changed || woken {
+        s.labels_wake = due.map(|due| {
+            let at = now + ((due * 1000 - wall_ms) as f64 / 1000.0).max(0.001);
+            tx.wake_at(at);
+            at
+        });
+        s.labels_due = due;
     }
     changed
 }
@@ -261,11 +284,16 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.signin.is_some() {
         return false;
     }
+    // The composer focused takes its own Escape: one that comes here finds it out of focus (not
+    // on screen yet, after `c` on a card still read), and drops the focus it was waiting for.
+    if ev.key == Key::Escape {
+        s.composer.focused = false;
+    }
     if ev.is_command('k') || ev.is_command('p') {
         s.open_palette("");
         return true;
     }
-    if ev.is_command('n') && s.palette.is_none() && s.menu.is_none() && !s.fields_open() {
+    if ev.is_command('n') && s.palette.is_none() && s.menu.is_none() && !s.fields_open() && s.deleting.is_none() {
         s.help = false;
         s.open_capture();
         return true;
@@ -281,8 +309,20 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return false;
     }
-    // The fields form is over every other dialog: keys go to it (its editors take the rest).
-    // Escape closes an open select of it first; Ctrl Enter sends it from any of its controls.
+    // A deletion being confirmed: Escape keeps the card; the dialog's buttons take the rest, no
+    // shortcut acts behind it (nor the fields form a move brought meanwhile, drawn under it).
+    if s.deleting.is_some() {
+        if ev.key == Key::Escape {
+            if !tx.key_repeat() {
+                s.cancel_delete();
+            }
+            return true;
+        }
+        return false;
+    }
+    // The fields form is over every other dialog but that one: keys go to it (its editors take
+    // the rest). Escape closes an open select of it first; Ctrl Enter sends it from any of its
+    // controls.
     if let Some(f) = s.fields_form.as_mut().filter(|f| !f.sent && s.menu.is_none()) {
         match ev.key {
             // Held down, a key repeats: one press closes one thing, not every form waiting.
@@ -317,17 +357,6 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         return true;
     }
-    // A deletion being confirmed: Escape keeps the card; the dialog's buttons take the rest, no
-    // shortcut acts behind it.
-    if s.deleting.is_some() {
-        if ev.key == Key::Escape {
-            if !tx.key_repeat() {
-                s.cancel_delete();
-            }
-            return true;
-        }
-        return false;
-    }
     if ev.key == Key::Escape {
         // A select of the form open: just it closes.
         if let Some(c) = s.capture.as_mut().filter(|c| c.open) {
@@ -347,8 +376,9 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
         // An editor whose field lost the focus closes too (long text that changed asks first).
-        // Held, it doesn't count again: dropping takes two presses.
-        if s.editing.as_ref().is_some_and(|e| !e.sent) {
+        // Held, it doesn't count again: dropping takes two presses. One out of sight (another
+        // card's, or in the board's panel closed) is left as typed.
+        if s.editor_shown() {
             if !tx.key_repeat() {
                 s.escape_edit(tx);
             }
@@ -436,6 +466,11 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 s.bulk_take();
             }
         }
+        "!" if s.bulk_on() => {
+            if !tx.key_repeat() {
+                s.bulk_toggle_flag();
+            }
+        }
         "y" if s.bulk_on() => s.bulk_copy(false, tx),
         "Y" if s.bulk_on() => s.bulk_copy(true, tx),
         "o" if s.bulk_on() => s.bulk_open(tx),
@@ -446,6 +481,7 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         "v" => s.toggle_board(tx),
         // A write: only a fresh press (a key held as a menu closed repeats into here).
         "i" if !tx.key_repeat() => s.take_it(),
+        "!" if !tx.key_repeat() => s.toggle_flag(),
         // The inbox's triage: writes too.
         "e" if s.can_triage() && !tx.key_repeat() => s.triage(TriageState::Seen, None, tx),
         "z" if s.can_triage() => s.open_snooze(),

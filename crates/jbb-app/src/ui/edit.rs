@@ -156,8 +156,7 @@ fn picker(s: &App, e: &Editing, l: &Look) -> El {
                 .child(text(c.label.clone()).font(k.ty.small).color(k.c.text_base).truncate().shrink().min_w(0.0)),
         );
     }
-    let searching = e.searches() && e.people.is_none() && (!e.text.text.trim().is_empty() || e.field.id == crate::state::ASSIGNEE);
-    if searching {
+    if e.people_searching() {
         rows = rows.child(row().key("edit-searching").h(28.0).px(8.0).gap(8.0).center_y().child(Loader::new().size(13.0).build(k).a11y_hidden()).child(text("Buscando pessoas…").font(k.ty.small).color(k.c.text_muted)));
     } else if let Some(Err(why)) = &e.people {
         rows = rows.child(text(format!("Não deu para buscar pessoas: {why}")).key("edit-people-failed").font(k.ty.small).color(k.c.danger.fg).wrap());
@@ -244,8 +243,9 @@ pub fn fields(s: &App, c: &Card, l: &Look, layer: &mut Vec<El>) -> Option<El> {
     // read again under a new key) keeps a row, for what was written.
     let orphan = s.editing.as_ref().filter(|e| e.place == Place::Fields && s.editor(&c.key, &e.field.id).is_some() && !list.iter().any(|x| x.field.id == e.field.id));
     let orphan = orphan.map(|e| field_row(s, c, &Editable { field: e.field.clone(), value: e.then.clone(), lossy: None }, l, layer));
+    // Read again after failing: the new reading, not the old failure, is what's said.
     let status = match read.and_then(|r| r.list.as_ref()) {
-        None if read.is_some_and(|r| r.reading()) => Some(row().key("fields-reading").gap(8.0).center_y().child(Loader::new().size(13.0).build(k).a11y_hidden()).child(note("fields-reading-text", "Lendo os campos…".into(), k.c.text_muted))),
+        None | Some(Err(_)) if read.is_some_and(|r| r.reading()) => Some(row().key("fields-reading").gap(8.0).center_y().child(Loader::new().size(13.0).build(k).a11y_hidden()).child(note("fields-reading-text", "Lendo os campos…".into(), k.c.text_muted))),
         None => None,
         Some(Err(e)) => Some(note("fields-failed", format!("Não deu para ler os campos: {e}"), k.c.text_faint)),
         Some(Ok(_)) => None,
@@ -268,7 +268,7 @@ pub fn fields(s: &App, c: &Card, l: &Look, layer: &mut Vec<El>) -> Option<El> {
         rows = rows.child(note("fields-sprints-missed", "Não deu para ler as sprints agora; tento de novo em meio minuto, ou já com R.".into(), k.c.text_faint));
     }
     if empty > 0 {
-        let label = if s.empty_fields { "Ocultar campos vazios".to_owned() } else { format!("Mostrar {empty} campos vazios") };
+        let label = if s.empty_fields { "Ocultar campos vazios".to_owned() } else { if empty == 1 { "Mostrar 1 campo vazio".to_owned() } else { format!("Mostrar {empty} campos vazios") } };
         rows = rows.child(
             Button::new(label)
                 .variant(ButtonVariant::Ghost)

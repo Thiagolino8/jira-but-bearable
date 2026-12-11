@@ -219,3 +219,43 @@ fn leaving_the_account_closes_the_dialog() {
     assert!(rt.state.pr.is_none());
     assert!(rt.state.pr_diff.files().is_empty());
 }
+
+#[test]
+fn a_pull_request_on_its_way_keeps_saying_so_whole_across_tabs() {
+    let mut rt = demo();
+    rt.state.open_pr("https://github.com/org/pagamentos/pull/42", &mut Tx::default());
+    rt.invalidate();
+    advance(&mut rt, 1.0);
+    assert_eq!(drawn(&rt, "pr-loading"), Some(1.0));
+    let pick = |rt: &mut Runtime<App>, tab: &str| {
+        let t = rt.elements().into_iter().find(|e| e.text.as_deref() == Some(tab)).unwrap_or_else(|| panic!("the {tab} tab"));
+        let (x, y) = (t.rect[0] + t.rect[2] / 2.0, t.rect[1] + t.rect[3] / 2.0);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(TICK);
+    };
+    // Another tab picked while it's read: the note stays whole, never fading back in.
+    pick(&mut rt, "Checks");
+    assert_eq!(rt.state.pr.as_ref().map(|p| p.tab), Some(crate::state::PrTab::Checks));
+    assert_eq!(drawn(&rt, "pr-loading"), Some(1.0), "the pull request's note");
+    pick(&mut rt, "Arquivos alterados");
+    assert_eq!(rt.state.pr.as_ref().map(|p| p.tab), Some(crate::state::PrTab::Files));
+    assert_eq!(drawn(&rt, "pr-files-loading"), Some(1.0), "the changed files' note");
+}
+
+#[test]
+fn a_pull_request_s_dates_say_how_long_ago() {
+    let mut rt = demo();
+    rt.state.open_pr(URL, &mut Tx::default());
+    let req = rt.state.pr.as_ref().unwrap().req;
+    let now = crate::testing::NOW / 1000;
+    let view = PrView {
+        number: 482, title: "Corrige Pix".into(), state: "OPEN".into(), is_draft: false, author: None, body: String::new(),
+        base_ref_name: "main".into(), head_ref_name: "fix".into(), created_at: Some(now - 300), updated_at: Some(now - 7200),
+        merged_at: None, additions: 1, deletions: 1, changed_files: 1, review_decision: None, latest_reviews: Vec::new(),
+        labels: Vec::new(), status_check_rollup: Vec::new(), url: URL.into(),
+    };
+    deliver(&mut rt, Ev::PullRequest { url: URL.into(), req, result: Ok(view) });
+    let dates = rt.elements().into_iter().filter_map(|e| e.text).find(|t| t.contains("criado")).expect("dates line");
+    assert!(dates.contains("criado há 5 min") && dates.contains("atualizado há 2 h"), "{dates:?}");
+}

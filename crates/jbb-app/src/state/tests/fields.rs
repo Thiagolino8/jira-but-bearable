@@ -479,3 +479,20 @@ fn a_walk_goes_no_further_once_its_board_changed_or_its_step_failed() {
     refused(&mut rt);
     assert!(rt.state.fields_form.as_ref().is_some_and(|f| f.walk.is_none()));
 }
+
+#[test]
+fn ctrl_enter_over_the_delete_dialog_does_not_send_the_form_behind_it() {
+    let mut rt = demo();
+    let mut d = detail(&rt, TOP);
+    d.card.id = "10001".into();
+    deliver(&mut rt, from_jira(d));
+    rt.state.ask_delete(TOP);
+    rt.invalidate();
+    rt.frame(TICK);
+    let field = Needed { field: Field { id: "customfield_10016".into(), name: "Story Points".into(), input: Input::Number, required: false, default: false }, screen: true };
+    let status = shown(&rt, TOP).status.id;
+    deliver(&mut rt, Ev::Fields { key: TOP.into(), was: Was { issue: "10001".into(), status }, transition: done(), fields: vec![field], saved: Vec::new(), visited: Vec::new() });
+    assert!(rt.state.fields_open());
+    press(&mut rt, Key::Enter, ctrl());
+    assert!(!rt.state.engine.waits(|c| matches!(c, Cmd::Transition { fill: Some(_), .. })), "the form behind the dialog sent");
+}

@@ -38,7 +38,7 @@ pub fn pane(s: &App, l: &Look, cx: &Cx<App>, layer: &mut Vec<El>) -> El {
     } else if lay.cols.is_empty() || shown.failed() || (s.cards().is_empty() && lay.board.is_none()) {
         empty(s, l)
     } else {
-        board(s, &shown, &lay, l).opacity(if shown.refreshing() { pending::STALE } else { 1.0 }).transition(Transition::opacity())
+        board(s, &shown, &lay, l).opacity(if shown.faded() { pending::STALE } else { 1.0 }).transition(Transition::opacity())
     };
     // The card carried, over everything (the columns' viewports would clip it in place), held
     // where the pointer took it, whatever scrolls under it.
@@ -103,7 +103,7 @@ fn header(s: &App, shown: &Shown, lay: &Layout, l: &Look, layer: &mut Vec<El>) -
         text(if on_board == total || columns_waiting { total.to_string() } else { format!("{on_board} de {total}") }).font(l.mono(11.0)).color(k.c.text_faint)
     }
     .key("board-count");
-    let status = list::status_note(shown, l, "board-status");
+    let status = list::status_note(shown, l, "board-status", s.wall_secs());
     let top = row()
         .w_full()
         .gap(8.0)
@@ -124,7 +124,7 @@ fn header(s: &App, shown: &Shown, lay: &Layout, l: &Look, layer: &mut Vec<El>) -
                 .center_y()
                 .cursor(rune::Cursor::Pointer)
                 .role("button")
-                .label(format!("{n} concluídos antigos escondidos. Mostrar"))
+                .label(if n == 1 { "1 concluído antigo escondido. Mostrar".to_owned() } else { format!("{n} concluídos antigos escondidos. Mostrar") })
                 .on_press(|s: &mut App| s.toggle_hide_old_done())
                 .child(text(format!("{n} {} há mais de {} dias", if n == 1 { "concluído" } else { "concluídos" }, crate::kanban::OLD_DONE_DAYS)).font(k.ty.small).color(k.c.text_faint))
                 .child(text("Mostrar").font(k.ty.small_medium).color(l.accent)),
@@ -442,15 +442,16 @@ fn column(s: &App, lay: &Layout, c: &Col, reading: bool, l: &Look, body: impl Fn
     let id = c.id.clone();
     let menu_id = c.id.clone();
     let mark = theme::status_mark(l, c.category, 13.0);
-    // Jira's limit counts the whole board; the count here is only this list's cards.
-    let limit = c.max.map(|m| text(format!("{} · máx {m}", c.count)).font(l.mono(11.0)).color(k.c.text_faint).help(format!("Limite do board no Jira: {m} cards nesta coluna (a contagem é desta lista)")));
+    // Jira's limit counts the whole board; the count here is only this list's cards. Folded, the
+    // column is too narrow for words: the help says them.
+    let limit = c.max.map(|m| text(if folded { format!("{}/{m}", c.count) } else { format!("{} · máx {m}", c.count) }).font(l.mono(11.0)).color(k.c.text_faint).help(format!("Limite do board no Jira: {m} cards nesta coluna (a contagem é desta lista)")));
     let count = if reading { pending::bone(l, 9.0, 0).w(12.0) } else { text(c.count.to_string()).font(l.mono(11.0)).color(k.c.text_faint) };
     let limit = limit.filter(|_| !reading);
     let fold = IconButton::new(if folded { &theme::CHEVRON_RIGHT } else { &theme::CHEVRON_LEFT })
         .variant(IconButtonVariant::GhostMuted)
         .control_size(ControlSize::Mini)
         .label(if folded { format!("Abrir a coluna {}", c.title) } else { format!("Dobrar a coluna {}", c.title) })
-        .on_press(move |s: &mut App| s.toggle_fold(&id))
+        .on_press_tx(move |s: &mut App, tx| s.fold_column(&id, tx))
         .build(k)
         .key(format!("kfold-{}", c.id));
     let head = if folded {
@@ -537,7 +538,7 @@ fn cell(s: &App, shown: &Shown, lay: &Layout, c: &Col, cards: &[usize], l: &Look
     });
     let all = s.cards();
     // Cards placed by a guess, the filter asked, fade, unless the whole board already does.
-    let faded = shown.refreshing();
+    let faded = shown.faded();
     let items = cards.iter().filter_map(|&i| Some((all.get(i)?, !faded && lay.unsure.contains(&i)))).map(|(card, unsure)| card_el(s, card, &c.id, unsure, l));
     let empty = (cards.is_empty() && drop.is_none()).then(|| row().w_full().h(36.0).center().child(text("—").font(k.ty.small).color(k.c.text_faint)));
     col().w_full().px(8.0).pb(8.0).pt(2.0).gap(8.0).children(drop).children(items).children(empty)
@@ -571,7 +572,8 @@ fn face(c: &Card, selected: bool, sync: CardSync, compact: bool, unsure: bool, l
     };
     let moving = sync.status.map(|st| pending::syncing(l, st, 13.0).key("bcard-moving"));
     let assigning = sync.assignee.map(|st| pending::syncing(l, st, 12.0).key("bcard-assigning"));
-    let tail = row().gap(6.0).center_y().children(moving).children(c.priority.as_deref().and_then(|p| theme::priority_mark(l, p))).children(assigning).child(who);
+    let flag = c.is_flagged().then(|| theme::flag_mark(l, 13.0).key("bcard-flag"));
+    let tail = row().gap(6.0).center_y().children(moving).children(flag).children(c.priority.as_deref().and_then(|p| theme::priority_mark(l, p))).children(assigning).child(who);
     let key_text = text(c.key.clone()).font(l.mono(11.0)).color(if done { k.c.text_faint } else { k.c.text_muted });
     let summary = text(c.summary.clone()).font(k.ty.ui).color(if done { k.c.text_muted } else { k.c.text_base });
     let body = if compact {
@@ -591,8 +593,20 @@ fn face(c: &Card, selected: bool, sync: CardSync, compact: bool, unsure: bool, l
         .w_full()
         .padding(if compact { 8.0 } else { 12.0 })
         .radius(k.radius.md)
-        .fill(l.paper)
-        .border(1.0, if selected { l.accent } else if sync.status == Some(Sync::Saving) { l.accent.alpha(0.45) } else { k.c.border_weak })
+        // Flagged: warmed, with a warning edge, as Jira paints it.
+        .fill(if c.is_flagged() { theme::flagged_fill(l, l.paper) } else { l.paper })
+        .border(
+            1.0,
+            if selected {
+                l.accent
+            } else if sync.status == Some(Sync::Saving) {
+                l.accent.alpha(0.45)
+            } else if c.is_flagged() {
+                theme::flagged_edge(l)
+            } else {
+                k.c.border_weak
+            },
+        )
         .shadow(1.0, 2.0, rune::oklcha(0.0, 0.0, 0.0, if l.dark { 0.25 } else { 0.06 }))
         .opacity(if unsure { pending::STALE } else if sync.status == Some(Sync::Saving) { 0.75 } else { 1.0 })
         .busy(unsure || sync != CardSync::default())
@@ -620,9 +634,15 @@ fn card(s: &App, c: &Card, col_id: &str, selected: bool, sync: CardSync, unsure:
         .focus_ring(2.0, 1.0, k.c.border_focus)
         .role("option")
         .checked(selected)
-        .label(match pending::sync_said(sync) {
-            Some(sync) => format!("{} {}, {}, {sync}", c.key, c.summary, displayed.status.name),
-            None => format!("{} {}, {}", c.key, c.summary, displayed.status.name),
+        .label({
+            let mut said = format!("{} {}, {}", c.key, c.summary, displayed.status.name);
+            if displayed.is_flagged() {
+                said.push_str(", com impedimento");
+            }
+            if let Some(sync) = pending::sync_said(sync) {
+                said.push_str(&format!(", {sync}"));
+            }
+            said
         })
         .transition(Transition::offset(0.0, 8.0).combined(Transition::opacity()))
         .on_press_tx(move |s: &mut App, tx| s.open_board_detail(&key, tx))

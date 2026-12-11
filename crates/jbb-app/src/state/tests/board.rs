@@ -524,21 +524,25 @@ fn boards_confirmed(rt: &mut Runtime<App>) {
     deliver(rt, Ev::ProjectBoards { project: "PAG".into(), boards: Ok(boards), statuses: Vec::new(), epoch, read_at: std::time::Instant::now(), complete: true });
 }
 
-/// What the board shows of its reading, as drawn: the skeleton, the sweep, the columns faded,
-/// and the header's words on it.
+/// What the board shows of its reading, as drawn: the skeleton, the sweep, something faded as
+/// read again (the columns whole, or a card placed by a guess), and the header's words on it.
 fn signs(rt: &mut Runtime<App>) -> (bool, bool, bool, String) {
     redraw(rt);
     rt.frame(1.0);
     let words = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("board-status") && !e.exiting).and_then(|e| e.text.filter(|t| !t.is_empty()).or(e.label)).unwrap_or_default();
-    (rt.find("board-skeleton").is_some(), rt.find("board-sweep-run").is_some(), rt.presented("board-scroll").is_some_and(|(_, o)| o < 0.9), words)
+    let whole = rt.presented("board-scroll").is_some_and(|(_, o)| o < 0.9);
+    let guess = rt.state.cards().iter().any(|c| rt.presented(&format!("bcard-{}", c.key)).is_some_and(|(_, o)| (o - crate::ui::pending::STALE).abs() < 0.01));
+    (rt.find("board-skeleton").is_some(), rt.find("board-sweep-run").is_some(), whole || guess, words)
 }
 
-/// The waiting signs, as drawn, tell one story: the sweep, the columns faded and the header's
-/// "atualizando" come together, or not at all; the skeleton goes with neither.
+/// The waiting signs, as drawn, tell one story: the sweep, what's faded as read again and the
+/// header's "atualizando" come together, or not at all; the skeleton goes with neither.
 fn assert_signs_agree(rt: &mut Runtime<App>) {
     let (skeleton, sweep, faded, words) = signs(rt);
     assert_eq!(sweep, faded, "the sweep goes with the fade (\"{words}\")");
     assert_eq!(sweep, words == "atualizando", "the header says what the sweep does (\"{words}\")");
+    let nav = rt.find(&format!("nav-loading-{}", rt.state.current_section())).is_some();
+    assert_eq!(nav, sweep || words == "carregando", "the list's row in the sidebar waits as its pane says (\"{words}\")");
     assert!(!(skeleton && sweep), "the skeleton says it already");
 }
 
@@ -635,10 +639,11 @@ fn a_board_kept_by_the_cache_fades_till_confirmed() {
     assert_signs_agree(&mut rt);
 }
 
-/// The recording: Meu trabalho on a board picked, its filter's answers known, switched to
+/// The recordings: Meu trabalho on a board picked, its filter's answers known, switched to
 /// another list whose cards are mostly of another project. Once the list is read, the board
-/// doesn't stay faded under a sweep while that project's boards are read, and each card the
-/// filter answered this session stays at full tone: only the guesses fade.
+/// doesn't stay faded whole while that project's boards are read, and each card the filter
+/// answered this session stays at full tone: only the guesses fade, under the sweep, the header
+/// saying "atualizando", all of it till the filter answers.
 #[test]
 fn a_list_read_on_a_picked_board_stays_clear_while_another_project_s_boards_are_read() {
     let mut rt = board();
@@ -678,9 +683,11 @@ fn a_list_read_on_a_picked_board_stays_clear_while_another_project_s_boards_are_
     list_answer(&mut rt, &id, req, cards);
     assert!(rt.state.list().is_some_and(|l| !l.loading));
     assert_eq!(rt.state.boards_asked.get(&crate::state::board::BoardSource::Project("OUT".into())), Some(&None), "the other project's boards on their way");
-    assert!(!rt.state.shown().refreshing(), "nothing shown is in doubt: {:?}", rt.state.shown());
+    assert!(!rt.state.shown().faded(), "the columns aren't in doubt: {:?}", rt.state.shown());
+    assert!(rt.state.shown().refreshing(), "the guesses are");
     assert_signs_agree(&mut rt);
-    assert!(matches!(rt.state.shown().note(), crate::state::Note::Fresh(_)), "\"atualizado\", as the list is");
+    assert_eq!(rt.state.shown().note(), crate::state::Note::Refreshing, "\"atualizando\" while a card shown may still move");
+    assert!(rt.presented("board-scroll").is_some_and(|(_, o)| o > 0.99), "not faded whole");
     let tone = |rt: &Runtime<App>, k: &str| rt.presented(&format!("bcard-{k}")).map(|(_, o)| o);
     for k in &answered {
         assert_eq!(tone(&rt, k), Some(1.0), "{k}: answered this session, where it shows");
@@ -688,6 +695,74 @@ fn a_list_read_on_a_picked_board_stays_clear_while_another_project_s_boards_are_
     for k in &guessed {
         assert!(tone(&rt, k).is_some_and(|o| o < 0.9), "{k}: placed by a guess while its filter is asked");
     }
+
+    // The filter answers: every sign goes together.
+    let predicate = b7.predicate().expect("the board's filter");
+    let ids: HashSet<String> = rt.state.cards().iter().map(|c| c.id.clone()).collect();
+    let seq = rt.state.members_seq;
+    deliver(&mut rt, Ev::BoardMembers { predicate, seq, picked: ids.clone(), settled: ids });
+    assert!(!rt.state.shown().refreshing());
+    assert_signs_agree(&mut rt);
+    assert!(matches!(rt.state.shown().note(), crate::state::Note::Fresh(_)), "\"atualizado\", as the list is");
+    for k in answered.iter().chain(&guessed) {
+        assert_eq!(tone(&rt, k), Some(1.0), "{k}: answered");
+    }
+}
+
+/// A guess the board doesn't draw (a card done long ago, one in a folded column) fades
+/// nothing: no sweep, no "atualizando" either.
+#[test]
+fn a_guess_the_board_does_not_draw_shows_no_sweep() {
+    let mut rt = board();
+    if let Some((bs, _)) = rt.state.project_boards.get_mut("PAG") {
+        bs[0].filter_id = Some(10);
+    }
+    // One card done long ago: left off the board as old.
+    let old_key = rt.state.cards().iter().find(|c| c.status.category == jbb_core::model::Category::Done).map(|c| c.key.clone()).expect("a card done");
+    let long_ago = crate::testing::NOW - 30 * 86_400 * 1000;
+    for c in rt.state.lists.values_mut().flat_map(|l| l.cards.iter_mut()) {
+        c.id = c.key.trim_start_matches("PAG-").to_owned();
+        if c.key == old_key {
+            c.updated_ms = long_ago;
+        }
+    }
+    rt.state.rebuild_rows();
+    let b7 = rt.state.project_boards.get("PAG").map(|(b, _)| b[0].clone()).expect("board 7");
+    rt.state.pick_board(7);
+    rt.frame(0.1);
+    let epoch = rt.state.engine.boards_epoch();
+    deliver(&mut rt, Ev::BoardConfig { id: 7, board: Ok(Some(b7.clone())), epoch, read_at: std::time::Instant::now() });
+    deliver(&mut rt, Ev::ProjectBoards { project: "PAG".into(), boards: Ok(vec![b7.clone()]), statuses: Vec::new(), epoch, read_at: std::time::Instant::now(), complete: true });
+    let predicate = b7.predicate().expect("the board's filter");
+    let old_id = rt.state.card(&old_key).map(|c| c.id.clone()).expect("the old card");
+    // The filter answers about every card but the old one: asked again after a while.
+    let drawn: HashSet<String> = rt.state.cards().iter().map(|c| c.id.clone()).filter(|id| *id != old_id).collect();
+    let seq = rt.state.members_seq;
+    deliver(&mut rt, Ev::BoardMembers { predicate: predicate.clone(), seq, picked: drawn.clone(), settled: drawn });
+    advance(&mut rt, 61.0);
+    assert!(rt.state.card(&old_key).is_some_and(|c| rt.state.member_pending(c)), "asked about again");
+    let lay = rt.state.board_layout();
+    assert!(lay.hidden > 0 && !lay.unsure.is_empty(), "a guess, left off as old");
+    assert!(!rt.state.shown().refreshing(), "nothing drawn in doubt: {:?}", rt.state.shown());
+    assert_signs_agree(&mut rt);
+    let id = rt.state.current.clone();
+
+    // A card drawn, asked about again: faded, under the sweep; its column folded, neither.
+    let lay = rt.state.board_layout();
+    let key = lay.column(0).first().map(|&i| rt.state.cards()[i].key.clone()).expect("a card drawn in the first column");
+    let mut cards = rt.state.lists[&id].cards.clone();
+    cards.iter_mut().filter(|c| c.key == key).for_each(|c| c.updated_ms += 1_000);
+    rt.state.fetch_list(&id);
+    let req = rt.state.lists[&id].req;
+    list_answer(&mut rt, &id, req, cards);
+    assert!(rt.state.shown().refreshing());
+    assert_signs_agree(&mut rt);
+    let i = rt.state.cards().iter().position(|c| c.key == key).expect("the card");
+    let lay = rt.state.board_layout();
+    let (c, _) = lay.find(i).expect("drawn");
+    rt.state.toggle_fold(&lay.cols[c].id);
+    assert!(!rt.state.shown().refreshing(), "folded: nothing drawn in doubt");
+    assert_signs_agree(&mut rt);
 }
 
 #[test]
@@ -1356,4 +1431,109 @@ fn a_card_let_go_off_the_columns_stays() {
     rt.pointer_up(cx, 60.0);
     rt.frame(0.35);
     assert!(rt.state.dragging.is_none() && rt.state.moving.is_empty());
+}
+
+#[test]
+fn closing_the_board_pane_with_an_edit_open_keeps_the_draft_from_escape() {
+    let mut rt = board();
+    press(&mut rt, Key::Enter, Mods::default());
+    advance(&mut rt, 1.0);
+    press(&mut rt, Key::Function(2), Mods::default());
+    rt.state.editing.as_mut().unwrap().text = rune::TextEdit::new("Título editado");
+    rt.frame(TICK);
+    let (x, y) = rt.find("board-detail-close").expect("close button");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(TICK);
+    assert!(!rt.state.board_detail);
+    // Kept as when another card is picked: Escape is for the board now, not for a draft unseen.
+    press(&mut rt, Key::Escape, Mods::default());
+    assert!(rt.state.editing.as_ref().is_some_and(|e| e.text.text.as_str() == "Título editado"), "the draft unseen dropped");
+}
+
+#[test]
+fn a_folded_column_s_wip_limit_fits_in_it() {
+    let mut rt = board();
+    let col_id = "b7-Em desenvolvimento";
+    rt.state.toggle_fold(col_id);
+    rt.invalidate();
+    advance(&mut rt, 1.0);
+    let els = rt.elements();
+    let key = format!("kcol-{col_id}");
+    let col = els.iter().find(|e| e.key.as_deref() == Some(key.as_str()) && !e.exiting).expect("folded col");
+    let limit = els.iter().find(|e| e.text.as_deref().is_some_and(|t| t.starts_with('3')) && e.path.contains(&key)).expect("wip limit text");
+    assert!(limit.rect[2] <= col.rect[2] + 0.5, "{:?} {:.1} wide in {:.1}", limit.text, limit.rect[2], col.rect[2]);
+    assert_eq!(limit.text.as_deref(), Some("3/3"), "the limit still said");
+}
+
+#[test]
+fn one_old_done_card_hidden_is_said_in_the_singular() {
+    let mut rt = board();
+    let id = rt.state.current.clone();
+    let mut cards = rt.state.lists[&id].cards.clone();
+    for c in cards.iter_mut().filter(|c| c.status.category == Category::Done) {
+        c.updated_ms = crate::testing::NOW;
+    }
+    cards.iter_mut().find(|c| c.status.category == Category::Done).expect("a done card").updated_ms = 0;
+    let req = rt.state.lists[&id].req;
+    list_answer(&mut rt, &id, req, cards);
+    advance(&mut rt, 1.0);
+    let label = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("board-hidden") && !e.exiting).and_then(|e| e.label);
+    assert_eq!(label.as_deref(), Some("1 concluído antigo escondido. Mostrar"));
+}
+
+#[test]
+fn j_after_folding_the_column_by_its_button_walks_the_cards_shown() {
+    let mut rt = board();
+    let sel = rt.state.selected.clone().expect("selected card");
+    let lay = rt.state.board_layout();
+    let i = rt.state.cards().iter().position(|c| c.key == sel).unwrap();
+    let (col, _) = lay.find(i).unwrap();
+    let col_id = lay.cols[col].id.clone();
+    assert!(lay.column(col).len() >= 2);
+    let (x, y) = rt.find(&format!("kfold-{col_id}")).expect("fold button");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(TICK);
+    assert!(rt.state.folded(&lay.cols[col]));
+    typed(&mut rt, "j");
+    let after = rt.state.selected.clone().unwrap();
+    assert!(rt.find(&format!("bcard-{after}")).is_some(), "{after} picked inside a folded column");
+}
+
+#[test]
+fn folding_the_selected_card_s_column_from_its_menu_moves_the_selection_to_one_shown() {
+    let mut rt = board();
+    let sel = rt.state.selected.clone().expect("selected card");
+    let lay = rt.state.board_layout();
+    let i = rt.state.cards().iter().position(|c| c.key == sel).unwrap();
+    let (col, _) = lay.find(i).unwrap();
+    let col_id = lay.cols[col].id.clone();
+    rt.state.open_context(crate::state::Target::Column(col_id), None, &mut Tx::default());
+    rt.invalidate();
+    advance(&mut rt, 0.5);
+    let (x, y) = rt.find("ctx-fold-column").expect("the column's menu item");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    advance(&mut rt, 0.5);
+    assert!(rt.state.folded(&lay.cols[col]));
+    let after = rt.state.selected.clone().unwrap();
+    assert!(rt.find(&format!("bcard-{after}")).is_some(), "{after} left selected inside the folded column");
+}
+
+#[test]
+fn j_from_a_card_left_in_a_folded_column_goes_to_one_shown() {
+    let mut rt = board();
+    let sel = rt.state.selected.clone().expect("selected card");
+    let lay = rt.state.board_layout();
+    let i = rt.state.cards().iter().position(|c| c.key == sel).unwrap();
+    let (col, _) = lay.find(i).unwrap();
+    // Folded with the selection in it (kept so from another session, say).
+    rt.state.toggle_fold(&lay.cols[col].id);
+    rt.invalidate();
+    rt.frame(TICK);
+    assert_eq!(rt.state.selected.as_deref(), Some(sel.as_str()));
+    typed(&mut rt, "j");
+    let after = rt.state.selected.clone().unwrap();
+    assert!(rt.find(&format!("bcard-{after}")).is_some(), "{after} picked inside a folded column");
 }

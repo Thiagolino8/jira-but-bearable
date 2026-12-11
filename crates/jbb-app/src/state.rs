@@ -288,6 +288,8 @@ pub enum Source {
 enum Field {
     Status(Status),
     Assignee(Option<User>),
+    /// The impediment flag: on or off (see `Card::flagged`).
+    Flag(bool),
     /// Any other field, by id (see `state::edit`): the value sent, and what it shows. The row
     /// shows it too where it has the field (title, priority, labels).
     Other { id: String, to: serde_json::Value, text: String },
@@ -298,6 +300,7 @@ impl Field {
         match self {
             Field::Status(s) => c.status = s.clone(),
             Field::Assignee(u) => c.assignee = u.clone(),
+            Field::Flag(on) => c.flagged = Some(*on),
             Field::Other { id, to, text } => match id.as_str() {
                 "summary" => c.summary.clone_from(text),
                 "priority" => {
@@ -490,7 +493,10 @@ pub struct Development {
 pub struct DevelopmentReading {
     pub req: u64,
     pub asked: f64,
+    /// The last answer: a list stays (faded) while it's read again, till the new one comes.
     pub answer: Option<Result<DevelopmentItems, String>>,
+    /// Asked for and not answered yet.
+    pub reading: bool,
 }
 
 impl Development {
@@ -729,6 +735,15 @@ pub struct App {
     /// `pending::of_list`), till the `poll` after it's drawn (`opening_drawn`).
     opening: bool,
     opening_drawn: std::cell::Cell<bool>,
+    /// When a time the window shows ("atualizado há 5 min") next says something else, in Unix
+    /// seconds: the wake `poll` asked for it, and the redraw then (see `shell::poll`).
+    pub labels_due: Option<i64>,
+    /// When, on the window's clock, `poll` asked to be woken for `labels_due`.
+    pub labels_wake: Option<f64>,
+    /// A card just selected: what the detail pane shows of it comes in whole in that commit (see
+    /// `pending::of_card`), till the `poll` after it's drawn, as `opening` for a list.
+    card_opening: bool,
+    card_opening_drawn: std::cell::Cell<bool>,
     /// The card being dragged on the board.
     pub dragging: Option<Dragging>,
     /// Where each column of the board was last drawn, in window points: its id, left and right.
@@ -919,6 +934,10 @@ impl App {
             board_detail: false,
             opening: false,
             opening_drawn: std::cell::Cell::new(false),
+            labels_due: None,
+            labels_wake: None,
+            card_opening: false,
+            card_opening_drawn: std::cell::Cell::new(false),
             dragging: None,
             col_spans: std::cell::RefCell::new(Vec::new()),
             board_rect: std::cell::Cell::new(None),
@@ -1093,6 +1112,26 @@ impl App {
     /// Whether Jira is being asked for `key`'s detail for the person.
     pub fn rereading(&self, key: &str) -> bool {
         self.detail_asked.contains_key(key)
+    }
+
+    /// Whether the open card's development summary shows Jira's last answer (a summary, or why
+    /// there's none), faded, while it's read again.
+    pub fn development_summary_stale(&self, c: &Card) -> bool {
+        self.development.get(Development::lookup_key(c)).is_some_and(|p| p.jira_reading && p.jira.is_some())
+    }
+
+    /// Whether the open card's pull requests show GitHub's last answer (or why there's none),
+    /// faded, while they're looked up again.
+    pub fn pull_requests_stale(&self, c: &Card) -> bool {
+        let lookup = Development::lookup_key(c);
+        self.development.get(lookup).is_some_and(|p| p.github.is_some()) && self.development_reading(lookup)
+    }
+
+    /// Whether something the open card's reading shows of `c` is read again, faded: the card
+    /// itself, its development summary or its pull requests. The header says "atualizando" till
+    /// the last of them comes, never while one still shows faded.
+    pub fn detail_refreshing(&self, c: &Card) -> bool {
+        self.rereading(&c.key) || self.development_summary_stale(c) || self.pull_requests_stale(c)
     }
 
     /// Comments Jira took leave the thread once a reading of their card has them, or has the
@@ -1275,15 +1314,29 @@ impl App {
     // -----------------------------------------------------------------------------------------
     // Navigation
 
+    /// The wall clock in Unix seconds, as the times shown read it ("há 5 min").
+    pub fn wall_secs(&self) -> i64 {
+        (self.clock)().div_euclid(1000)
+    }
+
     /// Whether the open list was just opened (see `opening`), for the view drawing it.
     pub fn opening(&self) -> bool {
         self.opening_drawn.set(self.opening);
         self.opening
     }
 
-    /// Once the list opened is on screen, what changes in it moves as usual again.
+    /// Once the list opened (or the card selected) is on screen, what changes in it moves as usual
+    /// again.
     pub fn opened_drawn(&mut self) -> bool {
-        self.opening_drawn.take() && std::mem::take(&mut self.opening)
+        let list = self.opening_drawn.take() && std::mem::take(&mut self.opening);
+        let card = self.card_opening_drawn.take() && std::mem::take(&mut self.card_opening);
+        list | card
+    }
+
+    /// Whether the selected card was just selected (see `card_opening`), for the detail pane.
+    pub fn card_opening(&self) -> bool {
+        self.card_opening_drawn.set(self.card_opening);
+        self.card_opening
     }
 
     pub fn open_view(&mut self, id: &str, tx: &mut Tx) {
@@ -1472,6 +1525,7 @@ impl App {
         self.reopening = None; // another card chosen since: a late answer selects nothing
         self.reopen_menu = false;
         if self.selected.as_deref() != Some(key) {
+            self.card_opening = true;
             // The card's menus go with it; the list's filter stays open.
             self.menu = self.menu.take().filter(|m| *m == Menu::Filter);
             // Each issue keeps its own unsent comment; the same one under another key (an alias)
@@ -2009,6 +2063,22 @@ impl App {
         true
     }
 
+    /// `!`: flags the selected card as an impediment, or takes the flag off.
+    pub fn toggle_flag(&mut self) {
+        let Some(key) = self.selected.clone() else { return };
+        let on = !self.card(&key).is_some_and(Card::is_flagged);
+        self.flag_of(&key, on);
+    }
+
+    /// Flags card `key` as an impediment (`on`) or takes the flag off; whether it went (none
+    /// while another change settles).
+    pub fn flag_of(&mut self, key: &str, on: bool) -> bool {
+        let Some(key) = self.change_card_of(key, Field::Flag(on)) else { return false };
+        let issue = self.pending[&key].shown.id.clone();
+        self.engine.send(Cmd::Flag { key, issue, on });
+        true
+    }
+
     pub fn assign_child(&mut self, key: &str, id: &str, to: Option<User>) {
         if self.child_actions_hold(key, id) && self.status_menu_key() == Some(key) {
             self.assign_of(key, to);
@@ -2057,20 +2127,22 @@ impl App {
         self.toast(format!("Branch {branch} copiada"), false);
     }
 
-    /// What is being read again with its last answer on screen, faded: a timer's tick that
-    /// starts a reading changes it, and the window redraws for it.
+    /// What is being read with a sign of it on screen (faded, a loader, a note): a timer's tick
+    /// that starts a reading changes it, and the window redraws for it. Every list loading has
+    /// its loader in the sidebar, the open one or not (the inbox read in the background).
     /// The board's filter asks count by their sequence: each fades its own cards.
-    pub fn reading_shown(&self) -> ([bool; 5], u64) {
-        let loading = |id: &str| self.lists.get(id).is_some_and(|l| l.loading);
+    pub fn reading_shown(&self) -> ([bool; 5], Vec<String>, u64) {
         let selected = self.selected.as_deref().unwrap_or_default();
         let shown = [
-            loading(&self.current),
             self.shown().columns_reading(),
             self.card(selected).is_some_and(|c| self.development_reading(Development::lookup_key(c))),
             self.rereading(selected),
             self.palette.as_ref().is_some_and(|p| p.remote_pending),
+            self.editables_of(selected).is_some_and(Editables::reading),
         ];
-        (shown, self.members_seq)
+        let mut loading: Vec<String> = self.lists.iter().filter(|(_, l)| l.loading).map(|(id, _)| id.clone()).collect();
+        loading.sort_unstable();
+        (shown, loading, self.members_seq)
     }
 
     pub fn development_reading(&self, issue: &str) -> bool {
@@ -2088,14 +2160,16 @@ impl App {
     fn request_development_items(&mut self, issue: &str, kind: DevelopmentKind) {
         let Some(p) = self.development.get_mut(issue) else { return };
         if p.items.get(&kind).is_some_and(|reading| {
-            reading.answer.is_none() || (reading.answer.as_ref().is_some_and(Result::is_ok) && self.now - reading.asked < DEVELOPMENT_KEPT)
+            reading.reading || (reading.answer.as_ref().is_some_and(Result::is_ok) && self.now - reading.asked < DEVELOPMENT_KEPT)
         }) {
             return;
         }
         let Some(providers) = p.jira.as_ref().and_then(|r| r.as_ref().ok()).and_then(|d| d.providers.get(&kind)) else { return };
         self.development_req += 1;
         let req = self.development_req;
-        p.items.insert(kind, DevelopmentReading { req, asked: self.now, answer: None });
+        // The last list stays till the new one comes; a failure doesn't (the loader says it's read).
+        let answer = p.items.remove(&kind).and_then(|r| r.answer).filter(Result::is_ok);
+        p.items.insert(kind, DevelopmentReading { req, asked: self.now, answer, reading: true });
         self.engine.send(Cmd::DevelopmentItems { issue: issue.to_owned(), kind, req, providers: providers.clone() });
     }
 
@@ -2333,7 +2407,10 @@ impl App {
     }
 
     pub fn palette_choose(&mut self, i: usize, tx: &mut Tx) {
-        if let Some(item) = self.palette_items(false).into_iter().nth(i) {
+        let items = self.palette_items(false);
+        // The item lit: the last, when the list shrank under the one chosen (as drawn).
+        let i = i.min(items.len().saturating_sub(1));
+        if let Some(item) = items.into_iter().nth(i) {
             self.palette_open(item, tx);
         }
     }
@@ -2364,6 +2441,9 @@ impl App {
         if l.jql != jql {
             l.jql.clone_from(&jql);
             l.fetched_ms = 0;
+            // Another query's cards under the new one's title: already faded, as when the
+            // search is opened from another list (`open_view`).
+            self.opening = true;
         }
         let reconcile = self.reconcile();
         self.search_stale = false; // asked now, as it is
@@ -3057,6 +3137,7 @@ impl App {
             Ev::DevelopmentItems { issue, kind, req, result } => {
                 if let Some(reading) = self.development.get_mut(&issue).and_then(|p| p.items.get_mut(&kind)).filter(|r| r.req == req) {
                     reading.answer = Some(result);
+                    reading.reading = false;
                 }
             }
             Ev::PullRequest { url, req, result } => self.pr_arrived(&url, req, result),
@@ -3092,6 +3173,29 @@ impl App {
             Ev::Filters(f) => {
                 self.filters = f;
                 self.rebuild_views();
+                // A filter gone from Jira (deleted, or no longer a favourite): its reading counts
+                // for nothing now (its answer is dropped), and its list, open, leaves for one that is.
+                let gone: Vec<String> = self.lists.keys().filter(|id| id.starts_with("filter-") && self.view(id).is_none()).cloned().collect();
+                for id in &gone {
+                    if let Some(l) = self.lists.get_mut(id) {
+                        l.loading = false;
+                    }
+                }
+                if self.view(&self.current).is_none() {
+                    self.open_view(MY_WORK, tx);
+                }
+                // A filter edited in Jira since: the list showing it, or reading it, runs its
+                // query now (the answer to the old one is dropped, and none would come else).
+                let edited: Vec<String> = self.lists.iter().filter(|(id, l)| (**id == self.current || l.loading) && self.view(id).is_some_and(|v| v.kind == ViewKind::Filter && !l.jql.is_empty() && v.jql != l.jql)).map(|(id, _)| id.clone()).collect();
+                for id in &edited {
+                    self.fetch_list(id);
+                }
+                if edited.contains(&self.current) {
+                    // Its old query's cards under the edited one: already faded, as when a new
+                    // search runs over the open one (`run_jql`).
+                    self.opening = true;
+                    self.rebuild_rows();
+                }
             }
             Ev::List { id, jql, req, cards, projects } => {
                 // The scope it stored is the cache's latest if its revision is: applied even when
@@ -3101,14 +3205,20 @@ impl App {
                     if p != self.projects {
                         self.projects = p;
                         self.rebuild_views();
-                        for other in ["sprint", "up-for-grabs"] {
-                            self.fetch_list(other);
-                        }
+                        let mut scoped = vec!["sprint", "up-for-grabs"];
                         // Todos once asked for this session: only kept from the cache at
                         // launch (never asked, `req` 0), it's read when opened, its old cards
                         // shown faded meanwhile (another query's).
                         if self.lists.get(ALL_WORK).is_some_and(|l| l.req != 0) {
-                            self.fetch_list(ALL_WORK);
+                            scoped.push(ALL_WORK);
+                        }
+                        for other in &scoped {
+                            self.fetch_list(other);
+                        }
+                        // The one open: its old scope's cards come in faded already, as under an
+                        // edited filter.
+                        if scoped.contains(&self.current.as_str()) {
+                            self.opening = true;
                         }
                     }
                 }

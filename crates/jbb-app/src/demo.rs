@@ -42,6 +42,7 @@ fn card(now: i64, key: &str, summary: &str, st: Status, k: &str, prio: &str, who
         project_name: "Pagamentos".into(),
         parent: parent.map(|(k, s)| ParentRef { id: format!("id-{k}"), key: k.into(), summary: s.into() }),
         labels: Vec::new(),
+        flagged: None,
         created_ms: (now - hours_ago * 3600 - 86_400 * 6) * 1000,
         updated_ms: (now - hours_ago * 3600) * 1000,
     }
@@ -63,7 +64,7 @@ pub fn load(s: &mut App) {
     let todo = || status("A fazer", Category::ToDo);
     let done = || status("Concluído", Category::Done);
 
-    let mine = vec![
+    let mut mine = vec![
         card(now, TOP, "Pix: QR code expira antes do tempo mostrado na tela", doing(), "Bug", "Highest", Some(me.clone()), Some(EPIC), 0),
         card(now, "PAG-1209", "Guardar o último método de pagamento usado por cliente", review(), "Story", "High", Some(me.clone()), Some(EPIC), 3),
         card(now, "PAG-1201", "Trocar polling do status do Pix por webhook", doing(), "Task", "Medium", Some(me.clone()), None, 20),
@@ -73,6 +74,10 @@ pub fn load(s: &mut App) {
         card(now, "PAG-1187", "Boleto: linha digitável copiada com espaços", done(), "Bug", "Medium", Some(me.clone()), Some(EPIC), 50),
         card(now, "PAG-1175", "Documentar contrato do evento payment.captured", done(), "Task", "Low", Some(me.clone()), None, 120),
     ];
+    // Flagged in Jira: the first (open in the reading pane) and one further down.
+    for c in mine.iter_mut().filter(|c| c.key == TOP || c.key == "PAG-1201") {
+        c.flagged = Some(true);
+    }
     let grabs = vec![
         card(now, "PAG-1232", "Parcelamento: total exibido difere do cobrado em 1 centavo", todo(), "Bug", "High", None, Some(EPIC), 2),
         card(now, "PAG-1229", "Cupom não aplica quando o carrinho tem item de assinatura", todo(), "Bug", "Medium", None, None, 9),

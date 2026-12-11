@@ -1,5 +1,5 @@
 //! How far along what the open list (and its board) shows is: one value that every waiting sign
-//! reads (the skeleton, the fade, the sweep, the header's note, the count and the notice), so
+//! reads (the skeleton, the fades, the sweep, the header's note, the count and the notice), so
 //! they never tell different stories.
 
 use super::App;
@@ -53,6 +53,9 @@ pub struct Shown {
     pub cards: Cards,
     /// On the board only.
     pub columns: Option<Columns>,
+    /// On the board only: a card it shows is placed by a guess, faded, while the board's filter
+    /// is asked about it.
+    pub placing: bool,
 }
 
 impl Shown {
@@ -61,9 +64,15 @@ impl Shown {
         matches!(self.cards, Cards::Waiting { .. }) || self.columns == Some(Columns::Waiting)
     }
 
-    /// What's shown is read again and may change: faded, under a sweep, the header saying so.
-    pub fn refreshing(&self) -> bool {
+    /// All that's shown is read again and may change: faded whole.
+    pub fn faded(&self) -> bool {
         !self.skeleton() && (matches!(self.cards, Cards::Previous | Cards::Read { reading: true, .. }) || matches!(self.columns, Some(Columns::Board { refreshing: true, .. })))
+    }
+
+    /// Something shown is read again and may change (all of it faded, or the cards placed by a
+    /// guess): under a sweep, the header saying so, till the last of them is read.
+    pub fn refreshing(&self) -> bool {
+        self.faded() || (!self.skeleton() && self.placing)
     }
 
     /// Whether the board's columns are the ones it'll show before its cards come (a Jira
@@ -125,7 +134,8 @@ impl Shown {
 impl App {
     /// How far along the open list (and its board) is: see [`Shown`].
     pub fn shown(&self) -> Shown {
-        Shown { cards: self.cards_shown(), columns: self.on_board().then(|| self.columns_shown()) }
+        let on_board = self.on_board();
+        Shown { cards: self.cards_shown(), columns: on_board.then(|| self.columns_shown()), placing: on_board && self.placing() }
     }
 
     fn cards_shown(&self) -> Cards {

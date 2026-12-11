@@ -159,6 +159,9 @@ pub struct Client {
     /// Until when (and for which status) Jira asked for a pause, shared by the clones: no request
     /// goes out before, whatever step asks.
     held: std::sync::Arc<std::sync::Mutex<Option<(std::time::Instant, u16)>>>,
+    /// The site's impediment field (see [`FieldIds::flagged`]), shared by the clones: every
+    /// reading of cards asks for it once known (see [`Client::set_flag_field`]).
+    flag: std::sync::Arc<std::sync::RwLock<Option<String>>>,
 }
 
 impl fmt::Debug for Client {
@@ -183,8 +186,19 @@ fn names(v: &Value) -> Vec<String> {
     v.as_array().map(|a| a.iter().filter_map(|x| x["name"].as_str().map(str::to_owned)).collect()).unwrap_or_default()
 }
 
-/// A card from an issue as `search/jql` or `issue/{key}` returns it.
-pub fn card(v: &Value) -> Option<Card> {
+/// Why a card can't be flagged: the site's impediment field isn't known (none, more than one, or
+/// the fields couldn't be read; see [`FieldIds::flagged`]).
+pub const NO_FLAG_FIELD: &str = "Não achei o campo de impedimento (Flagged) neste Jira.";
+
+/// Whether the impediment field `flag` (see [`FieldIds::flagged`]) of an issue's `fields` holds
+/// Jira's own option (a site may add others to the field); `None` when it wasn't asked for.
+fn is_flagged(f: &Value, flag: Option<&str>) -> Option<bool> {
+    flag.map(|id| f[id].as_array().is_some_and(|a| a.iter().any(|o| o["value"].as_str().is_some_and(|v| v.eq_ignore_ascii_case("Impediment")))))
+}
+
+/// A card from an issue as `search/jql` or `issue/{key}` returns it, with the impediment field
+/// `flag` when it was asked for (without it, [`Card::flagged`] says nothing).
+pub fn card(v: &Value, flag: Option<&str>) -> Option<Card> {
     let f = &v["fields"];
     let parent = f["parent"]["key"].as_str().map(|key| ParentRef { id: s(&f["parent"]["id"]), key: key.to_owned(), summary: s(&f["parent"]["fields"]["summary"]) });
     Some(Card {
@@ -202,6 +216,7 @@ pub fn card(v: &Value) -> Option<Card> {
         project_name: s(&f["project"]["name"]),
         parent,
         labels: f["labels"].as_array().map(|a| a.iter().filter_map(|l| l.as_str().map(str::to_owned)).collect()).unwrap_or_default(),
+        flagged: is_flagged(f, flag),
         created_ms: f["created"].as_str().and_then(time::parse_ms).unwrap_or(0),
         updated_ms: f["updated"].as_str().and_then(time::parse_ms).unwrap_or(0),
     })
@@ -284,7 +299,7 @@ fn status_items(h: &Value) -> Vec<StatusChange> {
 
 /// What the inbox reads of an issue a [`Client::gather`] search returned.
 fn gathered(v: &Value, sprint: Option<&str>, flagged: Option<&str>) -> Option<Gathered> {
-    let card = card(v)?;
+    let card = card(v, flagged)?;
     let f = &v["fields"];
     let log = &v["changelog"];
     let histories = log["histories"].as_array();
@@ -300,10 +315,9 @@ fn gathered(v: &Value, sprint: Option<&str>, flagged: Option<&str>) -> Option<Ga
     let sprint_end_ms = sprint.and_then(|id| f[id].as_array()).and_then(|a| a.iter().find(|x| x["state"] == "active")).and_then(|x| x["endDate"].as_str()).and_then(time::parse_ms);
     Some(Gathered {
         links: f["issuelinks"].as_array().into_iter().flatten().filter_map(link).collect(),
-        subtasks: f["subtasks"].as_array().into_iter().flatten().filter_map(crate::jira::card).collect(),
+        subtasks: f["subtasks"].as_array().into_iter().flatten().filter_map(|c| crate::jira::card(c, None)).collect(),
         due_day: f["duedate"].as_str().and_then(time::parse_ms).map(|ms| ms.div_euclid(86_400_000)),
-        // Only Jira's own option: a site may add others to the field.
-        flagged: flagged.and_then(|id| f[id].as_array()).is_some_and(|a| a.iter().any(|o| o["value"].as_str().is_some_and(|v| v.eq_ignore_ascii_case("Impediment")))),
+        flagged: card.is_flagged(),
         sprint_end_ms,
         changes,
         card,
@@ -418,7 +432,7 @@ impl Client {
             .build()
             .into();
         let creds = base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", cfg.email.trim(), cfg.token.trim()));
-        Ok(Self { agent, base: cfg.base_url(), auth: format!("Basic {creds}"), live: None, meter: None, held: Default::default() })
+        Ok(Self { agent, base: cfg.base_url(), auth: format!("Basic {creds}"), live: None, meter: None, held: Default::default(), flag: Default::default() })
     }
 
     /// Sends no request once `live` says no one wants the answers ([`Error::Ended`]).
@@ -432,6 +446,21 @@ impl Client {
     pub fn metered(mut self, take: impl Fn() -> Result<()> + Send + Sync + 'static) -> Self {
         self.meter = Some(std::sync::Arc::new(take));
         self
+    }
+
+    /// The impediment field to ask for with every card from now on (see [`FieldIds::flagged`]),
+    /// for this client and its clones. [`Client::field_ids`] sets it too.
+    pub fn set_flag_field(&self, id: Option<String>) {
+        *self.flag.write().unwrap_or_else(|e| e.into_inner()) = id;
+    }
+
+    fn flag_field(&self) -> Option<String> {
+        self.flag.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// [`CARD_FIELDS`], and the impediment field `flag` when there's one.
+    fn card_fields(flag: Option<&str>) -> Vec<&str> {
+        CARD_FIELDS.iter().copied().chain(flag).collect()
     }
 
     pub fn base_url(&self) -> &str {
@@ -570,6 +599,7 @@ impl Client {
         if let [one] = flags.as_slice() {
             ids.flagged = Some(one.clone());
         }
+        self.set_flag_field(ids.flagged.clone());
         Ok(ids)
     }
 
@@ -586,7 +616,9 @@ impl Client {
     /// `reconcile`: ids of issues changed lately, read as they are now rather than as Jira's
     /// search index still has them (at most 50).
     pub fn search_all(&self, jql: &str, max: usize, reconcile: &[u64]) -> Result<(Vec<Card>, bool)> {
-        self.search_pages(json!({ "jql": jql, "fields": CARD_FIELDS }), max, reconcile, card, |c| c)?.whole()
+        let flag = self.flag_field();
+        let parse = |v: &Value| card(v, flag.as_deref());
+        self.search_pages(json!({ "jql": jql, "fields": Self::card_fields(flag.as_deref()) }), max, reconcile, parse, |c| c)?.whole()
     }
 
     /// [`Client::search_all`] with the fields (and `expand`) `body` asks for, each issue parsed
@@ -670,8 +702,9 @@ impl Client {
     }
 
     pub fn card(&self, key: &str) -> Result<Card> {
-        let v = self.get(&format!("/rest/api/3/issue/{}", issue(key)?), &[("fields", &CARD_FIELDS.join(","))])?;
-        card(&v).ok_or_else(|| Error::Parse(format!("{key} sem campos")))
+        let flag = self.flag_field();
+        let v = self.get(&format!("/rest/api/3/issue/{}", issue(key)?), &[("fields", &Self::card_fields(flag.as_deref()).join(","))])?;
+        card(&v, flag.as_deref()).ok_or_else(|| Error::Parse(format!("{key} sem campos")))
     }
 
     /// Issue `id` (Jira's number for it), under its key now.
@@ -679,8 +712,9 @@ impl Client {
         if !crate::model::is_issue_id(id) {
             return Err(Error::Invalid(format!("“{id}” não é um id de card.")));
         }
-        let v = self.get(&format!("/rest/api/3/issue/{id}"), &[("fields", &CARD_FIELDS.join(","))])?;
-        card(&v).ok_or_else(|| Error::Parse(format!("{id} sem campos")))
+        let flag = self.flag_field();
+        let v = self.get(&format!("/rest/api/3/issue/{id}"), &[("fields", &Self::card_fields(flag.as_deref()).join(","))])?;
+        card(&v, flag.as_deref()).ok_or_else(|| Error::Parse(format!("{id} sem campos")))
     }
 
     /// Everything the reading pane shows: the issue, its children and, when it has more
@@ -689,12 +723,13 @@ impl Client {
     /// `key` is the issue's key or its numeric id.
     pub fn detail(&self, key: &str, ids: &FieldIds, all_comments: bool) -> Result<Detail> {
         let key = if crate::model::is_issue_id(key) { key } else { issue(key)? };
-        let mut fields: Vec<&str> = CARD_FIELDS.to_vec();
+        let flag = ids.flagged.as_deref();
+        let mut fields = Self::card_fields(flag);
         fields.extend(["description", "comment", "subtasks", "issuelinks", "attachment", "components", "fixVersions", "duedate", "resolution"]);
         fields.extend(ids.sprint.as_deref());
         fields.extend(ids.points.as_deref());
         let v = self.get(&format!("/rest/api/3/issue/{key}"), &[("fields", &fields.join(","))])?;
-        let card = card(&v).ok_or_else(|| Error::Parse(format!("{key} sem campos")))?;
+        let card = card(&v, flag).ok_or_else(|| Error::Parse(format!("{key} sem campos")))?;
         let f = &v["fields"];
         // `parent = KEY` finds subtasks and epic children with every field. The issue's own
         // `subtasks` (partial: no people, no dates, read before the search) stand in only when
@@ -723,7 +758,7 @@ impl Client {
             }
         };
         let full_children = children.len();
-        let embedded: Vec<Card> = f["subtasks"].as_array().into_iter().flatten().filter_map(crate::jira::card).collect();
+        let embedded: Vec<Card> = f["subtasks"].as_array().into_iter().flatten().filter_map(|c| crate::jira::card(c, None)).collect();
         let embedded_ids = embedded.iter().filter(|c| !c.id.is_empty()).map(|c| (c.key.clone(), c.id.clone())).collect();
         for c in embedded.into_iter().filter(|_| children_partial) {
             if !children.iter().any(|x| x.same_issue(&c)) {
@@ -834,10 +869,9 @@ impl Client {
     /// With whether that was all of them, and what stopped it midway (the most urgent read so far
     /// come anyway).
     pub fn gather(&self, jql: &str, ids: &FieldIds, max: usize) -> Result<Pages<Gathered>> {
-        let mut fields: Vec<&str> = CARD_FIELDS.to_vec();
+        let mut fields = Self::card_fields(ids.flagged.as_deref());
         fields.extend(["issuelinks", "subtasks", "duedate"]);
         fields.extend(ids.sprint.as_deref());
-        fields.extend(ids.flagged.as_deref());
         let sprint = ids.sprint.clone();
         let flagged = ids.flagged.clone();
         let parse = move |v: &Value| gathered(v, sprint.as_deref(), flagged.as_deref());
@@ -853,7 +887,7 @@ impl Client {
         let ids: Vec<String> = ids.iter().filter(|i| crate::model::is_issue_id(i)).cloned().collect();
         for chunk in ids.chunks(100) {
             let jql = format!("({predicate}) AND id in ({})", chunk.join(", "));
-            let p = match self.search_pages(json!({ "jql": jql, "fields": ["updated"] }), chunk.len(), &[], card, |c| c) {
+            let p = match self.search_pages(json!({ "jql": jql, "fields": ["updated"] }), chunk.len(), &[], |v: &Value| card(v, None), |c| c) {
                 Ok(p) => p,
                 Err(e @ (Error::Budget { .. } | Error::RateLimited { .. })) if !out.settled.is_empty() || !out.picked.is_empty() => {
                     out.stopped = Some(e);
@@ -962,7 +996,7 @@ impl Client {
     #[cfg(any(test, feature = "test-support"))]
     pub fn for_tests(base: String) -> Self {
         let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).timeout_global(Some(Duration::from_secs(5))).proxy(None).build().into();
-        Client { agent, base, auth: "Basic x".into(), live: None, meter: None, held: Default::default() }
+        Client { agent, base, auth: "Basic x".into(), live: None, meter: None, held: Default::default(), flag: Default::default() }
     }
 
     /// [`Client::status_of`], and the key of the project the issue is in now.
@@ -1273,6 +1307,28 @@ impl Client {
     }
 
     /// `None` unassigns.
+    /// Flags card `key` (its key or id) as an impediment, or takes the flag off: Jira's own option
+    /// of the impediment field `field` (see [`FieldIds::flagged`]), added or removed, the field's
+    /// other options as they are. The field is often off the edit screen, where Jira refuses the
+    /// edit for it: then by the board's own flag, as Jira's boards do.
+    pub fn set_flag(&self, key: &str, field: &str, on: bool) -> Result<()> {
+        let issue = issue_or_id(key)?;
+        let op = if on { "add" } else { "remove" };
+        let edit = json!({ "update": { field: [{ op: { "value": "Impediment" } }] } });
+        match self.send("PUT", &format!("/rest/api/3/issue/{issue}"), &edit) {
+            Err(Error::Fields { fields, .. }) if fields.iter().any(|f| f == field) => {
+                let key = if crate::model::is_issue_id(issue) {
+                    let v = self.get(&format!("/rest/api/3/issue/{issue}"), &[("fields", "summary")])?;
+                    v["key"].as_str().ok_or_else(|| Error::Parse(format!("{issue} sem chave")))?.to_owned()
+                } else {
+                    issue.to_owned()
+                };
+                self.send("POST", "/rest/greenhopper/1.0/xboard/issue/flag/flag.json", &json!({ "issueKeys": [key], "flag": on })).map(drop)
+            }
+            r => r.map(drop),
+        }
+    }
+
     pub fn assign(&self, key: &str, account_id: Option<&str>) -> Result<()> {
         self.send("PUT", &format!("/rest/api/3/issue/{}/assignee", issue_or_id(key)?), &json!({ "accountId": account_id })).map(drop)
     }
@@ -1453,7 +1509,30 @@ mod tests {
             let mut issue = issue_json("1", "A-1", UPDATED);
             issue["fields"]["customfield_9"] = options;
             assert_eq!(gathered(&issue, None, Some("customfield_9")).unwrap().flagged, expected);
+            assert_eq!(card(&issue, Some("customfield_9")).unwrap().flagged, Some(expected));
+            assert_eq!(card(&issue, None).unwrap().flagged, None, "the field not asked for: unknown");
         }
+    }
+
+    #[test]
+    fn once_the_flag_field_is_known_every_reading_of_cards_asks_for_it_and_reads_it() {
+        let mut flagged = issue_json("1", "A-1", UPDATED);
+        flagged["fields"]["customfield_9"] = json!([{ "value": "Impediment" }]);
+        let page = json_response(json!({ "issues": [flagged.clone()], "isLast": true }));
+        let (client, server) = Server::start([page.clone(), json_response(flagged.clone()), page]);
+        // Set on a clone: the session's client and its workers' clones share it.
+        client.clone().set_flag_field(Some("customfield_9".into()));
+        let (cards, _) = client.search_all("project = A", 5, &[]).unwrap();
+        assert!(cards[0].is_flagged());
+        assert!(client.card("A-1").unwrap().is_flagged());
+        let ids = FieldIds { flagged: Some("customfield_9".into()), ..FieldIds::default() };
+        assert!(client.gather("project = A", &ids, 5).unwrap().items[0].card.is_flagged());
+        let fields: Vec<&str> = CARD_FIELDS.iter().copied().chain(["customfield_9"]).collect();
+        assert_eq!(server.finish(), [
+            request("POST", "/rest/api/3/search/jql", json!({ "jql": "project = A", "fields": fields, "maxResults": 5 })),
+            request("GET", &format!("/rest/api/3/issue/A-1?fields={}", fields.join("%2C")), Value::Null),
+            request("POST", "/rest/api/3/search/jql", json!({ "jql": "project = A", "fields": fields.iter().copied().chain(["issuelinks", "subtasks", "duedate"]).collect::<Vec<_>>(), "expand": "changelog", "maxResults": 5 })),
+        ]);
     }
 
     #[derive(Debug, PartialEq)]
@@ -1968,7 +2047,34 @@ mod tests {
         let (client, server) = Server::start([json_response(json!(fields)), json_response(json!(ambiguous))]);
         let expected = FieldIds { sprint: Some("sp".into()), points: Some("team".into()), flagged: Some("flag".into()) };
         assert_eq!(client.field_ids().unwrap(), expected);
+        assert_eq!(client.flag_field().as_deref(), Some("flag"), "the client asks for it from now on");
         assert_eq!(client.field_ids().unwrap(), FieldIds { flagged: None, ..expected });
+        assert_eq!(client.flag_field(), None);
         assert_eq!(server.finish(), [(); 2].map(|_| request("GET", "/rest/api/3/field", Value::Null)));
+    }
+
+    #[test]
+    fn a_flag_adds_or_removes_jiras_own_option_and_off_the_edit_screen_goes_by_the_boards_flag() {
+        let ok = || response("204 No Content", "", "");
+        let off_screen = response("400 Bad Request", "Content-Type: application/json\r\n", &json!({ "errorMessages": [], "errors": { "customfield_9": "Field 'customfield_9' cannot be set. It is not on the appropriate screen, or unknown." } }).to_string());
+        let other = response("400 Bad Request", "Content-Type: application/json\r\n", &json!({ "errorMessages": [], "errors": { "summary": "obrigatório" } }).to_string());
+        let (client, server) = Server::start([ok(), ok(), off_screen.clone(), ok(), off_screen, json_response(json!({ "id": "10", "key": "A-1" })), ok(), other]);
+        client.set_flag("A-1", "customfield_9", true).unwrap();
+        client.set_flag("A-1", "customfield_9", false).unwrap();
+        client.set_flag("A-1", "customfield_9", true).unwrap();
+        client.set_flag("10", "customfield_9", false).unwrap();
+        assert!(matches!(client.set_flag("A-1", "customfield_9", true), Err(Error::Fields { .. })), "another field's refusal: no fallback");
+        let edit = |op: &str| request("PUT", "/rest/api/3/issue/A-1", json!({ "update": { "customfield_9": [{ op: { "value": "Impediment" } }] } }));
+        let board = |on: bool| request("POST", "/rest/greenhopper/1.0/xboard/issue/flag/flag.json", json!({ "issueKeys": ["A-1"], "flag": on }));
+        assert_eq!(server.finish(), [
+            edit("add"),
+            edit("remove"),
+            edit("add"),
+            board(true),
+            request("PUT", "/rest/api/3/issue/10", json!({ "update": { "customfield_9": [{ "remove": { "value": "Impediment" } }] } })),
+            request("GET", "/rest/api/3/issue/10?fields=summary", Value::Null),
+            board(false),
+            edit("add"),
+        ]);
     }
 }

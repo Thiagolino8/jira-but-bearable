@@ -694,15 +694,8 @@ impl App {
         if self.board_columns_pending() {
             return Layout { lanes: vec![kanban::Lane { id: "all".into(), title: String::new(), who: None, cells: Vec::new() }], ..Layout::default() };
         }
-        let mut moving: HashMap<String, String> = self.moving.iter().map(|(k, m)| (k.clone(), m.col.id.clone())).collect();
+        let moving = self.moving_cols();
         let cards = self.cards();
-        for form in self.fields_form.iter().chain(&self.fields_waiting) {
-            if let Some(walk) = &form.walk
-                && cards.iter().any(|c| form.previews(c))
-            {
-                moving.entry(form.key.clone()).or_insert_with(|| kanban::board_col_id(walk.board.id, &walk.column));
-            }
-        }
         let project = self.main_project();
         let membership_project = self.membership_project(project.clone());
         let board = self.list_board();
@@ -718,17 +711,50 @@ impl App {
             moving: &moving,
         };
         let mut lay = kanban::layout(cards, &self.filtered_card_indices, &input, |c| self.display_status(c));
-        // Placed by a guess (no answer of this session for the card as it is), asked: may change
-        // column. One re-checked with an answer of this session stays where it is, unremarked.
-        if lay.board.is_some()
-            && let Some(p) = predicate
-            && let Some(asks) = self.members_asked.get(&p)
-        {
-            let live = self.members_live.get(&p);
-            let answered = |c: &Card| live.is_some_and(|l| l.contains(&c.id)) && self.board_members.get(&p).and_then(|m| m.get(&c.id)).is_some_and(|(_, at)| *at == c.updated_ms);
-            lay.unsure = (0..cards.len()).filter(|&i| asks.get(&cards[i].id).is_some_and(|a| a.reading) && !moving.contains_key(&cards[i].key) && !answered(&cards[i])).collect();
-        }
+        lay.unsure = self.guessed(&moving);
         lay
+    }
+
+    /// Where each card on its way to a column goes (by key, the column's id): a move, or a form
+    /// walking it there.
+    fn moving_cols(&self) -> HashMap<String, String> {
+        let mut moving: HashMap<String, String> = self.moving.iter().map(|(k, m)| (k.clone(), m.col.id.clone())).collect();
+        let cards = self.cards();
+        for form in self.fields_form.iter().chain(&self.fields_waiting) {
+            if let Some(walk) = &form.walk
+                && cards.iter().any(|c| form.previews(c))
+            {
+                moving.entry(form.key.clone()).or_insert_with(|| kanban::board_col_id(walk.board.id, &walk.column));
+            }
+        }
+        moving
+    }
+
+    /// The open list's cards (by index) the board shown places by a guess (no answer of this
+    /// session for the card as it is) while its filter is asked about them: they may change
+    /// column. One re-checked with an answer of this session stays where it is, unremarked; one
+    /// `moving` goes where it's carried.
+    fn guessed(&self, moving: &HashMap<String, String>) -> HashSet<usize> {
+        if self.board_columns_pending() || self.view_prefs().columns != Columns::Board {
+            return HashSet::new();
+        }
+        let Some(p) = self.list_board().and_then(Board::predicate) else { return HashSet::new() };
+        let Some(asks) = self.members_asked.get(&p) else { return HashSet::new() };
+        let live = self.members_live.get(&p);
+        let answered = |c: &Card| live.is_some_and(|l| l.contains(&c.id)) && self.board_members.get(&p).and_then(|m| m.get(&c.id)).is_some_and(|(_, at)| *at == c.updated_ms);
+        let cards = self.cards();
+        (0..cards.len()).filter(|&i| asks.get(&cards[i].id).is_some_and(|a| a.reading) && !moving.contains_key(&cards[i].key) && !answered(&cards[i])).collect()
+    }
+
+    /// Whether a card the board draws is placed by a guess, faded, while its filter is asked
+    /// about it (see [`App::board_layout`]'s `unsure`). One it doesn't draw (left out by the quick
+    /// filters, done long ago, in a folded column) fades nothing.
+    pub(super) fn placing(&self) -> bool {
+        if self.guessed(&self.moving_cols()).is_empty() {
+            return false;
+        }
+        let lay = self.board_layout();
+        lay.cols.iter().enumerate().any(|(c, col)| !self.folded(col) && lay.column(c).iter().any(|i| lay.unsure.contains(i)))
     }
 
     pub fn folded(&self, c: &Col) -> bool {
@@ -836,16 +862,22 @@ impl App {
     /// Folds the selected card's column; the selection moves to a column still open.
     pub fn fold_current(&mut self, tx: &mut Tx) {
         let l = self.board_layout();
-        let Some(i) = self.selected_index() else { return };
-        let Some((c, _)) = l.find(i) else { return };
-        let folding = !self.folded(&l.cols[c]);
-        self.toggle_fold(&l.cols[c].id);
-        if folding {
-            let folded = |x: &Col| self.folded(x);
-            if let Some(n) = l.horizontal(i, 1, &folded).or_else(|| l.horizontal(i, -1, &folded)) {
-                let key = self.cards()[n].key.clone();
-                self.board_select(&key, true, tx);
-            }
+        let Some((c, _)) = self.selected_index().and_then(|i| l.find(i)) else { return };
+        let id = l.cols[c].id.clone();
+        self.fold_column(&id, tx);
+    }
+
+    /// Folds column `id`, or opens it; folding the selected card's, the selection moves to a
+    /// column still open (as from its button or its menu: never left on a card not shown).
+    pub fn fold_column(&mut self, id: &str, tx: &mut Tx) {
+        let l = self.board_layout();
+        let folding = !self.kanban.views.get(self.current_section()).is_some_and(|v| v.collapsed.contains(id));
+        self.toggle_fold(id);
+        let Some(i) = self.selected_index().filter(|&i| folding && l.find(i).is_some_and(|(c, _)| l.cols[c].id == id)) else { return };
+        let folded = |x: &Col| self.folded(x);
+        if let Some(n) = l.horizontal(i, 1, &folded).or_else(|| l.horizontal(i, -1, &folded)) {
+            let key = self.cards()[n].key.clone();
+            self.board_select(&key, true, tx);
         }
     }
 
@@ -877,6 +909,9 @@ impl App {
         let next = match self.selected_index().filter(|&i| l.find(i).is_some()) {
             None => l.first(&folded),
             Some(i) if dx != 0 => l.horizontal(i, dx, &folded),
+            // Up or down from a card of a folded column (folded since, or kept so): the nearest
+            // column open takes it, as when its column is folded here.
+            Some(i) if l.find(i).is_some_and(|(c, _)| folded(&l.cols[c])) => l.horizontal(i, 1, &folded).or_else(|| l.horizontal(i, -1, &folded)),
             Some(i) => l.vertical(i, dy),
         };
         if let Some(i) = next {

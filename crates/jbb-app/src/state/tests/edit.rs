@@ -658,3 +658,148 @@ fn a_refused_title_back_within_reach_goes_only_when_saved_again() {
     assert_eq!(set_fields_sent(&rt), 1, "a press outside doesn't send it again");
     assert!(rt.state.editor(TOP, TITLE).is_some());
 }
+
+#[test]
+fn the_assignee_picker_asks_for_people_as_it_opens() {
+    let mut rt = demo();
+    advance(&mut rt, 1.0);
+    typed(&mut rt, "a"); // the assignee picker, nothing typed in it yet
+    assert_eq!(rt.state.editing.as_ref().map(|e| e.field.id.as_str()), Some(ASSIGNEE));
+    assert!(people_asked(&rt).is_some(), "nothing typed to rest on: everyone assignable asked for at once");
+}
+
+#[test]
+fn a_name_typed_in_the_person_picker_never_reads_nothing_found_before_jira_answers() {
+    let mut rt = demo();
+    advance(&mut rt, 1.0);
+    typed(&mut rt, "a");
+    advance(&mut rt, 0.3);
+    let (seq, _) = people_asked(&rt).expect("everyone assignable asked for");
+    let bia = User { account_id: "b-1".into(), name: "Bia Souza".into() };
+    deliver(&mut rt, Ev::People { seq, result: Ok(vec![bia]) });
+    advance(&mut rt, 1.0);
+    // A name nobody found so far has: while it rests, then while Jira is asked for it.
+    let said = |rt: &Runtime<App>| rt.elements().iter().filter(|e| e.path.contains("edit-choices") && !e.exiting).filter_map(|e| e.text.clone()).collect::<Vec<_>>();
+    typed(&mut rt, "zeca");
+    for asked in [false, true] {
+        if asked {
+            advance(&mut rt, 0.3);
+            assert_eq!(people_asked(&rt).map(|(_, q)| q).as_deref(), Some("zeca"));
+        }
+        let texts = said(&rt);
+        assert!(!texts.iter().any(|t| t == "Nada encontrado.") && texts.iter().any(|t| t == "Buscando pessoas…"), "asked: {asked}, {texts:?}");
+    }
+    // Jira found nobody: now it says so.
+    let (seq, _) = people_asked(&rt).expect("asked for zeca");
+    deliver(&mut rt, Ev::People { seq, result: Ok(Vec::new()) });
+    assert!(said(&rt).iter().any(|t| t == "Nada encontrado."));
+}
+
+#[test]
+fn the_fields_read_again_say_so_without_fading_what_they_hold() {
+    let mut rt = demo_read();
+    fields_read(&mut rt, with_basics(vec![priority()]));
+    advance(&mut rt, 1.0);
+    assert_eq!(drawn(&rt, "fields-rereading"), None);
+    // Someone changed the card in Jira: a newer reading of it, and its fields read again. The
+    // last reading stays, whole, the heading saying it's read again.
+    let mut newer = detail(&rt, TOP);
+    newer.card.updated_ms += 1_000;
+    deliver(&mut rt, from_jira(newer));
+    advance(&mut rt, 1.0);
+    let req = editables_asked(&rt, TOP).expect("read again");
+    assert!(rt.state.editables_of(TOP).is_some_and(|e| e.reading()));
+    assert_eq!(drawn(&rt, "fields-rereading"), Some(1.0));
+    assert!(drawn(&rt, "field-priority").is_some_and(|o| o > 0.99), "the fields, whole");
+    // Jira answers: the note goes.
+    answer_fields(&mut rt, req, with_basics(vec![priority()]));
+    advance(&mut rt, 1.0);
+    assert_eq!(drawn(&rt, "fields-rereading"), None);
+}
+
+#[test]
+fn a_person_field_with_no_name_typed_asks_for_one_not_searching() {
+    let mut rt = demo_read();
+    let reviewer = Editable { field: Meta { id: "customfield_2".into(), name: "Revisor".into(), input: Input::User, required: false, default: false }, value: Value::Null, lossy: None };
+    fields_read(&mut rt, with_basics(vec![reviewer]));
+    rt.state.empty_fields = true;
+    rt.update(|s, tx| s.edit("customfield_2", Place::Fields, tx));
+    advance(&mut rt, 1.0);
+    // Anyone, by name: nothing is asked for till a name is typed, so nothing says it's searching.
+    assert!(rt.state.editing.as_ref().is_some_and(|e| !e.people_searching()));
+    assert_eq!(people_asked(&rt), None);
+    let texts: Vec<String> = rt.elements().iter().filter(|e| e.path.contains("edit-choices") && !e.exiting).filter_map(|e| e.text.clone()).collect();
+    assert!(!texts.is_empty() && !texts.iter().any(|t| t == "Buscando pessoas…"), "{texts:?}");
+}
+
+#[test]
+fn escape_on_another_card_is_for_that_card_not_the_editor_left_open() {
+    let mut rt = demo();
+    press(&mut rt, Key::Function(2), Mods::default());
+    rt.state.editing.as_mut().unwrap().text = rune::TextEdit::new("Título importante pela metade");
+    let other = rt.state.visible_keys()[1].clone();
+    reselect(&mut rt, &other);
+    rt.frame(TICK);
+    typed(&mut rt, "x");
+    assert!(rt.state.bulk_on());
+    press(&mut rt, Key::Escape, Mods::default());
+    assert!(!rt.state.bulk_on(), "Escape unmarks the cards shown");
+    assert!(rt.state.editing.is_some(), "the title left half typed on another card kept");
+}
+
+#[test]
+fn fields_read_again_after_failing_say_they_are_read() {
+    let mut rt = demo();
+    let mut d = detail(&rt, TOP);
+    d.card.id = "10001".into();
+    deliver(&mut rt, from_jira(d));
+    reselect(&mut rt, TOP);
+    advance(&mut rt, 1.0);
+    let mut req = None;
+    rt.state.engine.waits(|c| {
+        if let Cmd::Editables { key, req: r, .. } = c && key == TOP {
+            req = req.max(Some(*r));
+        }
+        false
+    });
+    deliver(&mut rt, Ev::Editables { key: TOP.into(), req: req.unwrap(), result: Err("sem rede".into()), points: None, missed: false });
+    advance(&mut rt, 1.0);
+    assert_eq!(drawn(&rt, "fields-failed"), Some(1.0));
+    typed(&mut rt, "r");
+    advance(&mut rt, 0.5);
+    assert!(rt.state.editables_of(TOP).is_some_and(|e| e.reading()));
+    assert!(drawn(&rt, "fields-reading").is_some() || drawn(&rt, "fields-rereading").is_some(), "no sign of the new read (fields-failed {:?})", drawn(&rt, "fields-failed"));
+}
+
+#[test]
+fn a_person_field_cleared_after_a_failed_search_searches_again_for_the_same_name() {
+    let mut rt = demo_read();
+    let reviewer = Editable { field: Meta { id: "customfield_2".into(), name: "Revisor".into(), input: Input::User, required: false, default: false }, value: Value::Null, lossy: None };
+    fields_read(&mut rt, with_basics(vec![reviewer]));
+    rt.state.empty_fields = true;
+    rt.update(|s, tx| s.edit("customfield_2", Place::Fields, tx));
+    rt.frame(TICK);
+    type_in(&mut rt, "bia");
+    rt.update(|s, tx| s.edit_typed(tx));
+    advance(&mut rt, 0.5);
+    let (seq1, _) = people_asked(&rt).expect("first people ask");
+    deliver(&mut rt, Ev::People { seq: seq1, result: Err("sem rede".into()) });
+    type_in(&mut rt, "");
+    rt.update(|s, tx| s.edit_typed(tx));
+    advance(&mut rt, 0.5);
+    type_in(&mut rt, "bia");
+    rt.update(|s, tx| s.edit_typed(tx));
+    advance(&mut rt, 0.5);
+    let (seq2, _) = people_asked(&rt).expect("asked again");
+    assert!(seq2 > seq1, "never asked again (still {seq1})");
+    assert!(rt.state.editing.as_ref().is_some_and(|e| e.people_searching()), "the old failure shown as the answer");
+}
+
+#[test]
+fn one_empty_field_is_offered_in_the_singular() {
+    let mut rt = demo_read();
+    let one = Editable { field: Meta { id: "duedate".into(), name: "Prazo".into(), input: Input::Date, required: false, default: false }, value: Value::Null, lossy: None };
+    fields_read(&mut rt, vec![one]);
+    let said: Vec<_> = rt.elements().into_iter().filter(|e| e.path.contains("fields-empty")).filter_map(|e| e.text).collect();
+    assert_eq!(said, vec!["Mostrar 1 campo vazio"]);
+}

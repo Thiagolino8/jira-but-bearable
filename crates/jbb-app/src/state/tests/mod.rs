@@ -8,6 +8,7 @@ mod context;
 mod delete;
 mod edit;
 mod fields;
+mod flag;
 mod identity;
 mod inbox;
 mod nav;
@@ -117,6 +118,24 @@ pub fn no_boards(rt: &mut Runtime<App>) {
 /// The opacity `key` is drawn at (its ancestors' included), if on screen.
 pub fn drawn(rt: &Runtime<App>, key: &str) -> Option<f32> {
     rt.elements().iter().find(|e| e.key.as_deref() == Some(key) && !e.exiting).map(|e| e.opacity)
+}
+
+/// Lets `secs` go by with the window left alone, as a parked window lives: a frame only when it
+/// asked to be woken (a timer, a looping animation), the wall clock moving with the window's.
+/// The number of frames drawn.
+pub fn left_alone(rt: &mut Runtime<App>, secs: f64) -> usize {
+    let (start, wall) = (rt.state.now, testing::clock());
+    let end = start + secs;
+    let mut frames = 0;
+    while let Some(due) = rt.wake_deadline().filter(|due| *due <= end) {
+        let at = due.max(rt.state.now);
+        testing::set_clock(wall + ((at - start) * 1000.0).round() as i64);
+        rt.frame(at - rt.state.now);
+        frames += 1;
+        assert!(frames < 10_000, "never left alone");
+    }
+    testing::set_clock(wall + (secs * 1000.0).round() as i64);
+    frames
 }
 
 /// Lets `secs` go by on the window's clock, in one frame.

@@ -31,6 +31,47 @@ pub const EDIT_INPUT: &str = edit::INPUT;
 
 const COMMAND: &str = if cfg!(target_os = "macos") { "⌘" } else { "Ctrl" };
 
+/// The first Unix second after `now` at which a time the window shows says something else
+/// ("atualizado agora" turning "há 1 min"): the header's note, the list's rows, the open card's
+/// stamp, comments, due date and development, the open pull request. `poll` wakes the window
+/// then, as nothing else would redraw it.
+pub fn labels_change_at(s: &App, now: i64) -> Option<i64> {
+    use jbb_core::time::relative_changes_at as changes;
+
+    let mut at: Vec<Option<i64>> = Vec::new();
+    if let crate::state::Note::Fresh(ms) = s.shown().note() {
+        at.push(changes(ms.div_euclid(1000), now));
+    }
+    let cards = s.cards();
+    for row in &s.rows {
+        if let crate::state::Row::Card(i) = row
+            && let Some(c) = cards.get(*i)
+        {
+            at.push(changes(s.display_card(c).updated(), now));
+        }
+    }
+    if let Some(key) = s.selected.as_deref() {
+        let d = s.details.get(key);
+        if let Some(c) = s.card(key).or(d.map(|d| &d.card)) {
+            at.extend([changes(c.created(), now), changes(c.updated(), now)]);
+            let development = s.development.get(crate::state::Development::lookup_key(c));
+            if let Some(Some(Ok(summary))) = development.map(|p| &p.jira) {
+                at.push(summary.last_commit.and_then(|t| changes(t, now)));
+            }
+            let items = development.into_iter().flat_map(|p| p.items.values()).filter_map(|r| r.answer.as_ref()?.as_ref().ok());
+            at.extend(items.flat_map(|x| &x.items).map(|item| item.updated.and_then(|t| changes(t, now))));
+        }
+        if let Some(d) = d {
+            at.extend(d.comments.iter().map(|cm| changes(cm.created(), now)));
+            at.push(d.due.as_deref().and_then(|due| detail::due_changes_at(due, now)));
+        }
+    }
+    if let Some(Some(Ok(v))) = s.pr.as_ref().map(|p| &p.view) {
+        at.extend([v.created_at, v.updated_at, v.merged_at].into_iter().map(|t| t.and_then(|t| changes(t, now))));
+    }
+    at.into_iter().flatten().min()
+}
+
 fn show_shortcuts(s: &App) -> bool {
     s.shortcuts_visible && !s.composer.focused && s.menu.is_none() && s.palette.is_none() && !s.help && s.themes_screen.is_none() && s.pr.is_none() && !s.capture_open() && !s.fields_open() && s.board_choice.is_none()
 }
@@ -198,13 +239,15 @@ fn sidebar(s: &App, l: &Look) -> El {
     let k = &l.k;
     let reveal = show_shortcuts(s);
     let shown = |id: &str| (s.current_section() == id).then_some(s.current.as_str());
+    // The open list's row waits as its pane says it does ("carregando", "atualizando").
+    let open_waiting = matches!(s.shown().note(), crate::state::Note::Loading | crate::state::Note::Refreshing);
     let entry = |index: usize, id: &str, icon: &'static rune::Icon, title: &str, count: Option<usize>| {
         let id_owned = id.to_owned();
         let mut r = SidebarRow::new(title.to_owned()).icon(icon).height(30.0).selected(shown(id).is_some()).on_select(move |s: &mut App, tx| s.open_view(&id_owned, tx));
         if let Some(n) = count.filter(|n| *n > 0) {
             r = r.detail(n.to_string());
         }
-        let loading = s.lists.get(shown(id).unwrap_or(id)).is_some_and(|x| x.loading);
+        let loading = s.lists.get(shown(id).unwrap_or(id)).is_some_and(|x| x.loading) || (shown(id).is_some() && open_waiting);
         let shortcut = reveal && index < 9;
         if loading || shortcut {
             let trailing = row().gap(6.0).center_y()

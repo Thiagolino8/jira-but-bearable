@@ -211,6 +211,8 @@ fn tools() -> Value {
         { "name": "jira_comment", "description": "Adiciona um comentário (Markdown).", "inputSchema": schema(json!({ "key": key, "body": { "type": "string" } }), &["key", "body"]) },
         { "name": "jira_assign", "description": "Atribui o card. `assignee` é \"me\", \"none\", um accountId ou parte do nome de uma pessoa. Com `account_id`, atribui a essa conta exata, sem busca por nome.",
           "inputSchema": schema(json!({ "key": key, "assignee": { "type": "string" }, "account_id": { "type": "string", "description": "accountId exato do Jira" } }), &["key"]) },
+        { "name": "jira_flag", "description": "Sinaliza o card com impedimento (`flagged` true) ou remove a sinalização (`flagged` false), como a bandeira do Jira.",
+          "inputSchema": schema(json!({ "key": key, "flagged": { "type": "boolean" } }), &["key", "flagged"]) },
         { "name": "jira_update_issue", "description": "Muda o título e/ou a descrição (Markdown; substitui a descrição inteira). Recusa trocar uma descrição que tenha conteúdo que o Markdown não representa (menções, imagens, painéis, cores…), para não apagá-lo.",
           "inputSchema": schema(json!({ "key": key, "summary": { "type": "string" }, "description": { "type": "string" } }), &["key"]) },
         { "name": "jira_create_issue", "description": "Cria um card. `type` é o nome do tipo de item no projeto (por exemplo História, Tarefa, Bug, Subtarefa).",
@@ -363,12 +365,16 @@ impl Ctx {
     }
 
     /// The site's custom field ids: from the cache, else Jira. A pause Jira asked for fails it
-    /// (nothing else may go out); any other failure reads as none.
+    /// (nothing else may go out); any other failure reads as none. Once known, the client asks
+    /// for the impediment field with every card.
     fn field_ids(&mut self) -> Result<FieldIds, String> {
         if let Some(ids) = &self.fields {
             return Ok(ids.clone());
         }
         if let Some(ids) = self.store.as_ref().and_then(|s| s.get::<FieldIds>("fields.v2")) {
+            if let Some(c) = &self.client {
+                c.set_flag_field(ids.flagged.clone()); // the cards read from now on come flagged or not
+            }
             self.fields = Some(ids.clone());
             return Ok(ids);
         }
@@ -414,6 +420,11 @@ fn call(cx: &mut Ctx, name: &str, args: &Value) -> ToolResult {
         _ => {}
     }
     cx.reload();
+    jira_tool(cx, name, args)
+}
+
+/// The tools that go to Jira or its cache, under the credentials `cx` holds now.
+fn jira_tool(cx: &mut Ctx, name: &str, args: &Value) -> ToolResult {
     match name {
         "jira_whoami" => {
             // Asked of Jira on every call: a revoked token or another account is reported here.
@@ -430,12 +441,14 @@ fn call(cx: &mut Ctx, name: &str, args: &Value) -> ToolResult {
             } else {
                 view.jql.to_owned()
             };
+            cx.field_ids()?;
             let cards = cx.client()?.search(&jql, limit(args)).map_err(|e| e.to_string())?;
             cx.remember(&cards); // the app's lists stay the app's: only the cards are shared
             Ok(list_text(&format!("{} — {}", view.title, view.hint), &cards))
         }
         "jira_search" => {
             let n = limit(args);
+            cx.field_ids()?; // the cards come flagged or not
             if let Ok(jql) = arg(args, "jql") {
                 let cards = cx.client()?.search(jql, n).map_err(|e| e.to_string())?;
                 cx.remember(&cards);
@@ -523,6 +536,14 @@ fn call(cx: &mut Ctx, name: &str, args: &Value) -> ToolResult {
             cx.client()?.assign(&key, account.as_deref()).map_err(|e| e.to_string())?;
             let _ = cx.detail(&key, true);
             Ok(format!("{key} atribuído a {label}."))
+        }
+        "jira_flag" => {
+            let key = key_arg(args, "key")?;
+            let on = args["flagged"].as_bool().ok_or_else(|| "Informe `flagged` (true ou false).".to_owned())?;
+            let field = cx.field_ids()?.flagged.ok_or_else(|| jira::NO_FLAG_FIELD.to_owned())?;
+            cx.client()?.set_flag(&key, &field, on).map_err(|e| e.to_string())?;
+            let _ = cx.detail(&key, true);
+            Ok(if on { format!("{key} sinalizado com impedimento.") } else { format!("Impedimento removido de {key}.") })
         }
         "jira_update_issue" => {
             let key = key_arg(args, "key")?;

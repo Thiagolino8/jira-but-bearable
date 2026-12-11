@@ -581,3 +581,257 @@ fn a_card_jira_left_or_could_not_give_me_settles_at_once() {
         assert_eq!(rt.state.pending_change(TOP), None);
     }
 }
+
+#[test]
+fn the_inbox_read_again_in_the_background_shows_its_loader_from_the_frame_it_starts() {
+    use crate::state::INBOX;
+
+    let mut rt = demo();
+    assert_ne!(rt.state.current, INBOX);
+    let req = rt.state.inbox.req();
+    deliver(&mut rt, Ev::Inbox { req, data: Ok(Box::default()), cached: false });
+    advance(&mut rt, 1.0);
+    assert!(!rt.state.lists[INBOX].loading);
+    assert_eq!(drawn(&rt, &format!("nav-loading-{INBOX}")), None);
+    // Five minutes on, `poll`'s timer reads it again, with nothing else changing on screen.
+    testing::set_clock(testing::NOW + 5 * 60_000 + 1);
+    advance(&mut rt, TICK);
+    assert!(rt.state.lists[INBOX].loading, "read again");
+    assert_eq!(drawn(&rt, &format!("nav-loading-{INBOX}")), Some(1.0), "its loader beside its row");
+}
+
+#[test]
+fn the_cards_fields_say_they_are_read_from_the_frame_a_timer_asks_for_them() {
+    let issue = "10001";
+    let mut rt = demo();
+    let mut read = detail(&rt, TOP);
+    read.card.id = issue.into();
+    deliver(&mut rt, from_jira(read));
+    reselect(&mut rt, TOP);
+    rt.frame(TICK);
+    let mut read = detail(&rt, TOP);
+    read.card.id = issue.into();
+    deliver(&mut rt, from_jira(read));
+    assert!(!rt.state.rereading(TOP));
+    assert!(rt.state.editables_of(TOP).is_none(), "not while it's passed over");
+    // The card rests open: `poll`'s timer asks for its fields, nothing else changing on screen.
+    advance(&mut rt, 1.0);
+    assert!(rt.state.editables_of(TOP).is_some_and(|e| e.reading() && e.list.is_none()));
+    assert!(drawn(&rt, "fields-reading").is_some(), "\"Lendo os campos…\" while they're read");
+}
+
+#[test]
+fn a_list_not_read_yet_doesn_t_count_zero_cards() {
+    let mut rt = demo();
+    // Todos, never read: its skeleton while its first reading is on its way.
+    let (x, y) = rt.find("work-scope/segment1").expect("work scope control");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(TICK);
+    assert!(rt.state.shown().skeleton() && !rt.state.shown().count_known());
+    let els = rt.elements();
+    let header = els.iter().find(|e| e.key.as_deref() == Some("list-header")).map(|e| format!("{}/", e.path)).expect("the header");
+    let said: Vec<String> = els.iter().filter(|e| e.path.starts_with(&header) && !e.exiting).filter_map(|e| e.text.clone()).collect();
+    assert!(!said.iter().any(|t| t == "0"), "how many isn't known yet, not zero: {said:?}");
+}
+
+#[test]
+fn a_card_selected_again_says_it_is_read_again_from_the_first_frame() {
+    let mut rt = demo();
+    let read = detail(&rt, TOP);
+    deliver(&mut rt, from_jira(read));
+    typed(&mut rt, "j");
+    advance(&mut rt, 1.0);
+    // Back on it: its kept reading, already faded, and the note by its key, whole.
+    typed(&mut rt, "k");
+    assert_eq!(rt.state.selected.as_deref(), Some(TOP));
+    assert!(rt.state.rereading(TOP));
+    assert_eq!(drawn(&rt, "detail-rereading"), Some(1.0), "the note, whole");
+    let description = drawn(&rt, &format!("md-desc-{TOP}")).expect("the kept description");
+    assert!((description - crate::ui::pending::STALE).abs() < 0.01, "the kept description at {description}");
+}
+
+#[test]
+fn a_card_not_read_yet_shows_its_shape_from_the_first_frame() {
+    let mut rt = demo();
+    let next = rt.state.visible_keys()[1].clone();
+    assert!(!rt.state.details.contains_key(&next));
+    typed(&mut rt, "j");
+    assert_eq!(rt.state.selected.as_deref(), Some(next.as_str()));
+    assert_eq!(drawn(&rt, "reading-skeleton"), Some(1.0), "the shape of what's coming, whole");
+}
+
+#[test]
+fn development_items_read_again_stay_faded_till_the_new_ones_come() {
+    use jbb_core::jira::{DevelopmentItem, DevelopmentItems, DevelopmentKind, DevelopmentSummary};
+
+    let mut rt = runtime_with_size(crate::shell::scene_demo, (1320.0, 1440.0));
+    let issue = "10042".to_owned();
+    let mut d = detail(&rt, TOP);
+    d.card.id.clone_from(&issue);
+    deliver(&mut rt, from_jira(d));
+    let providers: std::collections::HashMap<_, _> = [(DevelopmentKind::Commit, vec!["github".to_owned()])].into();
+    let summary = DevelopmentSummary { commits: 1, providers, ..Default::default() };
+    deliver(&mut rt, Ev::DevelopmentSummary { issue: issue.clone(), summary: Ok(summary.clone()) });
+    deliver(&mut rt, Ev::Development { issue: issue.clone(), found: Ok(None) });
+    // The first lookup taken off the idle engine's queue, as if it had run.
+    rt.state.engine.send(crate::engine::Cmd::KeepDevelopment { issue: None });
+    let _ = rt.state.engine.drain();
+    rt.update(|s, _| s.toggle_development_items(&issue, DevelopmentKind::Commit));
+    let req = rt.state.development[&issue].items[&DevelopmentKind::Commit].req;
+    let items = || Ok(DevelopmentItems { items: vec![DevelopmentItem { title: "Corrige o QR code".into(), ..Default::default() }], partial: false });
+    deliver(&mut rt, Ev::DevelopmentItems { issue: issue.clone(), kind: DevelopmentKind::Commit, req, result: items() });
+    advance(&mut rt, 1.0);
+    let at = |rt: &Runtime<App>, o: f32| drawn(rt, "development-Commit-0").is_some_and(|d| (d - o).abs() < 0.01);
+    assert!(at(&rt, 1.0), "the commit listed");
+    // Five minutes on, the summary read again and answered: its items asked for again.
+    advance(&mut rt, 300.0);
+    deliver(&mut rt, Ev::DevelopmentSummary { issue: issue.clone(), summary: Ok(summary) });
+    advance(&mut rt, 1.0);
+    let again = rt.state.development[&issue].items[&DevelopmentKind::Commit].req;
+    assert!(again > req, "asked again");
+    // The last list stays, faded; no loader in its place.
+    assert_eq!(drawn(&rt, "development-loading"), None);
+    assert!(at(&rt, crate::ui::pending::STALE), "the last list at {:?}", drawn(&rt, "development-Commit-0"));
+    deliver(&mut rt, Ev::DevelopmentItems { issue: issue.clone(), kind: DevelopmentKind::Commit, req: again, result: items() });
+    advance(&mut rt, 1.0);
+    assert!(at(&rt, 1.0));
+}
+
+/// The text of the element keyed `key`, or of its first descendant with text.
+fn text_of(rt: &Runtime<App>, key: &str) -> Option<String> {
+    let els = rt.elements();
+    let e = els.iter().find(|e| e.key.as_deref() == Some(key) && !e.exiting)?;
+    if let Some(t) = &e.text {
+        return Some(t.clone());
+    }
+    let inside = format!("{}/", e.path);
+    els.iter().filter(|d| d.path.starts_with(&inside) && !d.exiting).find_map(|d| d.text.clone())
+}
+
+#[test]
+fn the_times_on_the_list_move_on_with_the_clock_in_a_window_left_alone() {
+    let mut rt = demo();
+    let req = rt.state.inbox.req();
+    deliver(&mut rt, Ev::Inbox { req, data: Ok(Box::default()), cached: false });
+    // Read now, one of its cards changed 43 s ago: "agora", both.
+    let key = rt.state.visible_keys()[3].clone();
+    let cards = mine_with(&rt, &key, |c| c.updated_ms = testing::clock() - 43_000);
+    let req = rt.state.lists["mine"].req;
+    list_answer(&mut rt, "mine", req, cards);
+    advance(&mut rt, 1.0);
+    let age = |rt: &Runtime<App>| text_of(rt, &format!("row-{key}")).and_then(|_| {
+        let els = rt.elements();
+        let row = els.iter().find(|e| e.key.as_deref() == Some(&format!("row-{key}")) && !e.exiting)?.path.clone() + "/";
+        els.iter().filter(|e| e.path.starts_with(&row) && !e.exiting).filter_map(|e| e.text.clone()).find(|t| t == "agora" || t.ends_with(" min"))
+    });
+    assert_eq!(text_of(&rt, "list-status").as_deref(), Some("atualizado agora"));
+    assert_eq!(age(&rt).as_deref(), Some("agora"));
+    // A minute on, nothing else happening: the window wakes for them, and only for them.
+    let frames = left_alone(&mut rt, 60.0);
+    assert!(frames < 10, "a window left alone, not drawing all along: {frames} frames");
+    assert_eq!(text_of(&rt, "list-status").as_deref(), Some("atualizado há 1 min"));
+    assert_eq!(age(&rt).as_deref(), Some("1 min"));
+    // And again for the next change.
+    left_alone(&mut rt, 65.0);
+    assert_eq!(text_of(&rt, "list-status").as_deref(), Some("atualizado há 2 min"));
+    assert_eq!(age(&rt).as_deref(), Some("2 min"));
+}
+
+#[test]
+fn the_open_cards_times_move_on_with_the_clock_in_a_window_left_alone() {
+    let mut rt = demo();
+    let req = rt.state.inbox.req();
+    deliver(&mut rt, Ev::Inbox { req, data: Ok(Box::default()), cached: false });
+    let req = rt.state.lists["mine"].req;
+    let cards = rt.state.lists["mine"].cards.clone();
+    list_answer(&mut rt, "mine", req, cards);
+    // An hour on, Jira reads it changed 44 s ago, with a comment made then.
+    testing::set_clock(testing::clock() + 3_600_000);
+    let now = testing::clock();
+    let mut d = detail(&rt, TOP);
+    d.card.updated_ms = now - 44_000;
+    let mut comment = d.comments[0].clone();
+    comment.created_ms = now - 44_000;
+    d.comments = vec![comment.clone()];
+    deliver(&mut rt, from_jira(d));
+    advance(&mut rt, 1.0);
+    let said = |rt: &Runtime<App>, what: &str| rt.elements().iter().filter_map(|e| e.text.clone()).find(|t| t.contains(what));
+    let when = |rt: &Runtime<App>| rt.elements().iter().filter(|e| e.path.contains(&format!("comment-{}", comment.id))).filter_map(|e| e.text.clone()).find(|t| t == "agora" || t.ends_with(" min"));
+    assert!(said(&rt, "· atualizado").is_some_and(|t| t.ends_with("atualizado agora")), "{:?}", said(&rt, "· atualizado"));
+    assert_eq!(when(&rt).as_deref(), Some("agora"));
+    let frames = left_alone(&mut rt, 30.0);
+    assert!(frames < 10, "a window left alone, not drawing all along: {frames} frames");
+    assert!(said(&rt, "· atualizado").is_some_and(|t| t.ends_with("atualizado há 1 min")), "{:?}", said(&rt, "· atualizado"));
+    assert_eq!(when(&rt).as_deref(), Some("1 min"));
+}
+
+#[test]
+fn a_time_shown_woken_for_a_little_early_is_woken_for_again() {
+    let mut rt = demo();
+    let req = rt.state.inbox.req();
+    deliver(&mut rt, Ev::Inbox { req, data: Ok(Box::default()), cached: false });
+    let req = rt.state.lists["mine"].req;
+    let cards = rt.state.lists["mine"].cards.clone();
+    list_answer(&mut rt, "mine", req, cards);
+    advance(&mut rt, 1.0);
+    assert_eq!(text_of(&rt, "list-status").as_deref(), Some("atualizado agora"));
+    // Left alone till the wake for the next time shown: its frame comes a millisecond before
+    // the wall clock's second turns.
+    let due = rt.state.labels_due.expect("a time shown");
+    let woken = rt.state.now + (due * 1000 - testing::clock()) as f64 / 1000.0;
+    let before = woken - rt.state.now - 0.01;
+    left_alone(&mut rt, before);
+    testing::set_clock(due * 1000 - 1);
+    rt.frame(woken - rt.state.now);
+    assert_eq!(rt.state.labels_due, Some(due));
+    let now = rt.state.now;
+    assert!(rt.wake_deadline().is_some_and(|at| at <= now + 0.1), "woken for again: {:?} at {now}", rt.wake_deadline());
+    testing::set_clock(due * 1000);
+    left_alone(&mut rt, 0.1);
+    assert_ne!(text_of(&rt, "list-status").as_deref(), Some("atualizado agora"));
+}
+
+#[test]
+fn development_and_prs_read_again_after_failing_say_they_are_read() {
+    let mut rt = runtime_with_size(crate::shell::scene_demo, (1320.0, 1440.0));
+    let issue = "10042".to_owned();
+    let mut d = detail(&rt, TOP);
+    d.card.id.clone_from(&issue);
+    deliver(&mut rt, from_jira(d));
+    deliver(&mut rt, Ev::DevelopmentSummary { issue: issue.clone(), summary: Err("erro jira".into()) });
+    deliver(&mut rt, Ev::Development { issue: issue.clone(), found: Err("sem gh".into()) });
+    rt.state.engine.send(crate::engine::Cmd::KeepDevelopment { issue: None });
+    let _ = rt.state.engine.drain();
+    advance(&mut rt, 1.0);
+    advance(&mut rt, 300.0);
+    assert!(rt.state.development[&issue].jira_reading);
+    assert!(rt.state.development_reading(&issue));
+    advance(&mut rt, 1.0);
+    let dev = drawn(&rt, "detail-development");
+    let prs = drawn(&rt, "detail-prs");
+    assert!(drawn(&rt, "development-skeleton").is_some() || dev.is_some_and(|o| o < 0.9), "development at {dev:?}");
+    assert!(prs.is_some_and(|o| o < 0.9), "prs at {prs:?}");
+}
+
+#[test]
+fn the_card_s_sections_stay_put_when_one_shows_up_above_them() {
+    use jbb_core::jira::DevelopmentSummary;
+    let mut rt = runtime_with_size(crate::shell::scene_demo, (1320.0, 1440.0));
+    let issue = "10042".to_owned();
+    let mut d = detail(&rt, TOP);
+    d.card.id.clone_from(&issue);
+    deliver(&mut rt, from_jira(d));
+    deliver(&mut rt, Ev::DevelopmentSummary { issue: issue.clone(), summary: Ok(DevelopmentSummary { commits: 8, ..Default::default() }) });
+    deliver(&mut rt, Ev::Development { issue, found: Ok(Some(jbb_core::github::Found::default())) });
+    // The fields, read on a timer, come in above Desenvolvimento and the pull requests: these
+    // keep fading in as they were, never drawn again from nothing.
+    let mut last = (0.0, 0.0);
+    for _ in 0..20 {
+        rt.frame(0.05);
+        let now = (drawn(&rt, "detail-development").unwrap_or(0.0), drawn(&rt, "detail-prs").unwrap_or(0.0));
+        assert!(now.0 >= last.0 && now.1 >= last.1, "faded in again: {last:?} then {now:?}");
+        last = now;
+    }
+    assert!(drawn(&rt, "fields-reading").is_some(), "the fields came in above");
+}

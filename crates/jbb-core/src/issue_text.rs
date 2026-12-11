@@ -2,7 +2,8 @@ use crate::{Card, Detail, time};
 
 pub fn card_line(c: &Card, now: i64) -> String {
     let who = c.assignee.as_ref().map_or_else(|| "sem responsável".to_owned(), |u| u.name.clone());
-    format!("- {} [{}] {} · {} · {} · atualizado {}", c.key, c.status.name, c.summary, c.kind.name, who, time::relative(c.updated(), now))
+    let flag = if c.is_flagged() { " · com impedimento" } else { "" };
+    format!("- {} [{}] {} · {} · {}{flag} · atualizado {}", c.key, c.status.name, c.summary, c.kind.name, who, time::relative(c.updated(), now))
 }
 
 pub fn render(d: &Detail, url: String, comments: bool, now: i64) -> String {
@@ -15,6 +16,9 @@ pub fn render(d: &Detail, url: String, comments: bool, now: i64) -> String {
     field("Relator", c.reporter.as_ref().map_or("—".into(), |u| u.name.clone()));
     if let Some(p) = &c.priority {
         field("Prioridade", p.clone());
+    }
+    if c.is_flagged() {
+        field("Impedimento", "sinalizado no Jira".into());
     }
     field("Projeto", format!("{} ({})", c.project_name, c.project_key));
     if let Some(p) = &c.parent {
@@ -78,4 +82,17 @@ pub fn render(d: &Detail, url: String, comments: bool, now: i64) -> String {
         }
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::card;
+
+    #[test]
+    fn a_flagged_card_says_so() {
+        let flagged = Card { flagged: Some(true), ..card("A-1") };
+        assert!(card_line(&flagged, 0).contains("· com impedimento ·"));
+        assert!(!card_line(&card("A-2"), 0).contains("impedimento"));
+    }
 }

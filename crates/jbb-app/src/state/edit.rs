@@ -188,6 +188,13 @@ impl Editing {
         matches!(self.field.input, Input::User | Input::Users)
     }
 
+    /// Jira is asked (or about to be) for the people what's typed names: till it answers, those
+    /// found for another name aren't the answer, and "Nada encontrado." isn't either.
+    pub fn people_searching(&self) -> bool {
+        let typed = self.text.text.trim();
+        self.searches() && (!typed.is_empty() || self.field.id == ASSIGNEE) && self.people_for.as_deref() != Some(typed)
+    }
+
     /// Its picker turns each choice on or off, and saves them all at once.
     pub fn many(&self) -> bool {
         matches!(self.field.input, Input::Multi(_) | Input::Users)
@@ -301,6 +308,13 @@ impl App {
         self.editing.as_ref().filter(|e| !e.sent && e.field.id == id && self.edits(e, key))
     }
 
+    /// An editor not sent yet on screen: the selected card's, in its page (on the board, the
+    /// panel open). One left open on another card waits there, as typed, for that card.
+    pub fn editor_shown(&self) -> bool {
+        let Some(e) = self.editing.as_ref().filter(|e| !e.sent) else { return false };
+        self.selected.as_deref().is_some_and(|key| self.edits(e, key)) && (!self.on_board() || self.board_detail)
+    }
+
     /// Whether `e` edits the card shown as `key`: the same issue, whatever its key now (by key
     /// while either id is unknown).
     fn edits(&self, e: &Editing, key: &str) -> bool {
@@ -321,7 +335,7 @@ impl App {
         let sets = |f: &Field| match f {
             Field::Other { id: other, .. } => other == id,
             Field::Assignee(_) => id == ASSIGNEE,
-            Field::Status(_) => false,
+            Field::Status(_) | Field::Flag(_) => false,
         };
         Some((text, p.sync(&sets, &checking)))
     }
@@ -406,7 +420,8 @@ impl App {
         };
         self.menu = None;
         self.editing = Some(editing);
-        self.edit_typed(tx);
+        // Nothing typed to rest on yet: whom a person field offers is asked for at once.
+        tx.wake_at(tx.clock());
     }
 
     /// Closes the editor open, dropping what it holds.
@@ -854,8 +869,14 @@ impl App {
         let Some(e) = self.editing.as_mut().filter(|e| !e.sent && e.searches()) else { return };
         let query = e.text.text.trim().to_owned();
         let assignable = e.field.id == ASSIGNEE;
-        // Anyone, by name: only once there's one (an assignee's list starts with everyone).
-        if e.people_query.as_deref() == Some(query.as_str()) || (query.is_empty() && !assignable) {
+        // Anyone, by name: only once there's one (an assignee's list starts with everyone). The
+        // name cleared, the next one typed is looked for even if the same (a failure tried again).
+        if query.is_empty() && !assignable {
+            e.people_query = None;
+            e.people_for = None;
+            return;
+        }
+        if e.people_query.as_deref() == Some(query.as_str()) {
             return;
         }
         if now < e.people_due {

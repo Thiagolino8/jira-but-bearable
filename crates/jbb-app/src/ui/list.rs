@@ -41,7 +41,7 @@ pub fn pane(s: &App, l: &Rc<Look>, layer: &mut Vec<El>) -> El {
     // Every waiting sign below reads this one value: nothing to show yet (the skeleton stands
     // in), or cards shown while they're read again (faded, under a sweep).
     let shown = s.shown();
-    let status = status_note(&shown, l, "list-status");
+    let status = status_note(&shown, l, "list-status", s.wall_secs());
     let shortcuts = super::show_shortcuts(s).then(|| {
         let mut shortcuts: Vec<(&[&str], &str)> = vec![
             (&["J / ↓"], "Próximo card"),
@@ -73,7 +73,8 @@ pub fn pane(s: &App, l: &Rc<Look>, layer: &mut Vec<El>) -> El {
                 .gap(8.0)
                 .center_y()
                 .child(text(view.map_or(String::new(), |v| v.title.clone())).font(k.ty.body_medium).color(k.c.text_strong).truncate().shrink())
-                .child(text(count).font(l.mono(11.0)).color(k.c.text_faint))
+                // Not read yet: how many isn't known, not zero (as on the board).
+                .child(if shown.count_known() { text(count).font(l.mono(11.0)).color(k.c.text_faint) } else { pending::bone(l, 9.0, 0).w(18.0) }.key("list-count"))
                 .child(el().grow(1.0))
                 .child(status)
                 .child(filter_menu(s, l, layer))
@@ -102,7 +103,7 @@ pub fn pane(s: &App, l: &Rc<Look>, layer: &mut Vec<El>) -> El {
                 col()
                     .key("list-rows")
                     .w_full()
-                    .opacity(if shown.refreshing() { pending::STALE } else { 1.0 })
+                    .opacity(if shown.faded() { pending::STALE } else { 1.0 })
                     .transition(Transition::opacity())
                     .pb(24.0)
                     .growth(GrowthSpec::default())
@@ -199,7 +200,7 @@ fn bulk_bar(s: &App, l: &Look, layer: &mut Vec<El>) -> Option<El> {
 
     let status_open = s.menu == Some(Open::BulkStatus);
     let trigger = button("Status", "S", Some(status_open)).on_press(|s: &mut App| s.open_bulk_menu(Open::BulkStatus)).build(k).key("bulk-status");
-    let mut status = Menu::new("bulk-status-menu").trigger(trigger).open(status_open).on_close(|s: &mut App| s.menu = None).label(format!("Mover {n} cards para")).min_width(320.0);
+    let mut status = Menu::new("bulk-status-menu").trigger(trigger).open(status_open).on_close(|s: &mut App| s.menu = None).label(format!("Mover {} para", cards(n))).min_width(320.0);
     if status_open {
         let t = s.bulk_targets();
         // Nothing chosen before every card's answer is in: the counts would still change.
@@ -227,7 +228,7 @@ fn bulk_bar(s: &App, l: &Look, layer: &mut Vec<El>) -> Option<El> {
 
     let assignee_open = s.menu == Some(Open::BulkAssignee);
     let trigger = button("Responsável", "A", Some(assignee_open)).on_press(|s: &mut App| s.open_bulk_menu(Open::BulkAssignee)).build(k).key("bulk-assignee");
-    let mut assignee = Menu::new("bulk-assignee-menu").trigger(trigger).open(assignee_open).on_close(|s: &mut App| s.menu = None).label(format!("Responsável de {n} cards"));
+    let mut assignee = Menu::new("bulk-assignee-menu").trigger(trigger).open(assignee_open).on_close(|s: &mut App| s.menu = None).label(format!("Responsável de {}", cards(n)));
     if s.me.is_some() {
         assignee = assignee.item(MenuItem::new("Pegar para mim").key("bulk-take").shortcut("I").on_select(|s: &mut App| s.bulk_take()));
     }
@@ -236,6 +237,7 @@ fn bulk_bar(s: &App, l: &Look, layer: &mut Vec<El>) -> Option<El> {
 
     let icon_button = |glyph, help: &str| IconButton::new(glyph).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Small).help(help);
     let copy = icon_button(&theme::COPY, "Copiar chaves (Y) · links (Shift Y)").on_press_tx(|s: &mut App, tx: &mut Tx| s.bulk_copy(false, tx)).build(k).key("bulk-copy");
+    let flag = icon_button(&theme::FLAG, if s.bulk_all_flagged() { "Remover impedimento (!)" } else { "Adicionar impedimento (!)" }).on_press(|s: &mut App| s.bulk_toggle_flag()).build(k).key("bulk-flag");
     let web = icon_button(&theme::EXTERNAL, "Abrir todos no Jira (O)").on_press_tx(|s: &mut App, tx: &mut Tx| s.bulk_open(tx)).build(k).key("bulk-open");
     let clear = icon_button(&theme::CLOSE, "Desmarcar todos (Esc)").on_press(|s: &mut App| {
         s.clear_marks();
@@ -249,11 +251,12 @@ fn bulk_bar(s: &App, l: &Look, layer: &mut Vec<El>) -> Option<El> {
             .gap(6.0)
             .center_y()
             .role("toolbar")
-            .label(format!("Ações para {} marcados", cards(n)))
+            .label(format!("Ações para {} {}", cards(n), if n == 1 { "marcado" } else { "marcados" }))
             .child(text(format!("{n} {}", if n == 1 { "marcado" } else { "marcados" })).key("bulk-count").font(k.ty.small_medium).color(l.accent))
             .child(status)
             .child(assignee)
             .child(el().grow(1.0))
+            .child(flag)
             .child(copy)
             .child(web)
             .child(clear),
@@ -352,7 +355,9 @@ fn build_row(s: &App, i: usize, l: &Look) -> El {
             let sync = s.card_sync(&card.key);
             let displayed = s.display_card(card);
             let card = displayed.as_ref();
-            memo(&card.key, (card, selected, marked, l.stamp, me, &why, tall, sync), || card_row(card, selected, marked, me, &why, tall, sync, l))
+            // Outside the memo: it changes with the clock, the card unchanged (see `ui::labels_change_at`).
+            let age = time::relative(card.updated(), s.wall_secs());
+            memo(&card.key, (card, selected, marked, l.stamp, me, &why, tall, sync, &age), || card_row(card, selected, marked, me, &why, tall, sync, &age, l))
         }
         None => el(),
     }
@@ -405,9 +410,9 @@ fn reasons(s: &App, c: &Card) -> (Vec<String>, bool) {
     (why, band == Some(Band::Now))
 }
 
-/// "agora", "há 5 min", "ontem", "em 12 mar": `time::relative` read as a past moment.
-pub fn ago(at: i64) -> String {
-    let r = time::relative(at, time::now());
+/// "agora", "há 5 min", "ontem", "em 12 mar": `time::relative` read as a past moment, at `now`.
+pub fn ago(at: i64, now: i64) -> String {
+    let r = time::relative(at, now);
     if r == "agora" || r == "ontem" {
         r
     } else if r.ends_with(" min") || r.ends_with(" h") || r.ends_with(" d") {
@@ -425,9 +430,10 @@ fn reason_chip(l: &Look, t: &str) -> El {
 /// `me`: the signed-in account, whose avatar would only repeat on every row of "Meu trabalho".
 /// `why`: the inbox's reasons; `tall`: on a line of their own (else the first stands in for the
 /// parent). `sync`: changes of ours still settling, each shown on the field it changes.
-/// `marked`: in the cards a bulk action takes (see `state::bulk`).
+/// `marked`: in the cards a bulk action takes (see `state::bulk`). `age`: how long since it
+/// changed ("5 min").
 #[allow(clippy::too_many_arguments)]
-pub fn card_row(c: &Card, selected: bool, marked: bool, me: Option<&str>, why: &[String], tall: bool, sync: CardSync, l: &Look) -> El {
+pub fn card_row(c: &Card, selected: bool, marked: bool, me: Option<&str>, why: &[String], tall: bool, sync: CardSync, age: &str, l: &Look) -> El {
     let k = &l.k;
     let key = c.key.clone();
     let target = Target::Card { key: c.key.clone(), id: c.id.clone() };
@@ -459,8 +465,8 @@ pub fn card_row(c: &Card, selected: bool, marked: bool, me: Option<&str>, why: &
     let trailing = col()
         .gap(5.0)
         .items_end()
-        .child(text(time::relative(c.updated(), time::now())).font(k.ty.small).color(k.c.text_faint))
-        .child(row().gap(6.0).center_y().children(c.priority.as_deref().and_then(|p| theme::priority_mark(l, p))).children(assigning).children(who));
+        .child(text(age.to_owned()).font(k.ty.small).color(k.c.text_faint))
+        .child(row().gap(6.0).center_y().children(c.is_flagged().then(|| theme::flag_mark(l, 12.0).key("card-flag"))).children(c.priority.as_deref().and_then(|p| theme::priority_mark(l, p))).children(assigning).children(who));
     let h = if tall { NOW_H } else { CARD_H };
     let bar = el().absolute(0.0, 10.0).w(2.5).h(h - 20.0).radius(1.25).fill(if selected { l.accent } else { l.accent.alpha(0.0) });
     let fill = match (selected, marked) {
@@ -483,6 +489,9 @@ pub fn card_row(c: &Card, selected: bool, marked: bool, me: Option<&str>, why: &
         .checked(selected)
         .label({
             let mut said = format!("{} {}", c.key, c.summary);
+            if c.is_flagged() {
+                said.push_str(", com impedimento");
+            }
             if marked {
                 said.push_str(", marcado");
             }
@@ -509,14 +518,14 @@ pub fn card_row(c: &Card, selected: bool, marked: bool, me: Option<&str>, why: &
         .child(trailing)
 }
 
-/// The header's word on the reading of what's shown (see [`Shown::note`]), keyed `key`.
-pub fn status_note(shown: &Shown, l: &Look, key: &str) -> El {
+/// The header's word on the reading of what's shown (see [`Shown::note`]), keyed `key`, at `now`.
+pub fn status_note(shown: &Shown, l: &Look, key: &str, now: i64) -> El {
     let k = &l.k;
     match shown.note() {
         Note::Loading => pending::note(l, key, "carregando"),
         Note::Refreshing => pending::note(l, key, "atualizando"),
         Note::Failed => text("Falhou ao atualizar").font(k.ty.small).color(k.c.danger.fg).key(key.to_owned()),
-        Note::Fresh(ms) => text(format!("atualizado {}", ago(ms.div_euclid(1000)))).font(k.ty.small).color(k.c.text_faint).key(key.to_owned()),
+        Note::Fresh(ms) => text(format!("atualizado {}", ago(ms.div_euclid(1000), now))).font(k.ty.small).color(k.c.text_faint).key(key.to_owned()),
         // As tall as the words it stands for: the header doesn't jump when they come.
         Note::Nothing => text("").font(k.ty.small).key(key.to_owned()),
     }
@@ -526,7 +535,8 @@ fn empty(s: &App, l: &Look) -> El {
     let k = &l.k;
     let list = s.list();
     let (title, body) = match list {
-        Some(x) if x.error.is_some() => ("Não deu para carregar", x.error.clone().unwrap_or_default()),
+        // Cards kept from before the failure, all filtered out: the filters are what hides them.
+        Some(x) if x.error.is_some() && s.cards().is_empty() => ("Não deu para carregar", x.error.clone().unwrap_or_default()),
         Some(x) if x.loading && x.fetched_ms == 0 => ("Carregando…", String::new()),
         None => ("Carregando…", String::new()),
         _ if s.filter().is_some() && !s.cards().is_empty() => ("Nenhum card com estes filtros", "Mude os filtros (F) ou limpe-os para ver a lista toda.".to_owned()),
