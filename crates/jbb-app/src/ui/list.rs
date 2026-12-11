@@ -237,6 +237,7 @@ fn bulk_bar(s: &App, l: &Look, layer: &mut Vec<El>) -> Option<El> {
 
     let icon_button = |glyph, help: &str| IconButton::new(glyph).variant(IconButtonVariant::GhostMuted).control_size(ControlSize::Small).help(help);
     let copy = icon_button(&theme::COPY, "Copiar chaves (Y) · links (Shift Y)").on_press_tx(|s: &mut App, tx: &mut Tx| s.bulk_copy(false, tx)).build(k).key("bulk-copy");
+    let flag = icon_button(&theme::FLAG, if s.bulk_all_flagged() { "Remover impedimento (!)" } else { "Adicionar impedimento (!)" }).on_press(|s: &mut App| s.bulk_toggle_flag()).build(k).key("bulk-flag");
     let web = icon_button(&theme::EXTERNAL, "Abrir todos no Jira (O)").on_press_tx(|s: &mut App, tx: &mut Tx| s.bulk_open(tx)).build(k).key("bulk-open");
     let clear = icon_button(&theme::CLOSE, "Desmarcar todos (Esc)").on_press(|s: &mut App| {
         s.clear_marks();
@@ -255,6 +256,7 @@ fn bulk_bar(s: &App, l: &Look, layer: &mut Vec<El>) -> Option<El> {
             .child(status)
             .child(assignee)
             .child(el().grow(1.0))
+            .child(flag)
             .child(copy)
             .child(web)
             .child(clear),

@@ -186,6 +186,10 @@ fn names(v: &Value) -> Vec<String> {
     v.as_array().map(|a| a.iter().filter_map(|x| x["name"].as_str().map(str::to_owned)).collect()).unwrap_or_default()
 }
 
+/// Why a card can't be flagged: the site's impediment field isn't known (none, more than one, or
+/// the fields couldn't be read; see [`FieldIds::flagged`]).
+pub const NO_FLAG_FIELD: &str = "Não achei o campo de impedimento (Flagged) neste Jira.";
+
 /// Whether the impediment field `flag` (see [`FieldIds::flagged`]) of an issue's `fields` holds
 /// Jira's own option (a site may add others to the field); `None` when it wasn't asked for.
 fn is_flagged(f: &Value, flag: Option<&str>) -> Option<bool> {
@@ -1303,6 +1307,28 @@ impl Client {
     }
 
     /// `None` unassigns.
+    /// Flags card `key` (its key or id) as an impediment, or takes the flag off: Jira's own option
+    /// of the impediment field `field` (see [`FieldIds::flagged`]), added or removed, the field's
+    /// other options as they are. The field is often off the edit screen, where Jira refuses the
+    /// edit for it: then by the board's own flag, as Jira's boards do.
+    pub fn set_flag(&self, key: &str, field: &str, on: bool) -> Result<()> {
+        let issue = issue_or_id(key)?;
+        let op = if on { "add" } else { "remove" };
+        let edit = json!({ "update": { field: [{ op: { "value": "Impediment" } }] } });
+        match self.send("PUT", &format!("/rest/api/3/issue/{issue}"), &edit) {
+            Err(Error::Fields { fields, .. }) if fields.iter().any(|f| f == field) => {
+                let key = if crate::model::is_issue_id(issue) {
+                    let v = self.get(&format!("/rest/api/3/issue/{issue}"), &[("fields", "summary")])?;
+                    v["key"].as_str().ok_or_else(|| Error::Parse(format!("{issue} sem chave")))?.to_owned()
+                } else {
+                    issue.to_owned()
+                };
+                self.send("POST", "/rest/greenhopper/1.0/xboard/issue/flag/flag.json", &json!({ "issueKeys": [key], "flag": on })).map(drop)
+            }
+            r => r.map(drop),
+        }
+    }
+
     pub fn assign(&self, key: &str, account_id: Option<&str>) -> Result<()> {
         self.send("PUT", &format!("/rest/api/3/issue/{}/assignee", issue_or_id(key)?), &json!({ "accountId": account_id })).map(drop)
     }
@@ -2025,5 +2051,30 @@ mod tests {
         assert_eq!(client.field_ids().unwrap(), FieldIds { flagged: None, ..expected });
         assert_eq!(client.flag_field(), None);
         assert_eq!(server.finish(), [(); 2].map(|_| request("GET", "/rest/api/3/field", Value::Null)));
+    }
+
+    #[test]
+    fn a_flag_adds_or_removes_jiras_own_option_and_off_the_edit_screen_goes_by_the_boards_flag() {
+        let ok = || response("204 No Content", "", "");
+        let off_screen = response("400 Bad Request", "Content-Type: application/json\r\n", &json!({ "errorMessages": [], "errors": { "customfield_9": "Field 'customfield_9' cannot be set. It is not on the appropriate screen, or unknown." } }).to_string());
+        let other = response("400 Bad Request", "Content-Type: application/json\r\n", &json!({ "errorMessages": [], "errors": { "summary": "obrigatório" } }).to_string());
+        let (client, server) = Server::start([ok(), ok(), off_screen.clone(), ok(), off_screen, json_response(json!({ "id": "10", "key": "A-1" })), ok(), other]);
+        client.set_flag("A-1", "customfield_9", true).unwrap();
+        client.set_flag("A-1", "customfield_9", false).unwrap();
+        client.set_flag("A-1", "customfield_9", true).unwrap();
+        client.set_flag("10", "customfield_9", false).unwrap();
+        assert!(matches!(client.set_flag("A-1", "customfield_9", true), Err(Error::Fields { .. })), "another field's refusal: no fallback");
+        let edit = |op: &str| request("PUT", "/rest/api/3/issue/A-1", json!({ "update": { "customfield_9": [{ op: { "value": "Impediment" } }] } }));
+        let board = |on: bool| request("POST", "/rest/greenhopper/1.0/xboard/issue/flag/flag.json", json!({ "issueKeys": ["A-1"], "flag": on }));
+        assert_eq!(server.finish(), [
+            edit("add"),
+            edit("remove"),
+            edit("add"),
+            board(true),
+            request("PUT", "/rest/api/3/issue/10", json!({ "update": { "customfield_9": [{ "remove": { "value": "Impediment" } }] } })),
+            request("GET", "/rest/api/3/issue/10?fields=summary", Value::Null),
+            board(false),
+            edit("add"),
+        ]);
     }
 }

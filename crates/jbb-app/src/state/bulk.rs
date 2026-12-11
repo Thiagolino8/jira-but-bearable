@@ -61,6 +61,17 @@ fn left_out(n: usize, why: &str) -> String {
     }
 }
 
+/// The cards a bulk change left out: `same` already so, `busy` with another change on its way
+/// or not read from Jira yet (empty: none).
+fn skipped(same: usize, busy: usize) -> String {
+    let same = match same {
+        0 => String::new(),
+        1 => "1 já estava assim".to_owned(),
+        n => format!("{n} já estavam assim"),
+    };
+    [same, left_out(busy, "com outra mudança salvando ou ainda não lido do Jira")].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("; ")
+}
+
 impl App {
     /// The marked cards, in the list's order. None on the board.
     pub fn marked_keys(&self) -> Vec<String> {
@@ -328,23 +339,43 @@ impl App {
                 _ => busy += 1,
             }
         }
-        let skipped: Vec<String> = [
-            match same {
-                0 => String::new(),
-                1 => "1 já estava assim".to_owned(),
-                n => format!("{n} já estavam assim"),
-            },
-            left_out(busy, "com outra mudança salvando ou ainda não lido do Jira"),
-        ]
-        .into_iter()
-        .filter(|s| !s.is_empty())
-        .collect();
         let done = match &to {
             Some(u) if self.me.as_ref().is_some_and(|me| me.account_id == u.account_id) => "→ você".to_owned(),
             Some(u) => format!("→ {}", u.name),
             None => "→ sem responsável".to_owned(),
         };
-        self.start_batch(done, sent, skipped.join("; "), "Nada mudou nos cards marcados");
+        self.start_batch(done, sent, skipped(same, busy), "Nada mudou nos cards marcados");
+    }
+
+    /// Flags every marked card as an impediment (`on`) or takes the flag off, skipping those
+    /// already so.
+    pub fn bulk_flag(&mut self, on: bool) {
+        self.menu = None;
+        if self.batch_running() {
+            return;
+        }
+        let (mut sent, mut same, mut busy) = (Vec::new(), 0, 0);
+        for key in self.marked_keys() {
+            match self.bulk_target(&key).map(|c| c.is_flagged() == on) {
+                Some(true) => same += 1,
+                Some(false) if !self.bulk_busy(&key) && self.flag_of(&key, on) => sent.push(key),
+                _ => busy += 1,
+            }
+        }
+        let done = if on { "com impedimento" } else { "sem impedimento" };
+        self.start_batch(done.to_owned(), sent, skipped(same, busy), "Nada mudou nos cards marcados");
+    }
+
+    /// `!` with cards marked: flags them all; all flagged already, takes the flags off.
+    pub fn bulk_toggle_flag(&mut self) {
+        let all = self.bulk_all_flagged();
+        self.bulk_flag(!all);
+    }
+
+    /// Whether every marked card is flagged: `!` takes the flags off.
+    pub fn bulk_all_flagged(&self) -> bool {
+        let keys = self.marked_keys();
+        !keys.is_empty() && keys.iter().all(|k| self.bulk_target(k).is_some_and(Card::is_flagged))
     }
 
     /// `i` with cards marked: all of them to me.

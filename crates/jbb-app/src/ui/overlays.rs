@@ -245,6 +245,7 @@ const SHORTCUTS: &[(&[&str], &str)] = &[
     (&["f"], "Filtrar lista"),
     (&["s"], "Mudar status"),
     (&["i"], "Pegar para mim"),
+    (&["!"], "Adicionar ou remover impedimento"),
     (&["c"], "Comentar"),
     (&[COMMAND, "N"], "Novo card"),
     (&[COMMAND, "Enter"], "Enviar comentário ou criar card"),

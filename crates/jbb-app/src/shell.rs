@@ -466,6 +466,11 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 s.bulk_take();
             }
         }
+        "!" if s.bulk_on() => {
+            if !tx.key_repeat() {
+                s.bulk_toggle_flag();
+            }
+        }
         "y" if s.bulk_on() => s.bulk_copy(false, tx),
         "Y" if s.bulk_on() => s.bulk_copy(true, tx),
         "o" if s.bulk_on() => s.bulk_open(tx),
@@ -476,6 +481,7 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         "v" => s.toggle_board(tx),
         // A write: only a fresh press (a key held as a menu closed repeats into here).
         "i" if !tx.key_repeat() => s.take_it(),
+        "!" if !tx.key_repeat() => s.toggle_flag(),
         // The inbox's triage: writes too.
         "e" if s.can_triage() && !tx.key_repeat() => s.triage(TriageState::Seen, None, tx),
         "z" if s.can_triage() => s.open_snooze(),

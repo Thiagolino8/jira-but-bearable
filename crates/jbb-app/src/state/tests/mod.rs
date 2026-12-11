@@ -8,6 +8,7 @@ mod context;
 mod delete;
 mod edit;
 mod fields;
+mod flag;
 mod identity;
 mod inbox;
 mod nav;

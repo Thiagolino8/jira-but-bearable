@@ -21,7 +21,7 @@ fn with_ids(rt: &mut Runtime<App>) {
 }
 
 /// The first `n` cards of the list, known by their ids, marked with `x` from the first one.
-fn marked(rt: &mut Runtime<App>, n: usize) -> Vec<String> {
+pub(super) fn marked(rt: &mut Runtime<App>, n: usize) -> Vec<String> {
     with_ids(rt);
     let keys = rt.state.visible_keys();
     rt.state.select(&keys[0], false, &mut Tx::default());
