@@ -11,7 +11,7 @@
 set -euo pipefail
 
 FORGE_REPO=${FORGE_REPO:-https://github.com/Thiagolino8/forge.git}
-FORGE_REF=${FORGE_REF:-88552457f5411c6584aceda3cb3175cdb21f7425}
+FORGE_REF=${FORGE_REF:-384695c065e0b9a89b64503c216b24e981b2e5a6}
 FORGE_HOME=${FORGE_HOME:-$HOME/.forge}
 export FORGE_HOME
 
